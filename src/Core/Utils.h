@@ -23,12 +23,4 @@ namespace Utils
 
         return buffer;
     }
-
-    template< typename T >
-    static inline void ZeroVulkanStruct(T& structObj, VkStructureType type)
-    {
-        structObj = {};
-        structObj.sType = type;
-        structObj.pNext = nullptr;
-    }
 }

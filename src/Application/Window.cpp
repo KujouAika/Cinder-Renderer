@@ -1,7 +1,8 @@
-﻿#include "Window.h"
+﻿#include "Application/Window.h"
+#include <vector>
 
 FWindow::FWindow(const std::string& InTitle, int InWidth, int InHeight)
-    : Width(InWidth), Height(InHeight)
+    : Width(InWidth), Height(InHeight), bIsRunning(true), bFramebufferResized(false)
 {
     uint32_t Flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
 
@@ -47,4 +48,46 @@ std::vector<const char*> FWindow::GetVulkanExtensions() const
     }
 
     return Extensions;
+}
+
+void FWindow::GetSize(int& OutWidth, int& OutHeight) const
+{
+    check(AppWindow);
+    SDL_GetWindowSize(AppWindow, &OutWidth, &OutHeight);
+}
+
+void FWindow::PollEvents()
+{
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_QUIT) {
+            bIsRunning = false;
+        }
+        else if (event.type == SDL_WINDOWEVENT)
+        {
+            if (event.window.event == SDL_WINDOWEVENT_RESIZED ||
+                event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
+            {
+                bFramebufferResized = true;
+            }
+        }
+    }
+
+    if (bFramebufferResized)
+    {
+        int width = 0, height = 0;
+        GetSize(width, height);
+
+        // 最小化暂停渲染等待窗口恢复。
+        while (width == 0 || height == 0)
+        {
+            SDL_WaitEvent(&event); // 阻塞等待新事件，降低 CPU 占用
+            if (event.type == SDL_QUIT)
+            {
+                bIsRunning = false;
+                break;
+            }
+            GetSize(width, height);
+        }
+    }
 }

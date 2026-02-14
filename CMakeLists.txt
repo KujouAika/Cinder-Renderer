@@ -6,7 +6,8 @@
 project(VulkanRenderer CXX)
 
 if(MSVC)
-    add_compile_options(/utf-8)
+    add_compile_options("/utf-8")
+    add_compile_options("/validate-charset") # 额外加这个，验证字符集
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -71,77 +72,73 @@ compile_shader("Shaders/Triangle.hlsl" "ps_6_0" "PSMain" "Triangle.frag.spv")
 # Target 管理 Shader 任务
 add_custom_target(CompileShaders ALL DEPENDS ${ALL_GENERATED_SPV_FILES})
 
-# ==============================================================================
-# 7. 定义 C++ 源码
-# ==============================================================================
-set(SRC_APP
-    src/Application/Application.h
-    src/Application/Application.cpp
-    src/Application/Window.h
-    src/Application/Window.cpp
+# Core
+add_library(CinderCore INTERFACE
+    src/Core/Utils.h
+    src/Core/CoreMinimal.h
+    src/Core/Macro.h
+    src/Core/Config.h
+)
+target_include_directories(CinderCore INTERFACE src)
+target_compile_definitions(CinderCore INTERFACE NOMINMAX)
+target_compile_definitions(CinderCore INTERFACE
+    "SHADER_ROOT=\"${SHADER_OUTPUT_DIR}\""
 )
 
-set(SRC_RHI
-    src/RHI/VulkanDevice.h
-    src/RHI/VulkanDevice.cpp
-    src/RHI/VulkanSwapchain.h
-    src/RHI/VulkanSwapchain.cpp
-    
-    
+# RHI
+add_library(CinderRHI INTERFACE
+    src/RHI/DynamicRHI.h
+    src/RHI/RHIDefinitions.h
+    src/RHI/RHICommandList.h
     src/RHI/RHIDevice.h
+    src/RHI/RHIResources.h
+    src/RHI/RHIGlobals.h
     src/RHI/RHISwapchain.h
 )
+target_link_libraries(CinderRHI INTERFACE CinderCore)
 
-set(SRC_CORE
-    src/Core/VulkanHandle.h
-    src/Core/Macro.h
-    src/Core/Common.h
-    src/Core/Config.h
-    src/Core/Utils.h
+# Vulkan RHI
+add_library(CinderVulkanRHI STATIC
+    src/RHI/Vulkan/IVulkanDynamicRHI.h
+    src/RHI/Vulkan/VulkanBuffer.h
+    src/RHI/Vulkan/VulkanCommandBuffer.cpp
+    src/RHI/Vulkan/VulkanCommandBuffer.h
+    src/RHI/Vulkan/VulkanCommon.h
+    src/RHI/Vulkan/VulkanDevice.cpp
+    src/RHI/Vulkan/VulkanDevice.h
+    src/RHI/Vulkan/VulkanHandle.h
+    src/RHI/Vulkan/VulkanPipeline.h
+    src/RHI/Vulkan/VulkanQueue.cpp
+    src/RHI/Vulkan/VulkanQueue.h
+    src/RHI/Vulkan/VulkanSwapchain.cpp
+    src/RHI/Vulkan/VulkanSwapchain.h
+    src/RHI/Vulkan/VulkanTexture.h
 )
-
-# 使用 source_group 整理 VS 中的目录结构
-source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR}/src PREFIX "Source Files" FILES 
-    ${SRC_APP} ${SRC_RHI} ${SRC_CORE} src/main.cpp)
-
-# ==============================================================================
-# 8. 构建主程序 (Executable)
-# ==============================================================================
-add_executable(${PROJECT_NAME} 
-    src/main.cpp
-    ${SRC_APP}
-    ${SRC_RHI}
-    ${SRC_CORE}
+target_link_libraries(CinderVulkanRHI PUBLIC CinderRHI PRIVATE Vulkan::Vulkan)
+target_include_directories(CinderVulkanRHI PUBLIC src PRIVATE src/ThirdParty/VMA)
+target_precompile_headers(CinderVulkanRHI PRIVATE
+    src/Core/CoreMinimal.h
+    src/RHI/Vulkan/VulkanCommon.h
 )
+target_compile_definitions(CinderVulkanRHI PRIVATE VK_USE_PLATFORM_WIN32_KHR)
 
-# ==============================================================================
-# 9. 配置目标属性 (Include, Link, Defines, Dependencies)
-# ==============================================================================
-# 确保先编译 Shader 再链接程序
+# 主程序
+add_executable(${PROJECT_NAME}
+    src/main.cpp 
+    src/Application/Application.cpp
+    src/Application/Window.cpp
+)
 add_dependencies(${PROJECT_NAME} CompileShaders)
-
-target_include_directories(${PROJECT_NAME} PRIVATE 
+target_include_directories(${PROJECT_NAME} PRIVATE
     src
-    src/Core
-    src/RHI
-    src/Application
-    src/ThirdParty/VMA
     "${VULKAN_SDK_PATH}/Include"
 )
-
 target_link_libraries(${PROJECT_NAME} PRIVATE 
-    Vulkan::Vulkan 
+    CinderVulkanRHI 
+    CinderRHI 
     "${VULKAN_SDK_PATH}/Lib/SDL2.lib"
     "${VULKAN_SDK_PATH}/Lib/SDL2main.lib"
 )
-
 target_precompile_headers(${PROJECT_NAME} PRIVATE
-    src/Core/Common.h
-)
-
-target_compile_definitions(${PROJECT_NAME} PRIVATE VK_USE_PLATFORM_WIN32_KHR)
-target_compile_definitions(${PROJECT_NAME} PRIVATE NOMINMAX)
-
-target_compile_definitions(${PROJECT_NAME} PRIVATE 
-    "SHADER_ROOT=\"${SHADER_OUTPUT_DIR}\""
+    src/Core/CoreMinimal.h
 )

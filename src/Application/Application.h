@@ -1,6 +1,6 @@
 ﻿#pragma once
-#include "Window.h"
-#include "RHI/VulkanDevice.h"
+#include "Application/Window.h"
+#include "RHI/RHIDevice.h"
 
 class FApplication
 {
@@ -9,12 +9,9 @@ public:
     ~FApplication();
 
     void Init();
-
     void Run();
 
 private:
     std::unique_ptr<FWindow> AppWindow;
-    std::unique_ptr<FVulkanDevice> Context;
-
-    bool bFramebufferResized = false;
+    std::unique_ptr<FRHIDevice> RHIDevice;
 };

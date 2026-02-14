@@ -1,7 +1,9 @@
-﻿#include "Application.h"
+﻿#include "Application/Application.h"
+#include "RHI/Vulkan/VulkanDevice.h"
 #include <SDL2/SDL.h>
 #include <thread>
 #include <chrono>
+#include <cmath>
 
 FApplication::FApplication()
 {
@@ -14,9 +16,13 @@ FApplication::FApplication()
 
 FApplication::~FApplication()
 {
-    // 确保 Window 和 Context 先被销毁 (智能指针会自动处理，但逻辑上要注意)
+    // 确保 Window 和 RHIDevice 先被销毁 (智能指针会自动处理，但逻辑上要注意)
+    if (RHIDevice)
+    {
+        RHIDevice->WaitUntilIdle();
+        RHIDevice.reset();
+    }
     AppWindow.reset();
-    Context.reset();
 
     SDL_Quit();
     std::cout << "SDL Shutdown successfully." << std::endl;
@@ -25,68 +31,90 @@ FApplication::~FApplication()
 void FApplication::Init()
 {
     AppWindow = std::make_unique<FWindow>("Vulkan Renderer", 800, 600);
-    Context = std::make_unique<FVulkanDevice>(*AppWindow);
-    Context->Init();
+    RHIDevice = std::make_unique<FVulkanDevice>(*AppWindow);
+    RHIDevice->Init();
 }
 
 void FApplication::Run()
 {
-    bool bIsRunning = true;
-    SDL_Event event;
+    auto StartTime = std::chrono::high_resolution_clock::now();
 
-    while (bIsRunning)
+    while (!AppWindow->ShouldClose())
     {
-        // 处理 SDL 事件队列 (比如点击关闭按钮)
-        while (SDL_PollEvent(&event)) {
-            if (event.type == SDL_QUIT) {
-                bIsRunning = false;
-            }
-            else if (event.type == SDL_WINDOWEVENT)
-            {
-                // SDL_WINDOWEVENT_RESIZED: 用户拖拽调整大小
-                // SDL_WINDOWEVENT_SIZE_CHANGED: 窗口系统改变大小
-                if (event.window.event == SDL_WINDOWEVENT_RESIZED ||
-                    event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
-                {
-                    bFramebufferResized = true;
-                }
-            }
-        }
-        
-        if (bFramebufferResized)
+        AppWindow->PollEvents();
+
+        if (AppWindow->IsFramebufferResized())
         {
-            int width = 0, height = 0;
-            AppWindow->GetSize(width, height);
-
-            // 最小化暂停渲染等待窗口恢复。
-            while (width == 0 || height == 0)
-            {
-                SDL_WaitEvent(&event); // 阻塞等待新事件，降低 CPU 占用
-                if (event.type == SDL_QUIT)
-                {
-                    bIsRunning = false;
-                    break;
-                }
-                AppWindow->GetSize(width, height);
-            }
-            std::cout << "[Test] Triggering Swapchain Recreation..." << std::endl;
-            Context->RecreateSwapchain();
-            bFramebufferResized = false;
-            std::cout << "[Test] Swapchain Recreated." << std::endl;
-
+            int NewWidth, NewHeight;
+            AppWindow->GetSize(NewWidth, NewHeight);
+            RHIDevice->Resize(static_cast<uint32_t>(NewWidth), static_cast<uint32_t>(NewHeight));
         }
 
-        if (!bIsRunning) break;
+        if (AppWindow->ShouldClose()) break;
 
         try
         {
-            // std::this_thread::sleep_for(std::chrono::milliseconds(16));
-            bool bRenderSuccess = Context->RenderFrame();
+            FRHICommandList* CmdList = RHIDevice->BeginFrame();
+            if (CmdList)
+            {
+                // Calculate elapsed time
+                auto CurrentTime = std::chrono::high_resolution_clock::now();
+                float Time = std::chrono::duration<float>(CurrentTime - StartTime).count();
 
-            if (!bRenderSuccess) {
-                std::cout << "[Vulkan] Driver requested swapchain recreation." << std::endl;
-                // 将标志位置为 true，下一次 while 循环开头就会触发重建逻辑
-                bFramebufferResized = true;
+                // Get swapchain info
+                auto* VulkanDevice = static_cast<FVulkanDevice*>(RHIDevice.get());
+                auto& Swapchain = VulkanDevice->GetSwapchain();
+                auto Extent = Swapchain.GetVkExtent();
+
+                // Begin rendering
+                FRHIColorAttachment ColorAttachment{};
+                ColorAttachment.TextureView = Swapchain.GetCurrentTextureView();
+                ColorAttachment.LoadOp = ERHILoadOp::Clear;
+                ColorAttachment.StoreOp = ERHIStoreOp::Store;
+                ColorAttachment.ClearValue[0] = 0.0f;
+                ColorAttachment.ClearValue[1] = 0.2f;
+                ColorAttachment.ClearValue[2] = 0.4f;
+                ColorAttachment.ClearValue[3] = 1.0f;
+
+                FRHIRenderingInfo RenderingInfo{};
+                RenderingInfo.RenderArea = { 0, 0, Extent.width, Extent.height };
+                RenderingInfo.LayerCount = 1;
+                RenderingInfo.ColorAttachments = &ColorAttachment;
+                RenderingInfo.ColorAttachmentCount = 1;
+
+                CmdList->BeginRendering(RenderingInfo);
+
+                // Set viewport and scissor
+                FRHIViewport Viewport{};
+                Viewport.X = 0.0f;
+                Viewport.Y = 0.0f;
+                Viewport.Width = static_cast<float>(Extent.width);
+                Viewport.Height = static_cast<float>(Extent.height);
+                Viewport.MinDepth = 0.0f;
+                Viewport.MaxDepth = 1.0f;
+                CmdList->SetViewport(Viewport);
+
+                FRHIScissor Scissor{};
+                Scissor.X = 0;
+                Scissor.Y = 0;
+                Scissor.Width = Extent.width;
+                Scissor.Height = Extent.height;
+                CmdList->SetScissor(Scissor);
+
+                // Bind pipeline and draw triangle
+                FRHIPipeline* Pipeline = VulkanDevice->GetTrianglePipeline();
+                if (Pipeline)
+                {
+                    CmdList->BindPipeline(Pipeline);
+
+                    // Push time constant for animation
+                    CmdList->PushConstants(0, sizeof(float), &Time);
+
+                    CmdList->Draw(3, 1, 0, 0);
+                }
+
+                CmdList->EndRendering();
+                RHIDevice->EndFrame();
             }
         }
         catch (const std::exception& e)
@@ -94,5 +122,5 @@ void FApplication::Run()
             std::cerr << "Render Error: " << e.what() << std::endl;
         }
     }
-    vkDeviceWaitIdle(Context->GetLogicalDevice());
+    RHIDevice->WaitUntilIdle();
 }

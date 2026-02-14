@@ -1,8 +1,10 @@
 ﻿#pragma once
-#include "Window.h"
-#include "vk_mem_alloc.h"
-#include "VulkanSwapchain.h"
+#include "RHI/Vulkan/VulkanCommandBuffer.h"
+#include "RHI/Vulkan/VulkanPipeline.h"
 #include "RHI/RHIDevice.h"
+#include "RHI/Vulkan/VulkanSwapchain.h"
+
+class FVulkanQueue;
 
 struct FQueueFamilyIndices
 {
@@ -24,30 +26,35 @@ struct FSelectionResult
     int Score = 0;
 };
 
+
 class FVulkanDevice: public FRHIDevice
 {
 public:
     FVulkanDevice(FWindow& WindowObj);
     ~FVulkanDevice();
 
-    VkPhysicalDevice GetPhysicalDevice() const { check(PhysicalDevice != VK_NULL_HANDLE); return PhysicalDevice; }
-    VkDevice GetLogicalDevice() const { check(LogicalDevice != VK_NULL_HANDLE); return LogicalDevice; }
-    
-    VmaAllocator GetAllocator() const { check(Allocator != VK_NULL_HANDLE); return Allocator; }
+    virtual void Init() override;
+    virtual void Destroy() override;
+    virtual void Resize(const uint32_t& Width, const uint32_t& Height) override;
+    virtual FRHICommandList* BeginFrame() override;
+    virtual void EndFrame() override;
+    virtual void WaitUntilIdle() override;
 
-    VkQueue GetGraphicsQueue() const { check(GraphicsQueue != VK_NULL_HANDLE); return GraphicsQueue; }
-    VkQueue GetPresentQueue() const { check(PresentQueue != VK_NULL_HANDLE); return PresentQueue; }
-    VkQueue GetComputeQueue() const { check(ComputeQueue != VK_NULL_HANDLE); return ComputeQueue; }
+    uint32_t GetCurrentImageIndex() const;
+
+    //virtual std::shared_ptr<FRHIBuffer> CreateBuffer(const FRHIBufferDesc& Desc) override;
+    //virtual std::shared_ptr<FRHITexture> CreateTexture(const FRHITextureDesc& Desc) override;
+    //virtual std::shared_ptr<FRHIPipeline> CreateGraphicsPipeline(const FRHIPipelineDesc& Desc) override;
+    //virtual std::shared_ptr<FRHIShader> CreateShader(const std::vector<char>& Code, EShaderType Type) override;
 
     VkSurfaceKHR GetSurface() const { check(Surface != VK_NULL_HANDLE); return Surface; }
+    VkPhysicalDevice GetPhysicalDevice() const { check(PhysicalDevice != VK_NULL_HANDLE); return PhysicalDevice; }
+    VkDevice GetLogicalDevice() const { check(LogicalDevice != VK_NULL_HANDLE); return LogicalDevice; }
     FQueueFamilyIndices GetQueueFamilyIndices() const { return QueueIndices; }
     FVulkanSwapchain& GetSwapchain() const { check(Swapchain); return *Swapchain; }
+    FRHIPipeline* GetTrianglePipeline() const { return TrianglePipeline.get(); }
 
     static FSelectionResult Select(VkInstance Instance, VkSurfaceKHR Surface);
-
-    void Init();
-    void RecreateSwapchain();
-    bool RenderFrame();
 
 private:
     static FQueueFamilyIndices FindQueueFamilies(VkPhysicalDevice Device, VkSurfaceKHR Surface);
@@ -61,17 +68,13 @@ private:
     void CreateLogicalDevice();
 
     void CreateAllocator();
-    void TestVMA();
+    void TestVMA() const;
 
     VkShaderModule CreateShaderModule(const std::vector<char>& InCode) const;
     void CreatePipelineLayout();
-
     void CreateGraphicsPipeline();
-
     void CreateCommandPool();
     void CreateCommandBuffers();
-
-    void RecordCommandBuffers(VkCommandBuffer InCommandBuffer, uint32_t InImageIndex);
     void CreateSyncObjects();
 
     FWindow& WindowRef;
@@ -81,18 +84,20 @@ private:
     VkSurfaceKHR Surface = VK_NULL_HANDLE;
     VkPhysicalDevice PhysicalDevice = VK_NULL_HANDLE;
     VkDevice LogicalDevice = VK_NULL_HANDLE;
-
     FQueueFamilyIndices QueueIndices;
-    VkQueue GraphicsQueue = VK_NULL_HANDLE;
-    VkQueue PresentQueue = VK_NULL_HANDLE;
-    VkQueue ComputeQueue = VK_NULL_HANDLE;
-
     VmaAllocator Allocator = VK_NULL_HANDLE;
-
-    std::unique_ptr<class FVulkanSwapchain> Swapchain;
 
     VkPipelineLayout PipelineLayout = VK_NULL_HANDLE;
     VkPipeline GraphicsPipeline = VK_NULL_HANDLE;
+    std::unique_ptr<FVulkanPipeline> TrianglePipeline;
+
+    std::unique_ptr<FVulkanQueue> GraphicsQueue;
+    std::unique_ptr<FVulkanQueue> PresentQueue;
+    std::unique_ptr<FVulkanQueue> ComputeQueue;
+    std::unique_ptr<FVulkanSwapchain> Swapchain;
+    std::unique_ptr<FVulkanCommandBuffer> CurrentFrameCmdList;
+
+    uint32_t CurrentImageIndex = 0;
     VkCommandPool CommandPool = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> CommandBuffers;
 

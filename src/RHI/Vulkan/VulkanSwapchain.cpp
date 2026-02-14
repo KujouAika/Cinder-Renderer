@@ -1,10 +1,11 @@
-﻿#include "VulkanSwapchain.h"
-#include "VulkanDevice.h"
-#include "Application/Window.h"
+﻿#pragma once
+#include "RHI/Vulkan/VulkanSwapchain.h"
+#include "RHI/Vulkan/VulkanDevice.h"
+#include "RHI/Vulkan/VulkanTexture.h"
 
-FVulkanSwapchain::FVulkanSwapchain(const uint32_t& InWidth, const uint32_t& InHeight, FVulkanDevice& InDevice, FWindow& InWindow): DeviceRef(InDevice), WindowRef(InWindow)
+FVulkanSwapchain::FVulkanSwapchain(VkInstance& InInstance, const uint32_t& InWidth, const uint32_t& InHeight, FVulkanDevice& InDevice, FWindow& InWindow):InstanceRef(InInstance), DeviceRef(InDevice), WindowRef(InWindow)
 {
-    Create(InWidth, InHeight);
+    Create(InInstance, InWidth, InHeight);
 }
 
 FVulkanSwapchain::~FVulkanSwapchain()
@@ -14,7 +15,7 @@ FVulkanSwapchain::~FVulkanSwapchain()
 
 void FVulkanSwapchain::Resize(const uint32_t& Width, const uint32_t& Height)
 {
-    Create(Width, Height);
+    Create(InstanceRef, Width, Height);
 }
 
 bool FVulkanSwapchain::GetNextImage(uint32_t& OutImageIndex, void* InSignalSemaphore)
@@ -31,7 +32,7 @@ bool FVulkanSwapchain::Present(uint32_t ImageIndex, void* InWaitSemaphore)
     return false;
 }
 
-void FVulkanSwapchain::Create(const uint32_t& Width, const uint32_t& Height)
+void FVulkanSwapchain::Create(VkInstance& InInstance, const uint32_t& Width, const uint32_t& Height)
 {
     FSwapchainSupportDetails SupportDetails = QuerySwapChainSupport(DeviceRef.GetPhysicalDevice(), DeviceRef.GetSurface());
     VkSurfaceFormatKHR SurfaceFormat = ChooseSwapSurfaceFormat(SupportDetails.Formats);
@@ -46,7 +47,7 @@ void FVulkanSwapchain::Create(const uint32_t& Width, const uint32_t& Height)
     }
 
     VkSwapchainCreateInfoKHR CreateInfo{};
-    Utils::ZeroVulkanStruct(CreateInfo, VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
+    ZeroVulkanStruct(CreateInfo, VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
     CreateInfo.surface = DeviceRef.GetSurface();
 
     CreateInfo.minImageCount = ImageCount;
@@ -106,13 +107,13 @@ void FVulkanSwapchain::Create(const uint32_t& Width, const uint32_t& Height)
     Images.resize(ImageCount);
     vkGetSwapchainImagesKHR(DeviceRef.GetLogicalDevice(), Swapchain, &ImageCount, Images.data());
 
-    std::cout << "Swapchain created successfully!" << std::endl;
-    std::cout << "  - Format: " << ImageFormat << std::endl;
-    std::cout << "  - Extent: " << Extent.width << "x" << Extent.height << std::endl;
-    std::cout << "  - Image Count: " << Images.size() << std::endl;
+    std::cout << "交换链创建成功！" << std::endl;
+    std::cout << "  - 格式: " << ImageFormat << std::endl;
+    std::cout << "  - 分辨率: " << Extent.width << "x" << Extent.height << std::endl;
+    std::cout << "  - 图像数量: " << Images.size() << std::endl;
 
     VkImageViewCreateInfo ImageViewCreateInfo{};
-    Utils::ZeroVulkanStruct(ImageViewCreateInfo, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    ZeroVulkanStruct(ImageViewCreateInfo, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     ImageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
     ImageViewCreateInfo.format = ImageFormat;
     ImageViewCreateInfo.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
@@ -144,17 +145,43 @@ void FVulkanSwapchain::Create(const uint32_t& Width, const uint32_t& Height)
         }
         ImageViews.emplace_back(DeviceRef.GetLogicalDevice(), imageViewHandle, ImageViewDeleter);
     }
+
+    // 创建 RHI 包装器（不拥有所有权，因为 ImageViews 已经管理了生命周期）
+    TextureViewWrappers.clear();
+    for (size_t i = 0; i < ImageViews.size(); i++)
+    {
+        VkImageView viewHandle = ImageViews[i].Get();
+        TextureViewWrappers.push_back(
+            std::make_unique<FVulkanTextureView>(viewHandle, DeviceRef.GetLogicalDevice(), false)
+        );
+    }
 }
 
 void FVulkanSwapchain::Cleanup()
 {
     ImageViews.clear();
-    
+
     if (Swapchain != VK_NULL_HANDLE)
     {
         vkDestroySwapchainKHR(DeviceRef.GetLogicalDevice(), Swapchain, nullptr);
         Swapchain = VK_NULL_HANDLE;
     }
+}
+
+FRHITexture* FVulkanSwapchain::GetCurrentTexture()
+{
+    const uint32_t CurrentImageIndex = DeviceRef.GetCurrentImageIndex();
+    return nullptr; // TODO: Return actual texture wrapper
+}
+
+FRHITextureView* FVulkanSwapchain::GetCurrentTextureView()
+{
+    const uint32_t CurrentImageIndex = DeviceRef.GetCurrentImageIndex();
+    if (CurrentImageIndex < TextureViewWrappers.size())
+    {
+        return TextureViewWrappers[CurrentImageIndex].get();
+    }
+    return nullptr;
 }
 
 FSwapchainSupportDetails FVulkanSwapchain::QuerySwapChainSupport(VkPhysicalDevice PhysicalDevice, VkSurfaceKHR Surface)
@@ -189,6 +216,12 @@ FSwapchainSupportDetails FVulkanSwapchain::QuerySwapChainSupport(VkPhysicalDevic
 
 VkSurfaceFormatKHR FVulkanSwapchain::ChooseSwapSurfaceFormat(std::span<const VkSurfaceFormatKHR> AvailableFormats)
 {
+    // 错误检查：确保格式列表不为空
+    if (AvailableFormats.empty())
+    {
+        throw std::runtime_error("错误：未找到任何支持的表面格式 (Surface Format)！");
+    }
+
     // 优先寻找：B8G8R8A8_SRGB + SRGB_NONLINEAR
     // SRGB 格式能让 GPU 自动进行线性空间到 SRGB 的 Gamma 校正，这是 PBR 渲染的基础。
     for (const auto& AvailableFormat : AvailableFormats)
@@ -196,33 +229,39 @@ VkSurfaceFormatKHR FVulkanSwapchain::ChooseSwapSurfaceFormat(std::span<const VkS
         if (AvailableFormat.format == VK_FORMAT_B8G8R8A8_SRGB &&
             AvailableFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
         {
-            std::cout << "Swapchain Format: VK_FORMAT_B8G8R8A8_SRGB (Best)" << std::endl;
+            std::cout << "交换链格式: VK_FORMAT_B8G8R8A8_SRGB (最佳)" << std::endl;
             return AvailableFormat;
         }
     }
 
     // 如果没找到，退而求其次，返回列表里的第一个
     // (实际项目中可能还可以找 UNORM 格式手动校正，但通常 SRGB 都是支持的)
-    std::cout << "Swapchain Format: Fallback (First Available)" << std::endl;
+    std::cout << "交换链格式: 回退到第一个可用格式" << std::endl;
     return AvailableFormats[0];
 }
 
 VkPresentModeKHR FVulkanSwapchain::ChooseSwapPresentMode(std::span<const VkPresentModeKHR> AvailablePresentModes)
 {
-    // [Senior Strategy]
+    // 错误检查：确保呈现模式列表不为空
+    if (AvailablePresentModes.empty())
+    {
+        throw std::runtime_error("错误：未找到任何支持的呈现模式 (Present Mode)！");
+    }
+
+    // [高级策略]
     // 1. Mailbox (三缓冲): 显卡一直画，把最新的一帧给屏幕。延迟低，无撕裂。
     for (const auto& AvailablePresentMode : AvailablePresentModes)
     {
         if (AvailablePresentMode == VK_PRESENT_MODE_MAILBOX_KHR)
         {
-            std::cout << "Present Mode: Mailbox (Best)" << std::endl;
+            std::cout << "呈现模式: Mailbox (最佳)" << std::endl;
             return AvailablePresentMode;
         }
     }
 
     // 2. FIFO (垂直同步): 队列满了就等。省电，无撕裂，但有延迟。
     // Vulkan 规范保证 FIFO 一定被支持，所以它是完美的保底方案。
-    std::cout << "Present Mode: FIFO (V-Sync)" << std::endl;
+    std::cout << "呈现模式: FIFO (垂直同步)" << std::endl;
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 

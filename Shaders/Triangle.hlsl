@@ -1,4 +1,11 @@
-﻿// 定义顶点着色器输出 / 片元着色器输入结构
+// Push constant for time-based animation
+struct PushConstants
+{
+    float Time;
+};
+[[vk::push_constant]] PushConstants PC;
+
+// 定义顶点着色器输出 / 片元着色器输入结构
 struct VSOutput
 {
     float4 Pos : SV_POSITION; // SV_POSITION 对应 Vulkan 的 gl_Position
@@ -45,6 +52,7 @@ VSOutput VSMain(uint VertexID : SV_VertexID) // SV_VertexID 对应 gl_VertexInde
 // -----------------------------------------------------------
 float4 PSMain(VSOutput input) : SV_TARGET // SV_TARGET 对应 layout(location=0) out
 {
-    // 直接输出插值后的颜色
-    return float4(input.Color, 1.0);
+    // Animate color based on time
+    float3 animatedColor = input.Color * (0.5 + 0.5 * sin(PC.Time));
+    return float4(animatedColor, 1.0);
 }
