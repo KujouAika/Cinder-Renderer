@@ -61,14 +61,13 @@ void FApplication::Run()
                 auto CurrentTime = std::chrono::high_resolution_clock::now();
                 float Time = std::chrono::duration<float>(CurrentTime - StartTime).count();
 
-                // Get swapchain info
-                auto* VulkanDevice = static_cast<FVulkanDevice*>(RHIDevice.get());
-                auto& Swapchain = VulkanDevice->GetSwapchain();
-                auto Extent = Swapchain.GetVkExtent();
+                // Get swapchain info through RHI abstraction
+                FRHISwapchain* Swapchain = RHIDevice->GetSwapchain();
+                FRHIExtent2D Extent = Swapchain->GetExtent();
 
                 // Begin rendering
                 FRHIColorAttachment ColorAttachment{};
-                ColorAttachment.TextureView = Swapchain.GetCurrentTextureView();
+                ColorAttachment.TextureView = Swapchain->GetCurrentTextureView();
                 ColorAttachment.LoadOp = ERHILoadOp::Clear;
                 ColorAttachment.StoreOp = ERHIStoreOp::Store;
                 ColorAttachment.ClearValue[0] = 0.0f;
@@ -77,7 +76,7 @@ void FApplication::Run()
                 ColorAttachment.ClearValue[3] = 1.0f;
 
                 FRHIRenderingInfo RenderingInfo{};
-                RenderingInfo.RenderArea = { 0, 0, Extent.width, Extent.height };
+                RenderingInfo.RenderArea = { 0, 0, Extent.Width, Extent.Height };
                 RenderingInfo.LayerCount = 1;
                 RenderingInfo.ColorAttachments = &ColorAttachment;
                 RenderingInfo.ColorAttachmentCount = 1;
@@ -88,8 +87,8 @@ void FApplication::Run()
                 FRHIViewport Viewport{};
                 Viewport.X = 0.0f;
                 Viewport.Y = 0.0f;
-                Viewport.Width = static_cast<float>(Extent.width);
-                Viewport.Height = static_cast<float>(Extent.height);
+                Viewport.Width = static_cast<float>(Extent.Width);
+                Viewport.Height = static_cast<float>(Extent.Height);
                 Viewport.MinDepth = 0.0f;
                 Viewport.MaxDepth = 1.0f;
                 CmdList->SetViewport(Viewport);
@@ -97,12 +96,12 @@ void FApplication::Run()
                 FRHIScissor Scissor{};
                 Scissor.X = 0;
                 Scissor.Y = 0;
-                Scissor.Width = Extent.width;
-                Scissor.Height = Extent.height;
+                Scissor.Width = Extent.Width;
+                Scissor.Height = Extent.Height;
                 CmdList->SetScissor(Scissor);
 
                 // Bind pipeline and draw triangle
-                FRHIPipeline* Pipeline = VulkanDevice->GetTrianglePipeline();
+                FRHIPipeline* Pipeline = RHIDevice->GetTrianglePipeline();
                 if (Pipeline)
                 {
                     CmdList->BindPipeline(Pipeline);

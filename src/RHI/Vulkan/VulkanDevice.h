@@ -40,10 +40,14 @@ public:
     virtual void EndFrame() override;
     virtual void WaitUntilIdle() override;
 
-    uint32_t GetCurrentImageIndex() const;
+    virtual FRHISwapchain* GetSwapchain() override { check(Swapchain); return Swapchain.get(); }
+    virtual FRHIPipeline* GetTrianglePipeline() override { return TrianglePipeline.get(); }
 
-    //virtual std::shared_ptr<FRHIBuffer> CreateBuffer(const FRHIBufferDesc& Desc) override;
-    //virtual std::shared_ptr<FRHITexture> CreateTexture(const FRHITextureDesc& Desc) override;
+    // 资源创建接口
+    virtual std::unique_ptr<FRHIBuffer> CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData = nullptr) override;
+    virtual std::unique_ptr<FRHITexture> CreateTexture(const FRHITextureDesc& Desc) override;
+
+    uint32_t GetCurrentImageIndex() const;
     //virtual std::shared_ptr<FRHIPipeline> CreateGraphicsPipeline(const FRHIPipelineDesc& Desc) override;
     //virtual std::shared_ptr<FRHIShader> CreateShader(const std::vector<char>& Code, EShaderType Type) override;
 
@@ -51,8 +55,10 @@ public:
     VkPhysicalDevice GetPhysicalDevice() const { check(PhysicalDevice != VK_NULL_HANDLE); return PhysicalDevice; }
     VkDevice GetLogicalDevice() const { check(LogicalDevice != VK_NULL_HANDLE); return LogicalDevice; }
     FQueueFamilyIndices GetQueueFamilyIndices() const { return QueueIndices; }
-    FVulkanSwapchain& GetSwapchain() const { check(Swapchain); return *Swapchain; }
-    FRHIPipeline* GetTrianglePipeline() const { return TrianglePipeline.get(); }
+    FVulkanSwapchain& GetVulkanSwapchain() const { check(Swapchain); return *Swapchain; }
+
+    // Imageless Framebuffer 支持查询
+    bool SupportsImagelessFramebuffer() const { return bSupportsImagelessFramebuffer; }
 
     static FSelectionResult Select(VkInstance Instance, VkSurfaceKHR Surface);
 
@@ -106,4 +112,7 @@ private:
     VkSemaphore GraphicsTimelineSemaphore = VK_NULL_HANDLE;
     uint64_t CurrentCpuFrame = 0;
     uint64_t CurrentGpuFrame = 0;
+
+    // Imageless Framebuffer 扩展支持
+    bool bSupportsImagelessFramebuffer = false;
 };

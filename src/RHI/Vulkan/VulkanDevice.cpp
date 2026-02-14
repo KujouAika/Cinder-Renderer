@@ -3,6 +3,8 @@
 #include "RHI/Vulkan/VulkanSwapchain.h"
 #include "RHI/Vulkan/VulkanDevice.h"
 #include "RHI/Vulkan/VulkanQueue.h"
+#include "RHI/Vulkan/VulkanBuffer.h"
+#include "RHI/Vulkan/VulkanTexture.h"
 #include "Application/Window.h"
 
 namespace { // 匿名命名空间，相当于 C 语言的 static 全局变量，只在当前文件可见
@@ -306,6 +308,7 @@ void FVulkanDevice::CreateLogicalDevice()
     vulkan12Features.bufferDeviceAddress = VK_TRUE; // BDA
     vulkan12Features.descriptorIndexing = VK_TRUE; // Bindless
     vulkan12Features.timelineSemaphore = VK_TRUE; // Timeline Semaphore
+    vulkan12Features.imagelessFramebuffer = VK_TRUE; // Imageless Framebuffer
 
     VkPhysicalDeviceVulkan13Features vulkan13Features{};
     ZeroVulkanStruct(vulkan13Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
@@ -327,6 +330,26 @@ void FVulkanDevice::CreateLogicalDevice()
     if (vkCreateDevice(PhysicalDevice, &CreateInfo, nullptr, &LogicalDevice) != VK_SUCCESS)
     {
         throw std::runtime_error("failed to create logical device!");
+    }
+
+    // 检测 Imageless Framebuffer 支持
+    VkPhysicalDeviceVulkan12Features SupportedVulkan12Features{};
+    ZeroVulkanStruct(SupportedVulkan12Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+
+    VkPhysicalDeviceFeatures2 SupportedFeatures{};
+    ZeroVulkanStruct(SupportedFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+    SupportedFeatures.pNext = &SupportedVulkan12Features;
+
+    vkGetPhysicalDeviceFeatures2(PhysicalDevice, &SupportedFeatures);
+    bSupportsImagelessFramebuffer = (SupportedVulkan12Features.imagelessFramebuffer == VK_TRUE);
+
+    if (bSupportsImagelessFramebuffer)
+    {
+        std::cout << "✓ Imageless Framebuffer 支持已启用" << std::endl;
+    }
+    else
+    {
+        std::cout << "⚠ Imageless Framebuffer 不支持" << std::endl;
     }
 
     GraphicsQueue = std::make_unique<FVulkanQueue>(*this, QueueIndices.GraphicsFamily.value(), EVulkanQueueType::Graphics);
@@ -968,4 +991,252 @@ int FVulkanDevice::RateDeviceSuitability(VkPhysicalDevice InDevice, VkSurfaceKHR
         << " | Score: " << Score << std::endl;
 
     return Score;
+}
+
+// 实现 CreateBuffer - 支持 Staging Buffer 传输
+std::unique_ptr<FRHIBuffer> FVulkanDevice::CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData)
+{
+    // 转换 RHI 枚举到 Vulkan 枚举
+    VkBufferUsageFlags VkUsage = 0;
+    if (Desc.Usage & ERHIBufferUsage::VertexBuffer)
+        VkUsage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    if (Desc.Usage & ERHIBufferUsage::IndexBuffer)
+        VkUsage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    if (Desc.Usage & ERHIBufferUsage::UniformBuffer)
+        VkUsage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (Desc.Usage & ERHIBufferUsage::TransferSrc)
+        VkUsage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (Desc.Usage & ERHIBufferUsage::TransferDst)
+        VkUsage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+    // 如果有初始数据且目标是 GPU Only，需要使用 Staging Buffer
+    if (InitialData && Desc.MemoryUsage == ERHIMemoryUsage::GPUOnly)
+    {
+        // 1. 创建 Staging Buffer (CPU 可写)
+        VkBufferCreateInfo StagingBufferInfo{};
+        ZeroVulkanStruct(StagingBufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+        StagingBufferInfo.size = Desc.Size;
+        StagingBufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+
+        VmaAllocationCreateInfo StagingAllocInfo{};
+        StagingAllocInfo.usage = VMA_MEMORY_USAGE_AUTO;
+        StagingAllocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                 VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+        VkBuffer StagingBuffer;
+        VmaAllocation StagingAllocation;
+        VmaAllocationInfo StagingAllocInfoResult;
+
+        VkResult Result = vmaCreateBuffer(Allocator, &StagingBufferInfo, &StagingAllocInfo,
+                                          &StagingBuffer, &StagingAllocation, &StagingAllocInfoResult);
+        if (Result != VK_SUCCESS)
+        {
+            throw std::runtime_error("创建 Staging Buffer 失败！");
+        }
+
+        // 2. 拷贝数据到 Staging Buffer
+        memcpy(StagingAllocInfoResult.pMappedData, InitialData, Desc.Size);
+
+        // 3. 创建目标 GPU Buffer
+        VkBufferCreateInfo BufferInfo{};
+        ZeroVulkanStruct(BufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+        BufferInfo.size = Desc.Size;
+        BufferInfo.usage = VkUsage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;  // 确保可以作为传输目标
+
+        VmaAllocationCreateInfo AllocInfo{};
+        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;  // GPU Local Memory
+
+        VkBuffer Buffer;
+        VmaAllocation Allocation;
+
+        Result = vmaCreateBuffer(Allocator, &BufferInfo, &AllocInfo, &Buffer, &Allocation, nullptr);
+        if (Result != VK_SUCCESS)
+        {
+            vmaDestroyBuffer(Allocator, StagingBuffer, StagingAllocation);
+            throw std::runtime_error("创建 GPU Buffer 失败！");
+        }
+
+        // 4. 执行 GPU 拷贝 (Staging -> GPU)
+        VkCommandBufferAllocateInfo CmdAllocInfo{};
+        ZeroVulkanStruct(CmdAllocInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        CmdAllocInfo.commandPool = CommandPool;
+        CmdAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        CmdAllocInfo.commandBufferCount = 1;
+
+        VkCommandBuffer CmdBuffer;
+        vkAllocateCommandBuffers(LogicalDevice, &CmdAllocInfo, &CmdBuffer);
+
+        VkCommandBufferBeginInfo BeginInfo{};
+        ZeroVulkanStruct(BeginInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+        BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+
+        vkBeginCommandBuffer(CmdBuffer, &BeginInfo);
+
+        VkBufferCopy CopyRegion{};
+        CopyRegion.srcOffset = 0;
+        CopyRegion.dstOffset = 0;
+        CopyRegion.size = Desc.Size;
+        vkCmdCopyBuffer(CmdBuffer, StagingBuffer, Buffer, 1, &CopyRegion);
+
+        vkEndCommandBuffer(CmdBuffer);
+
+        // 5. 提交并等待完成
+        VkSubmitInfo SubmitInfo{};
+        ZeroVulkanStruct(SubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO);
+        SubmitInfo.commandBufferCount = 1;
+        SubmitInfo.pCommandBuffers = &CmdBuffer;
+
+        VkQueue GraphicsQueueHandle;
+        vkGetDeviceQueue(LogicalDevice, QueueIndices.GraphicsFamily.value(), 0, &GraphicsQueueHandle);
+        vkQueueSubmit(GraphicsQueueHandle, 1, &SubmitInfo, VK_NULL_HANDLE);
+        vkQueueWaitIdle(GraphicsQueueHandle);
+
+        // 6. 清理
+        vkFreeCommandBuffers(LogicalDevice, CommandPool, 1, &CmdBuffer);
+        vmaDestroyBuffer(Allocator, StagingBuffer, StagingAllocation);
+
+        std::cout << "✓ Staging Buffer 传输完成: " << Desc.Size << " 字节 (CPU -> GPU)" << std::endl;
+
+        return std::make_unique<FVulkanBuffer>(Buffer, Allocation, Allocator, Desc);
+    }
+    else
+    {
+        // 直接创建 Buffer (不使用 Staging)
+        VkBufferCreateInfo BufferInfo{};
+        ZeroVulkanStruct(BufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+        BufferInfo.size = Desc.Size;
+        BufferInfo.usage = VkUsage;
+
+        VmaAllocationCreateInfo AllocInfo{};
+        if (Desc.MemoryUsage == ERHIMemoryUsage::CPUToGPU)
+        {
+            AllocInfo.usage = VMA_MEMORY_USAGE_AUTO;
+            AllocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                              VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        }
+        else if (Desc.MemoryUsage == ERHIMemoryUsage::GPUToCPU)
+        {
+            AllocInfo.usage = VMA_MEMORY_USAGE_AUTO;
+            AllocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+                              VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        }
+        else
+        {
+            AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        }
+
+        VkBuffer Buffer;
+        VmaAllocation Allocation;
+        VmaAllocationInfo AllocInfoResult;
+
+        VkResult Result = vmaCreateBuffer(Allocator, &BufferInfo, &AllocInfo, &Buffer, &Allocation, &AllocInfoResult);
+        if (Result != VK_SUCCESS)
+        {
+            throw std::runtime_error("创建 Buffer 失败！");
+        }
+
+        // 如果有初始数据且是 CPU 可访问的内存，直接拷贝
+        if (InitialData && AllocInfoResult.pMappedData)
+        {
+            memcpy(AllocInfoResult.pMappedData, InitialData, Desc.Size);
+        }
+
+        return std::make_unique<FVulkanBuffer>(Buffer, Allocation, Allocator, Desc);
+    }
+}
+
+// 实现 CreateTexture - 支持 Transient Attachment
+std::unique_ptr<FRHITexture> FVulkanDevice::CreateTexture(const FRHITextureDesc& Desc)
+{
+    // 转换 RHI 格式到 Vulkan 格式
+    VkFormat VkFmt = VK_FORMAT_UNDEFINED;
+    switch (Desc.Format)
+    {
+    case FRHIFormat::R8G8B8A8_UNORM:
+        VkFmt = VK_FORMAT_R8G8B8A8_UNORM;
+        break;
+    case FRHIFormat::B8G8R8A8_UNORM:
+        VkFmt = VK_FORMAT_B8G8R8A8_UNORM;
+        break;
+    default:
+        throw std::runtime_error("不支持的纹理格式！");
+    }
+
+    // 转换 RHI 使用标志到 Vulkan 使用标志
+    VkImageUsageFlags VkUsage = 0;
+    if (Desc.Usage & ERHITextureUsage::RenderTarget)
+        VkUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (Desc.Usage & ERHITextureUsage::DepthStencil)
+        VkUsage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (Desc.Usage & ERHITextureUsage::ShaderResource)
+        VkUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (Desc.Usage & ERHITextureUsage::TransientAttachment)
+        VkUsage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+
+    // 创建 VkImage
+    VkImageCreateInfo ImageInfo{};
+    ZeroVulkanStruct(ImageInfo, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    ImageInfo.imageType = VK_IMAGE_TYPE_2D;
+    ImageInfo.format = VkFmt;
+    ImageInfo.extent.width = Desc.Width;
+    ImageInfo.extent.height = Desc.Height;
+    ImageInfo.extent.depth = 1;
+    ImageInfo.mipLevels = Desc.MipLevels;
+    ImageInfo.arrayLayers = 1;
+    ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    ImageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ImageInfo.usage = VkUsage;
+    ImageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    // VMA 分配信息
+    VmaAllocationCreateInfo AllocInfo{};
+    if (Desc.bTransient || (Desc.Usage & ERHITextureUsage::TransientAttachment))
+    {
+        // Transient Attachment: 仅在 GPU 片上内存存在，不分配实际显存
+        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        AllocInfo.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        AllocInfo.priority = 1.0f;  // 高优先级
+
+        // 尝试使用 LAZILY_ALLOCATED 内存（移动端 TBDR 架构的关键优化）
+        AllocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        AllocInfo.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+
+        std::cout << "创建 Transient Attachment: " << Desc.Width << "x" << Desc.Height
+                  << " (仅片上内存)" << std::endl;
+    }
+    else
+    {
+        // 普通纹理：分配 GPU 显存
+        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    }
+
+    VkImage Image;
+    VmaAllocation Allocation;
+    VmaAllocationInfo AllocationInfo;
+
+    VkResult Result = vmaCreateImage(Allocator, &ImageInfo, &AllocInfo, &Image, &Allocation, &AllocationInfo);
+    if (Result != VK_SUCCESS)
+    {
+        throw std::runtime_error("创建纹理失败！");
+    }
+
+    // 检查是否真的使用了 LAZILY_ALLOCATED 内存
+    if (Desc.bTransient && (AllocationInfo.memoryType != UINT32_MAX))
+    {
+        VkPhysicalDeviceMemoryProperties MemProps;
+        vkGetPhysicalDeviceMemoryProperties(PhysicalDevice, &MemProps);
+
+        VkMemoryPropertyFlags MemFlags = MemProps.memoryTypes[AllocationInfo.memoryType].propertyFlags;
+        if (MemFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
+        {
+            std::cout << "  ✓ 使用 LAZILY_ALLOCATED 内存 (移动端优化)" << std::endl;
+        }
+        else
+        {
+            std::cout << "  ⚠ 未使用 LAZILY_ALLOCATED 内存 (桌面端 GPU)" << std::endl;
+        }
+    }
+
+    return std::make_unique<FVulkanTexture>(Image, Allocation, Allocator, Desc);
 }

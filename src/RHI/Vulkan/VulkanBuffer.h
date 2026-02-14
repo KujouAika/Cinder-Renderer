@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "RHI/RHIResources.h"
+#include "RHI/Vulkan/VulkanCommon.h"
 
 class FVulkanBuffer : public FRHIBuffer {
 public:

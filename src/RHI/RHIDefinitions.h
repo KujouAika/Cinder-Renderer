@@ -13,24 +13,66 @@ enum class FRHIFormat {
     B8G8R8A8_UNORM,
 };
 
+// Buffer 使用标志
+enum class ERHIBufferUsage : uint32_t {
+    None = 0,
+    VertexBuffer = 1 << 0,
+    IndexBuffer = 1 << 1,
+    UniformBuffer = 1 << 2,
+    TransferSrc = 1 << 3,  // 用于 Staging Buffer
+    TransferDst = 1 << 4,  // 用于目标 Buffer
+};
+
+inline ERHIBufferUsage operator|(ERHIBufferUsage a, ERHIBufferUsage b) {
+    return static_cast<ERHIBufferUsage>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+
+inline bool operator&(ERHIBufferUsage a, ERHIBufferUsage b) {
+    return (static_cast<uint32_t>(a) & static_cast<uint32_t>(b)) != 0;
+}
+
+// 内存使用类型
+enum class ERHIMemoryUsage {
+    GPUOnly,        // 仅 GPU 可访问 (最快，用于顶点/索引缓冲)
+    CPUToGPU,       // CPU 可写，GPU 可读 (用于 Staging Buffer)
+    GPUToCPU,       // GPU 可写，CPU 可读 (用于回读)
+};
+
 struct FRHIExtent2D {
-    uint32_t width;
-    uint32_t height;
+    uint32_t Width;
+    uint32_t Height;
 };
 
 struct FRHIBufferDesc {
     uint64_t Size;
-    // EBufferUsage Usage; // Vertex, Index, Uniform...
-    // EMemoryUsage Memory; // GPU_Only, CPU_To_GPU...
+    ERHIBufferUsage Usage = ERHIBufferUsage::None;
+    ERHIMemoryUsage MemoryUsage = ERHIMemoryUsage::GPUOnly;
 };
+
+// Texture 使用标志
+enum class ERHITextureUsage : uint32_t {
+    None = 0,
+    RenderTarget = 1 << 0,      // 用作渲染目标
+    DepthStencil = 1 << 1,      // 用作深度/模板缓冲
+    ShaderResource = 1 << 2,    // 用作着色器资源
+    TransientAttachment = 1 << 3, // 瞬态附件 (仅在 GPU 片上内存存在)
+};
+
+inline ERHITextureUsage operator|(ERHITextureUsage a, ERHITextureUsage b) {
+    return static_cast<ERHITextureUsage>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+
+inline bool operator&(ERHITextureUsage a, ERHITextureUsage b) {
+    return (static_cast<uint32_t>(a) & static_cast<uint32_t>(b)) != 0;
+}
 
 struct FRHITextureDesc {
     uint32_t Width;
     uint32_t Height;
     uint32_t MipLevels;
     FRHIFormat Format;
-    // ETextureUsage Usage; // RenderTarget, ShaderResource...
-    // EMemoryUsage Memory; // GPU_Only, CPU_To_GPU...
+    ERHITextureUsage Usage = ERHITextureUsage::None;
+    bool bTransient = false;  // 是否为瞬态附件 (Transient Attachment)
 };
 
 struct FRHIPipelineDesc {
