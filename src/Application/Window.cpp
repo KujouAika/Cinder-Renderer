@@ -75,11 +75,11 @@ void FWindow::PollEvents()
 
     if (bFramebufferResized)
     {
-        int width = 0, height = 0;
-        GetSize(width, height);
+        int NewWidth = 0, NewHeight = 0;
+        GetSize(NewWidth, NewHeight);
 
         // 最小化暂停渲染等待窗口恢复。
-        while (width == 0 || height == 0)
+        while (NewWidth == 0 || NewHeight == 0)
         {
             SDL_WaitEvent(&event); // 阻塞等待新事件，降低 CPU 占用
             if (event.type == SDL_QUIT)
@@ -87,7 +87,7 @@ void FWindow::PollEvents()
                 bIsRunning = false;
                 break;
             }
-            GetSize(width, height);
+            GetSize(NewWidth, NewHeight);
         }
     }
 }

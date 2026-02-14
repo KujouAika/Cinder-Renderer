@@ -4,8 +4,8 @@
 
 class FVulkanBuffer : public FRHIBuffer {
 public:
-    FVulkanBuffer(VkBuffer buffer, VmaAllocation allocation, VmaAllocator allocator, const FRHIBufferDesc& desc)
-        : FRHIBuffer(desc), Buffer(buffer), Allocation(allocation), Allocator(allocator) {
+    FVulkanBuffer(VkBuffer Buffer, VmaAllocation Allocation, VmaAllocator Allocator, const FRHIBufferDesc& Desc)
+        : FRHIBuffer(Desc), Buffer(Buffer), Allocation(Allocation), Allocator(Allocator) {
     }
 
     virtual ~FVulkanBuffer() {

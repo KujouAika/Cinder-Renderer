@@ -35,7 +35,7 @@ public:
 
     virtual void Init() override;
     virtual void Destroy() override;
-    virtual void Resize(const uint32_t& Width, const uint32_t& Height) override;
+    virtual void Resize(uint32_t Width, uint32_t Height) override;
     virtual FRHICommandList* BeginFrame() override;
     virtual void EndFrame() override;
     virtual void WaitUntilIdle() override;
@@ -48,8 +48,6 @@ public:
     virtual std::unique_ptr<FRHITexture> CreateTexture(const FRHITextureDesc& Desc) override;
 
     uint32_t GetCurrentImageIndex() const;
-    //virtual std::shared_ptr<FRHIPipeline> CreateGraphicsPipeline(const FRHIPipelineDesc& Desc) override;
-    //virtual std::shared_ptr<FRHIShader> CreateShader(const std::vector<char>& Code, EShaderType Type) override;
 
     VkSurfaceKHR GetSurface() const { check(Surface != VK_NULL_HANDLE); return Surface; }
     VkPhysicalDevice GetPhysicalDevice() const { check(PhysicalDevice != VK_NULL_HANDLE); return PhysicalDevice; }

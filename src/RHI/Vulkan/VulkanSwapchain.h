@@ -19,19 +19,19 @@ struct FSwapchainSupportDetails
 class FVulkanSwapchain: public FRHISwapchain
 {
 public:
-    FVulkanSwapchain(VkInstance& InstanceRef, const uint32_t& InWidth, const uint32_t& InHeight, FVulkanDevice& InDeviceRef, FWindow& InWindowRef);
+    FVulkanSwapchain(VkInstance& InstanceRef, uint32_t InWidth, uint32_t InHeight, FVulkanDevice& InDeviceRef, FWindow& InWindowRef);
     virtual ~FVulkanSwapchain();
 
-    virtual void Resize(const uint32_t& Width, const uint32_t& Height) override;
+    virtual void Resize(uint32_t Width, uint32_t Height) override;
     virtual bool GetNextImage(uint32_t& OutImageIndex, void* InSignalSemaphore) override;
     virtual bool Present(uint32_t ImageIndex, void* InWaitSemaphore) override;
 
-    void Create(VkInstance& InstanceRef, const uint32_t& Width, const uint32_t& Height);
+    void Create(VkInstance& InstanceRef, uint32_t Width, uint32_t Height);
     void Cleanup();
 
-    virtual FRHIFormat GetFormat() const override
+    virtual ERHIFormat GetFormat() const override
     {
-        return FRHIFormat::R8G8B8A8_UNORM; // TODO: FRHIFormat 需匹配 SwapchainImageFormat
+        return ERHIFormat::R8G8B8A8_UNORM; // TODO: ERHIFormat 需匹配 SwapchainImageFormat
     }
     virtual uint32_t GetImageCount() const override
     {
@@ -51,7 +51,7 @@ public:
     static FSwapchainSupportDetails QuerySwapChainSupport(VkPhysicalDevice PhysicalDevice, VkSurfaceKHR Surface);
     static VkSurfaceFormatKHR ChooseSwapSurfaceFormat(std::span<const VkSurfaceFormatKHR> AvailableFormats);
     static VkPresentModeKHR ChooseSwapPresentMode(std::span<const VkPresentModeKHR> AvailablePresentModes);
-    static VkExtent2D ChooseSwapExtent(const VkSurfaceCapabilitiesKHR& Capabilities, FWindow& Window, const int& Width, const int& Height);
+    static VkExtent2D ChooseSwapExtent(const VkSurfaceCapabilitiesKHR& Capabilities, FWindow& Window, int Width, int Height);
 
 private:
     FVulkanDevice& DeviceRef;

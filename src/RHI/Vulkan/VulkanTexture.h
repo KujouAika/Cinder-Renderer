@@ -3,8 +3,8 @@
 
 class FVulkanTexture : public FRHITexture {
 public:
-    FVulkanTexture(VkImage image, VmaAllocation allocation, VmaAllocator allocator, const FRHITextureDesc& desc)
-        : FRHITexture(desc), Image(image), Allocation(allocation), Allocator(allocator) {
+    FVulkanTexture(VkImage Image, VmaAllocation Allocation, VmaAllocator Allocator, const FRHITextureDesc& Desc)
+        : FRHITexture(Desc), Image(Image), Allocation(Allocation), Allocator(Allocator) {
     }
 
     virtual ~FVulkanTexture() {
@@ -26,13 +26,13 @@ private:
 class FVulkanTextureView : public FRHITextureView {
 public:
     // 拥有所有权的构造函数
-    FVulkanTextureView(VkImageView view, VkDevice device)
-        : View(view), LogicalDevice(device), bOwnsView(true) {
+    FVulkanTextureView(VkImageView View, VkDevice Device)
+        : View(View), LogicalDevice(Device), bOwnsView(true) {
     }
 
     // 不拥有所有权的构造函数（用于交换链图像视图）
-    FVulkanTextureView(VkImageView view, VkDevice device, bool ownsView)
-        : View(view), LogicalDevice(device), bOwnsView(ownsView) {
+    FVulkanTextureView(VkImageView View, VkDevice Device, bool bOwnsView)
+        : View(View), LogicalDevice(Device), bOwnsView(bOwnsView) {
     }
 
     virtual ~FVulkanTextureView() {

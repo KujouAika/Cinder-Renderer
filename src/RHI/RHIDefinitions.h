@@ -2,13 +2,13 @@
 
 class FRHITextureView;
 
-enum class FRHIBackend {
+enum class ERHIBackend {
     Vulkan,
     DirectX12,
     Metal
 };
 
-enum class FRHIFormat {
+enum class ERHIFormat {
     R8G8B8A8_UNORM,
     B8G8R8A8_UNORM,
 };
@@ -70,7 +70,7 @@ struct FRHITextureDesc {
     uint32_t Width;
     uint32_t Height;
     uint32_t MipLevels;
-    FRHIFormat Format;
+    ERHIFormat Format;
     ERHITextureUsage Usage = ERHITextureUsage::None;
     bool bTransient = false;  // 是否为瞬态附件 (Transient Attachment)
 };

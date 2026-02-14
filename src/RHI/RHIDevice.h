@@ -10,7 +10,7 @@ public:
     virtual ~FRHIDevice() = default;
     virtual void Init() = 0;
     virtual void Destroy() = 0;
-    virtual void Resize(const uint32_t& width, const uint32_t& height) = 0;
+    virtual void Resize(uint32_t Width, uint32_t Height) = 0;
 
     virtual void WaitUntilIdle() = 0;
 
@@ -23,7 +23,4 @@ public:
     // 资源创建接口
     virtual std::unique_ptr<FRHIBuffer> CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData = nullptr) = 0;
     virtual std::unique_ptr<FRHITexture> CreateTexture(const FRHITextureDesc& Desc) = 0;
-
-    //virtual std::shared_ptr<FRHIPipeline> CreateGraphicsPipeline(const FRHIPipelineDesc& desc) = 0;
-    //virtual std::shared_ptr<FRHIShader> CreateShader(const std::vector<uint8_t>& code, EShaderType type) = 0;
 };
