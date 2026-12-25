@@ -67,6 +67,7 @@ function(compile_shader SHADER_SOURCE PROFILE ENTRY_POINT OUTPUT_FILENAME)
         COMMAND ${SPIRV_VAL_EXECUTABLE} --target-env vulkan1.3 ${FULL_OUTPUT_PATH}
         MAIN_DEPENDENCY ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE}
         DEPENDS
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/SdfCommon.hlsli
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ShadowCommon.hlsli
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/SkyAtmosphereCommon.hlsli
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ToneMapping.hlsli
@@ -123,6 +124,11 @@ compile_shader("shaders/PostProcessBloom.hlsl"       "cs_6_6" "CSBloomDownsample
 compile_shader("shaders/PostProcessBloom.hlsl"       "cs_6_6" "CSBloomUpsample"        "PostProcessBloomUpsample.comp.spv")
 compile_shader("shaders/PostProcessToneMap.hlsl"     "vs_6_6" "VSMain"                 "PostProcessToneMap.vert.spv")
 compile_shader("shaders/PostProcessToneMap.hlsl"     "ps_6_6" "PSMain"                 "PostProcessToneMap.frag.spv")
+compile_shader("shaders/GlobalSdf.hlsl"              "cs_6_6" "CSClearClipmap"          "GlobalSdfClear.comp.spv" -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/GlobalSdf.hlsl"              "cs_6_6" "CSCullClipmapInstances"  "GlobalSdfCull.comp.spv"  -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/GlobalSdf.hlsl"              "cs_6_6" "CSSplatClipmapInstances" "GlobalSdfSplat.comp.spv" -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/SdfDebug.hlsl"               "vs_6_6" "VSMain"                  "SdfDebug.vert.spv")
+compile_shader("shaders/SdfDebug.hlsl"               "ps_6_6" "PSMain"                  "SdfDebug.frag.spv"       -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 
 # Target 管理 Shader 任务
 add_custom_target(CompileShaders ALL DEPENDS ${ALL_GENERATED_SPV_FILES})
@@ -205,12 +211,16 @@ endif()
 # 10. Scene 模块 (几何池、程序化网格、Reverse-Z 相机)
 # ==============================================================================
 add_library(CinderScene STATIC
+    src/Scene/BinaryMeshAsset.cpp
+    src/Scene/BinaryMeshAsset.h
     src/Scene/Camera.cpp
     src/Scene/Camera.h
     src/Scene/CascadedShadowMap.cpp
     src/Scene/CascadedShadowMap.h
     src/Scene/GeometryPool.cpp
     src/Scene/GeometryPool.h
+    src/Scene/GlobalSdfClipmap.cpp
+    src/Scene/GlobalSdfClipmap.h
     src/Scene/GpuScene.cpp
     src/Scene/GpuScene.h
     src/Scene/HiZPyramid.cpp

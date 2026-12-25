@@ -1,9 +1,13 @@
 ﻿#include "Application/Application.h"
 #include "RHI/Vulkan/VulkanDevice.h"
+#include "Scene/BinaryMeshAsset.h"
 #include "Scene/SceneBuilder.h"
 #include <SDL2/SDL.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <unordered_map>
@@ -755,112 +759,248 @@ void FApplication::BuildScene()
 
     MaterialManager.BuildGpuBuffer(*RHIDevice);
 
-    // 5. 注册 5 种逻辑基础网格的 4 级 Multi-LOD 层次 (20 个连续网格桶: BaseMeshId * 4 + LodLevel)
-    auto RegisterLodGroup = [&](
-        const std::array<FMeshData, MAX_LOD_LEVELS>& InLodMeshes,
-        const std::array<float, MAX_LOD_LEVELS>& InErrors) -> uint32_t
+    // 5. 加载或烘焙 5 种逻辑基础网格的自定义二进制 .cmesh 资产 (每基础网格含 4 级 LOD + 预构建 Meshlet + 32^3 局部 SDF)
+    const std::filesystem::path CacheDir = Config.AssetCacheDir.empty()
+        ? (std::filesystem::current_path() / "Assets")
+        : std::filesystem::path(Config.AssetCacheDir);
+    const std::string ModeSuffix = Config.bHighPoly ? "_hp.cmesh" : "_std.cmesh";
+
+    struct FBaseMeshSpec
     {
-        check((GeometryPool.GetMeshCount() % MAX_LOD_LEVELS) == 0U);
-        const uint32_t BaseMeshId = GeometryPool.GetMeshCount() / MAX_LOD_LEVELS;
-        for (uint32_t Lod = 0U; Lod < MAX_LOD_LEVELS; ++Lod)
-        {
-            GeometryPool.AddMesh(InLodMeshes[Lod], InErrors[Lod]);
-        }
-        return BaseMeshId;
+        std::string Name;
+        std::array<float, MAX_LOD_LEVELS> Errors;
+        std::function<std::array<FMeshData, MAX_LOD_LEVELS>()> Generator;
     };
 
-    FSceneMeshPalette MeshPalette{};
-    // Plane (BaseMeshId = 0): LOD0..3 均保持单面片（Error=0 -> 始终使用 LOD0）
-    {
-        const FMeshData PlaneMesh = FMeshGenerator::CreatePlane(180.0f, 180.0f, 90.0f);
-        MeshPalette.PlaneMeshId = RegisterLodGroup(
-            { PlaneMesh, PlaneMesh, PlaneMesh, PlaneMesh },
-            { 0.0f, 0.0f, 0.0f, 0.0f });
-    }
+    std::array<FBaseMeshSpec, 5> MeshSpecs;
+    MeshSpecs[0] = {
+        "plane",
+        { 0.0f, 0.0f, 0.0f, 0.0f },
+        []()
+        {
+            const FMeshData PlaneMesh = FMeshGenerator::CreatePlane(180.0f, 180.0f, 90.0f);
+            return std::array<FMeshData, MAX_LOD_LEVELS>{ PlaneMesh, PlaneMesh, PlaneMesh, PlaneMesh };
+        }
+    };
 
     if (Config.bHighPoly)
     {
-        // Cube (BaseMeshId = 1): 192 -> 48 -> 12 -> 12 tris
-        const FMeshData BaseCube = FMeshGenerator::CreateCube(1.0f);
-        MeshPalette.CubeMeshId = RegisterLodGroup(
+        MeshSpecs[1] = {
+            "cube",
+            { 0.0f, 0.004f, 0.012f, 0.012f },
+            []()
             {
-                FMeshGenerator::CreateSubdividedCube(1.0f, 4),
-                FMeshGenerator::CreateSubdividedCube(1.0f, 2),
-                BaseCube,
-                BaseCube
-            },
-            { 0.0f, 0.004f, 0.012f, 0.012f });
-
-        // Sphere (BaseMeshId = 2): 48x32 -> 28x18 -> 16x10 -> 8x6
-        MeshPalette.SphereMeshId = RegisterLodGroup(
+                const FMeshData BaseCube = FMeshGenerator::CreateCube(1.0f);
+                return std::array<FMeshData, MAX_LOD_LEVELS>{
+                    FMeshGenerator::CreateSubdividedCube(1.0f, 4),
+                    FMeshGenerator::CreateSubdividedCube(1.0f, 2),
+                    BaseCube,
+                    BaseCube
+                };
+            }
+        };
+        MeshSpecs[2] = {
+            "sphere",
+            { 0.0f, 0.0045f, 0.016f, 0.055f },
+            []()
             {
-                FMeshGenerator::CreateSphere(0.5f, 48, 32),
-                FMeshGenerator::CreateSphere(0.5f, 28, 18),
-                FMeshGenerator::CreateSphere(0.5f, 16, 10),
-                FMeshGenerator::CreateSphere(0.5f, 8, 6)
-            },
-            { 0.0f, 0.0045f, 0.016f, 0.055f });
-
-        // Torus (BaseMeshId = 3): 48x24 -> 32x16 -> 18x10 -> 10x6
-        MeshPalette.TorusMeshId = RegisterLodGroup(
+                return std::array<FMeshData, MAX_LOD_LEVELS>{
+                    FMeshGenerator::CreateSphere(0.5f, 48, 32),
+                    FMeshGenerator::CreateSphere(0.5f, 28, 18),
+                    FMeshGenerator::CreateSphere(0.5f, 16, 10),
+                    FMeshGenerator::CreateSphere(0.5f, 8, 6)
+                };
+            }
+        };
+        MeshSpecs[3] = {
+            "torus",
+            { 0.0f, 0.005f, 0.018f, 0.058f },
+            []()
             {
-                FMeshGenerator::CreateTorus(0.45f, 0.17f, 48, 24),
-                FMeshGenerator::CreateTorus(0.45f, 0.17f, 32, 16),
-                FMeshGenerator::CreateTorus(0.45f, 0.17f, 18, 10),
-                FMeshGenerator::CreateTorus(0.45f, 0.17f, 10, 6)
-            },
-            { 0.0f, 0.005f, 0.018f, 0.058f });
-
-        // Cylinder (BaseMeshId = 4): 48 -> 24 -> 12 -> 8 segs
-        MeshPalette.CylinderMeshId = RegisterLodGroup(
+                return std::array<FMeshData, MAX_LOD_LEVELS>{
+                    FMeshGenerator::CreateTorus(0.45f, 0.17f, 48, 24),
+                    FMeshGenerator::CreateTorus(0.45f, 0.17f, 32, 16),
+                    FMeshGenerator::CreateTorus(0.45f, 0.17f, 18, 10),
+                    FMeshGenerator::CreateTorus(0.45f, 0.17f, 10, 6)
+                };
+            }
+        };
+        MeshSpecs[4] = {
+            "cylinder",
+            { 0.0f, 0.004f, 0.015f, 0.045f },
+            []()
             {
-                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 48),
-                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 24),
-                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 12),
-                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 8)
-            },
-            { 0.0f, 0.004f, 0.015f, 0.045f });
-
+                return std::array<FMeshData, MAX_LOD_LEVELS>{
+                    FMeshGenerator::CreateCylinder(0.4f, 1.0f, 48),
+                    FMeshGenerator::CreateCylinder(0.4f, 1.0f, 24),
+                    FMeshGenerator::CreateCylinder(0.4f, 1.0f, 12),
+                    FMeshGenerator::CreateCylinder(0.4f, 1.0f, 8)
+                };
+            }
+        };
         std::cout << "已启用高面数 4-Level Multi-LOD 模式 (--high-poly): 5 基础网格 x 4 LOD = 20 桶" << std::endl;
     }
     else
     {
-        // Standard Cube (BaseMeshId = 1): 12 tris across LOD0..3 (Error=0 -> 始终使用 LOD0)
-        const FMeshData BaseCube = FMeshGenerator::CreateCube(1.0f);
-        MeshPalette.CubeMeshId = RegisterLodGroup(
-            { BaseCube, BaseCube, BaseCube, BaseCube },
-            { 0.0f, 0.0f, 0.0f, 0.0f });
-
-        // Standard Sphere (BaseMeshId = 2): 28x18 -> 18x12 -> 12x8 -> 8x6
-        MeshPalette.SphereMeshId = RegisterLodGroup(
+        MeshSpecs[1] = {
+            "cube",
+            { 0.0f, 0.0f, 0.0f, 0.0f },
+            []()
             {
-                FMeshGenerator::CreateSphere(0.5f, 28, 18),
-                FMeshGenerator::CreateSphere(0.5f, 18, 12),
-                FMeshGenerator::CreateSphere(0.5f, 12, 8),
-                FMeshGenerator::CreateSphere(0.5f, 8, 6)
-            },
-            { 0.0f, 0.008f, 0.022f, 0.055f });
-
-        // Standard Torus (BaseMeshId = 3): 32x18 -> 20x12 -> 14x8 -> 10x6
-        MeshPalette.TorusMeshId = RegisterLodGroup(
+                const FMeshData BaseCube = FMeshGenerator::CreateCube(1.0f);
+                return std::array<FMeshData, MAX_LOD_LEVELS>{ BaseCube, BaseCube, BaseCube, BaseCube };
+            }
+        };
+        MeshSpecs[2] = {
+            "sphere",
+            { 0.0f, 0.008f, 0.022f, 0.055f },
+            []()
             {
-                FMeshGenerator::CreateTorus(0.45f, 0.17f, 32, 18),
-                FMeshGenerator::CreateTorus(0.45f, 0.17f, 20, 12),
-                FMeshGenerator::CreateTorus(0.45f, 0.17f, 14, 8),
-                FMeshGenerator::CreateTorus(0.45f, 0.17f, 10, 6)
-            },
-            { 0.0f, 0.009f, 0.024f, 0.058f });
-
-        // Standard Cylinder (BaseMeshId = 4): 24 -> 16 -> 10 -> 8 segs
-        MeshPalette.CylinderMeshId = RegisterLodGroup(
+                return std::array<FMeshData, MAX_LOD_LEVELS>{
+                    FMeshGenerator::CreateSphere(0.5f, 28, 18),
+                    FMeshGenerator::CreateSphere(0.5f, 18, 12),
+                    FMeshGenerator::CreateSphere(0.5f, 12, 8),
+                    FMeshGenerator::CreateSphere(0.5f, 8, 6)
+                };
+            }
+        };
+        MeshSpecs[3] = {
+            "torus",
+            { 0.0f, 0.009f, 0.024f, 0.058f },
+            []()
             {
-                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 24),
-                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 16),
-                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 10),
-                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 8)
-            },
-            { 0.0f, 0.007f, 0.020f, 0.045f });
+                return std::array<FMeshData, MAX_LOD_LEVELS>{
+                    FMeshGenerator::CreateTorus(0.45f, 0.17f, 32, 18),
+                    FMeshGenerator::CreateTorus(0.45f, 0.17f, 20, 12),
+                    FMeshGenerator::CreateTorus(0.45f, 0.17f, 14, 8),
+                    FMeshGenerator::CreateTorus(0.45f, 0.17f, 10, 6)
+                };
+            }
+        };
+        MeshSpecs[4] = {
+            "cylinder",
+            { 0.0f, 0.007f, 0.020f, 0.045f },
+            []()
+            {
+                return std::array<FMeshData, MAX_LOD_LEVELS>{
+                    FMeshGenerator::CreateCylinder(0.4f, 1.0f, 24),
+                    FMeshGenerator::CreateCylinder(0.4f, 1.0f, 16),
+                    FMeshGenerator::CreateCylinder(0.4f, 1.0f, 10),
+                    FMeshGenerator::CreateCylinder(0.4f, 1.0f, 8)
+                };
+            }
+        };
     }
+
+    const auto AssetStartTime = std::chrono::high_resolution_clock::now();
+    uint32_t LoadedCount = 0U;
+    uint32_t BakedCount = 0U;
+    std::array<FCmeshAsset, 5> LoadedAssets;
+    std::array<uint32_t, 5> BaseMeshIds{};
+
+    for (size_t i = 0; i < MeshSpecs.size(); ++i)
+    {
+        const FBaseMeshSpec& Spec = MeshSpecs[i];
+        const std::filesystem::path AssetPath = CacheDir / (Spec.Name + ModeSuffix);
+        FCmeshAsset& Asset = LoadedAssets[i];
+        bool bLoadedFromCache = false;
+
+        if (!Config.bRebakeAssets && std::filesystem::exists(AssetPath))
+        {
+            std::string LoadError;
+            if (FBinaryMeshAsset::LoadFromFile(AssetPath, Config.bHighPoly, Asset, &LoadError))
+            {
+                Asset.Name = Spec.Name;
+                bLoadedFromCache = true;
+                ++LoadedCount;
+            }
+            else
+            {
+                std::cerr << "[AssetCache] 警告：缓存文件校验失败，将重新烘焙 " << AssetPath.string()
+                          << " (" << LoadError << ")" << std::endl;
+            }
+        }
+
+        if (!bLoadedFromCache)
+        {
+            const auto LodMeshes = Spec.Generator();
+            Asset = FBinaryMeshAsset::BuildFromLods(Spec.Name, LodMeshes, Spec.Errors, Config.bHighPoly);
+            FBinaryMeshAsset::SaveToFile(AssetPath, Asset);
+            ++BakedCount;
+        }
+
+        BaseMeshIds[i] = GeometryPool.AddMeshPrebuilt(Asset);
+    }
+
+    const auto AssetEndTime = std::chrono::high_resolution_clock::now();
+    const double AssetElapsedMs =
+        std::chrono::duration<double, std::milli>(AssetEndTime - AssetStartTime).count();
+
+    uint32_t VerifyPassedCount = 0U;
+    uint32_t VerifyErrorCount = 0U;
+    if (Config.bVerifyAssets)
+    {
+        for (size_t i = 0; i < MeshSpecs.size(); ++i)
+        {
+            std::string FailureMsg;
+            const uint32_t TestGlobalVertOffset = static_cast<uint32_t>((i + 1U) * 1024U);
+            if (FBinaryMeshAsset::VerifyRoundTrip(LoadedAssets[i], TestGlobalVertOffset, FailureMsg))
+            {
+                ++VerifyPassedCount;
+            }
+            else
+            {
+                ++VerifyErrorCount;
+                std::cerr << "[VerifyAssets] FAIL (" << MeshSpecs[i].Name << "): " << FailureMsg << std::endl;
+            }
+        }
+    }
+
+    char CacheSummaryBuf[96];
+    if (BakedCount == 0U)
+    {
+        std::cout << "[AssetCache] Loaded " << LoadedCount << " meshes from cache ("
+                  << std::fixed << std::setprecision(2) << AssetElapsedMs << " ms, dir="
+                  << CacheDir.string() << ")" << std::defaultfloat << std::endl;
+        std::snprintf(CacheSummaryBuf, sizeof(CacheSummaryBuf), "Loaded %u/5 (%.2f ms)", LoadedCount, AssetElapsedMs);
+    }
+    else if (LoadedCount == 0U)
+    {
+        std::cout << "[AssetCache] Baked " << BakedCount << " meshes ("
+                  << std::fixed << std::setprecision(2) << AssetElapsedMs << " ms, dir="
+                  << CacheDir.string() << ")" << std::defaultfloat << std::endl;
+        std::snprintf(CacheSummaryBuf, sizeof(CacheSummaryBuf), "Baked %u/5 (%.1f ms)", BakedCount, AssetElapsedMs);
+    }
+    else
+    {
+        std::cout << "[AssetCache] Loaded " << LoadedCount << ", Baked " << BakedCount << " meshes ("
+                  << std::fixed << std::setprecision(2) << AssetElapsedMs << " ms, dir="
+                  << CacheDir.string() << ")" << std::defaultfloat << std::endl;
+        std::snprintf(CacheSummaryBuf, sizeof(CacheSummaryBuf), "Loaded %u / Baked %u (%.1f ms)", LoadedCount, BakedCount, AssetElapsedMs);
+    }
+    AssetCacheSummary = CacheSummaryBuf;
+
+    if (Config.bVerifyAssets)
+    {
+        bAssetVerifyPassed = (VerifyErrorCount == 0U && VerifyPassedCount == MeshSpecs.size());
+        if (bAssetVerifyPassed)
+        {
+            std::cout << "[VerifyAssets] PASS (" << VerifyPassedCount << "/" << MeshSpecs.size()
+                      << " meshes, 0 errors)" << std::endl;
+        }
+        else
+        {
+            std::cerr << "[VerifyAssets] FAIL (" << VerifyPassedCount << "/" << MeshSpecs.size()
+                      << " meshes passed, " << VerifyErrorCount << " errors)" << std::endl;
+        }
+    }
+
+    FSceneMeshPalette MeshPalette{};
+    MeshPalette.PlaneMeshId    = BaseMeshIds[0];
+    MeshPalette.CubeMeshId     = BaseMeshIds[1];
+    MeshPalette.SphereMeshId   = BaseMeshIds[2];
+    MeshPalette.TorusMeshId    = BaseMeshIds[3];
+    MeshPalette.CylinderMeshId = BaseMeshIds[4];
 
     GeometryPool.BuildGpuBuffers(*RHIDevice);
 
@@ -872,6 +1012,13 @@ void FApplication::BuildScene()
         Config.InstanceCount);
 
     GpuScene.BuildGpuBuffers(*RHIDevice, GeometryPool, std::move(Instances));
+
+    // 6b. 初始化 Global 3-Clipmap SDF 子系统（上传 32^3 局部 SDF 与分配 3 x 4 MB 嵌套 Clipmap）
+    GlobalSdfClipmap.Init(
+        *RHIDevice,
+        GeometryPool,
+        GpuScene.GetInstanceCount(),
+        RHIDevice->GetSwapchain()->GetFormat());
 
     // 7. 初始化 GPU-Driven 3-Cascade CSM 阴影子系统（按 Multi-LOD 可见槽容量分配）
     CascadedShadowMap.Init(
@@ -1063,6 +1210,14 @@ void FApplication::UpdateCameraInput(float InDeltaTime)
     }
     bPrevKey8Down = bKey8Down;
 
+    const bool bKey9Down = AppWindow->IsKeyDown(SDL_SCANCODE_9);
+    if (bKey9Down && !bPrevKey9Down)
+    {
+        ActiveVizMode = EDebugVizMode::Sdf;
+        std::cout << "可视化模式已切换: Global SDF (3-Clipmap 全屏 Sphere Tracing)" << std::endl;
+    }
+    bPrevKey9Down = bKey9Down;
+
     // 交互式 L 键实时切换 3-Cascade CSM 动态阴影
     const bool bKeyLDown = AppWindow->IsKeyDown(SDL_SCANCODE_L);
     if (bKeyLDown && !bPrevKeyLDown)
@@ -1213,6 +1368,7 @@ void FApplication::ReleaseSceneResources()
         FrameBuffer.Reset();
     }
     CascadedShadowMap.Release();
+    GlobalSdfClipmap.Release();
     GpuScene.ReleaseGpuBuffers();
     MaterialManager.ReleaseGpuBuffer();
     GeometryPool.ReleaseGpuBuffers();
@@ -1254,17 +1410,45 @@ int FApplication::Run()
     std::unordered_map<std::string, double> TimingScopeSumsMs;
     std::unordered_map<std::string, uint32_t> TimingScopeCounts;
 
+    // Stage 15: 单独捕获冷帧 (Frame 0) 与稳态帧 GlobalSdf GPU 合成耗时
+    double ColdGlobalSdfComposeMs = 0.0;
+    double LastGlobalSdfComposeMs = 0.0;
+    bool bHasGlobalSdfComposeTiming = false;
+    double SteadyGlobalSdfSumMs = 0.0;
+    uint32_t SteadyGlobalSdfFrames = 0U;
+
     auto AccumulateGpuTimings = [&](int64_t InResolvedFrameNumber, const std::vector<FGpuTimingResult>& InTimings)
     {
         if (InResolvedFrameNumber < 0 || InTimings.empty())
         {
             return;
         }
+
+        double FrameGlobalSdfMs = 0.0;
+        bool bFrameRebuiltGlobalSdf = false;
+        for (const FGpuTimingResult& Item : InTimings)
+        {
+            if (Item.Name == "GlobalSdf")
+            {
+                FrameGlobalSdfMs = Item.DurationMs;
+                bFrameRebuiltGlobalSdf = true;
+                LastGlobalSdfComposeMs = Item.DurationMs;
+                if (!bHasGlobalSdfComposeTiming)
+                {
+                    ColdGlobalSdfComposeMs = Item.DurationMs;
+                    bHasGlobalSdfComposeTiming = true;
+                }
+            }
+        }
+
         if (static_cast<uint32_t>(InResolvedFrameNumber) < MinSteadyFrame)
         {
             return;
         }
         ++SteadyTimingFrameCount;
+        SteadyGlobalSdfSumMs += bFrameRebuiltGlobalSdf ? FrameGlobalSdfMs : 0.0;
+        ++SteadyGlobalSdfFrames;
+
         for (const FGpuTimingResult& Item : InTimings)
         {
             if (TimingScopeSumsMs.find(Item.Name) == TimingScopeSumsMs.end())
@@ -1464,6 +1648,12 @@ int FApplication::Run()
                 HudState.bHasLiveStats = bHasLiveCullStats;
                 HudState.bHasShadowStats = bHasLiveShadowStats;
                 HudState.HiZMaxMip = MaxHiZMip;
+
+                HudState.AssetCacheSummary = AssetCacheSummary;
+                HudState.GlobalSdfMemoryMb = GlobalSdfClipmap.GetTotalMemoryMb();
+                HudState.GlobalSdfRebuildCount = GlobalSdfClipmap.GetTotalRebuildCount();
+                HudState.GlobalSdfLastComposeMs = LastGlobalSdfComposeMs;
+                HudState.bHasGlobalSdfComposeTiming = bHasGlobalSdfComposeTiming;
 
                 HudState.PipelineMode = static_cast<int>(ActivePipelineMode);
                 HudState.RenderPath = static_cast<int>(ActiveRenderPath);
@@ -1688,6 +1878,13 @@ int FApplication::Run()
                 HiZPyramid.GetDepthSampledSlot(),
                 HdrColorUavSlot);
 
+            GlobalSdfClipmap.UpdateFrameData(
+                FrameSlot,
+                Camera,
+                SunDir,
+                Swapchain->GetFormat(),
+                Swapchain->IsHdr10Active());
+
             // 更新当前 Frame-in-Flight 槽位的 FrameData BDA Buffer
             FGpuFrameData FrameData{};
             FrameData.ViewMatrix = ViewMat;
@@ -1796,9 +1993,10 @@ int FApplication::Run()
             Scissor.Height = Extent.Height;
 
             // =================================================================
-            // 0. GPU-Driven 3-Cascade CSM 阴影剔除与深度光栅化 Pass
+            // 0. Global 3-Clipmap SDF 增量脏更新 + GPU-Driven 3-Cascade CSM 阴影 Pass
             // =================================================================
             CmdList->BeginGpuTimestamp("FrameTotal");
+            GlobalSdfClipmap.RecordUpdatePass(CmdList, FrameSlot, GpuScene);
             if (bShadowsEnabled)
             {
                 CascadedShadowMap.RecordShadowPass(CmdList, FrameSlot, GeometryPool, GpuScene);
@@ -2521,7 +2719,7 @@ int FApplication::Run()
             // =================================================================
             // 5. 64-Bit Visibility Buffer 全屏延迟材质重建与解析梯度 PBR 着色 Pass (写入 16-bit HdrColorTexture)
             // =================================================================
-            if (bUseVisBuffer && ActiveVizMode != EDebugVizMode::HiZ)
+            if (bUseVisBuffer && ActiveVizMode != EDebugVizMode::HiZ && ActiveVizMode != EDebugVizMode::Sdf)
             {
                 CmdList->BeginGpuTimestamp("VisBufferShade");
                 CmdList->ResourceBarrier({
@@ -2576,8 +2774,9 @@ int FApplication::Run()
 
             // =================================================================
             // 6. Hillaire (EGSR 2020) 物理天空大气与空气透视 + Dual-Kawase Bloom & ToneMapping 后处理 Pass
+            //    或 Global SDF Sphere Tracing (--viz sdf) / Hi-Z 深度金字塔 (--viz hiz) 直出交换链
             // =================================================================
-            if (ActiveVizMode != EDebugVizMode::HiZ)
+            if (ActiveVizMode != EDebugVizMode::HiZ && ActiveVizMode != EDebugVizMode::Sdf)
             {
                 if (bAtmosphereEnabled)
                 {
@@ -2606,6 +2805,13 @@ int FApplication::Run()
                     HdrColorSampledSlot,
                     Swapchain,
                     PostParams);
+            }
+            else if (ActiveVizMode == EDebugVizMode::Sdf)
+            {
+                // =============================================================
+                // 6a. Stage 15 Global 3-Clipmap SDF 全屏 Sphere Tracing 调试可视化 (--viz sdf 或按 9 键)
+                // =============================================================
+                GlobalSdfClipmap.RecordDebugPass(CmdList, FrameSlot, Swapchain);
             }
             else
             {
@@ -2747,6 +2953,18 @@ int FApplication::Run()
         std::cout << std::defaultfloat << std::endl;
     }
 
+    if (GlobalSdfClipmap.IsInitialized())
+    {
+        const double SteadyGlobalSdfAvgMs = (SteadyGlobalSdfFrames > 0U)
+            ? (SteadyGlobalSdfSumMs / static_cast<double>(SteadyGlobalSdfFrames))
+            : 0.0;
+        std::cout << "[GlobalSdf] Rebuilds=" << GlobalSdfClipmap.GetTotalRebuildCount()
+                  << ", ColdComposeMs=" << std::fixed << std::setprecision(3) << ColdGlobalSdfComposeMs << " ms"
+                  << ", SteadyComposeMs=" << SteadyGlobalSdfAvgMs << " ms"
+                  << ", Memory=" << std::setprecision(2) << GlobalSdfClipmap.GetTotalMemoryMb() << " MB"
+                  << std::defaultfloat << std::endl;
+    }
+
     FGpuCullStats FinalStats{};
     if (RenderedFrames > 0)
     {
@@ -2883,6 +3101,10 @@ int FApplication::Run()
     if (bFrustumVerifyFailed)
     {
         return 3;
+    }
+    if (Config.bVerifyAssets && !bAssetVerifyPassed)
+    {
+        return 4;
     }
     return 0;
 }

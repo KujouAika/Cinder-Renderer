@@ -80,3 +80,16 @@ All measurements were recorded on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×7
 | Overview / LOD OFF (Micro-Tri) | `hybrid` (24 px) | 4.002 | 0.078 | 0.158 | 0.015 | **0.251 (2.48×)** | `9,839 / 116,109 (92.2%)` |
 | Street / LOD OFF | `meshshader` | 1.984 | 0.045 | — | — | 0.045 | `9,697 / 0 (0.0%)` |
 | Street / LOD OFF | `hybrid` (24 px) | **1.980** | 0.040 | 0.034 | 0.015 | 0.089 | `5,929 / 3,768 (38.9%)` |
+
+---
+
+## 5. Stage 15 — `.cmesh` Binary Asset Pipeline + Global 3-Clipmap SDF (`3 × 128×64×128 = 12 MB`)
+
+| Metric | Debug (`build-clang`) | Release (`build-clang-release`) | Notes |
+|---|---:|---:|---|
+| `.cmesh` Cold Bake (5 high-poly meshes + 4 LODs + meshlets + `32³` SDF) | 413.86 ms | **39.99 ms** | Multi-threaded BVH + 6-ray parity sign |
+| `.cmesh` Warm Load (5 meshes + FNV-1a verify) | 17.10 ms | **2.81 ms** | Zero `FMeshletBuilder` rebuild |
+| Global SDF Cold Compose (10k high-poly, all 3 clipmaps) | 0.806 ms | — | `0.50m / 1.50m / 3.75m` voxels |
+| Global SDF Cold Compose (100k high-poly, all 3 clipmaps) | — | **1.071 ms** | Sphere-box + sub-voxel GPU cull |
+| Global SDF Steady-State Compose | **0.000 ms** | **0.000 ms** | Incremental snapped-origin dirty tracking |
+| `--viz sdf` Sphere Tracing (100k, `1280×720`) | 0.565 ms | **0.579 ms** | 96-step trace + tetrahedron normal + 4-step AO |

@@ -7,6 +7,7 @@
 #include "Scene/Camera.h"
 #include "Scene/CascadedShadowMap.h"
 #include "Scene/GeometryPool.h"
+#include "Scene/GlobalSdfClipmap.h"
 #include "Scene/GpuScene.h"
 #include "Scene/HiZPyramid.h"
 #include "Scene/Material.h"
@@ -47,7 +48,8 @@ enum class EDebugVizMode : uint8_t
     VisBuffer = 4, // 64-Bit Visibility Buffer 逐三角形 ID 彩色调试可视化
     Cascades = 5,  // 3-Cascade CSM 阴影级联分布可视化 (Emerald / Amber / Cobalt)
     Lod = 6,       // GPU-Driven 屏幕空间误差度量 Multi-LOD 分级可视化 (绿/青/琥珀/珊瑚红)
-    Hybrid = 7     // Stage 14 HW(青色) vs SW(洋红) 混合光栅化路由可视化
+    Hybrid = 7,    // Stage 14 HW(青色) vs SW(洋红) 混合光栅化路由可视化
+    Sdf = 8        // Stage 15 Global 3-Clipmap SDF 全屏 Sphere Tracing 可视化
 };
 
 struct FAppConfig
@@ -94,6 +96,11 @@ struct FAppConfig
 
     // Stage 14: HW/SW 混合光栅化参数
     float SwRasterThresholdPx = 16.0f;
+
+    // Stage 15: 自定义二进制网格资产管线 (.cmesh) 与局部 SDF 缓存参数
+    bool bRebakeAssets = false;
+    bool bVerifyAssets = false;
+    std::string AssetCacheDir;
 };
 
 struct FBindlessPbrTextureIds
@@ -140,6 +147,7 @@ private:
     FGeometryPool GeometryPool;
     FMaterialManager MaterialManager;
     FGpuScene GpuScene;
+    FGlobalSdfClipmap GlobalSdfClipmap;
     FHiZPyramid HiZPyramid;
     FCascadedShadowMap CascadedShadowMap;
     FSkyAtmosphere SkyAtmosphere;
@@ -206,6 +214,7 @@ private:
     bool bPrevKey6Down = false;
     bool bPrevKey7Down = false;
     bool bPrevKey8Down = false;
+    bool bPrevKey9Down = false;
     bool bPrevKeyMDown = false;
     bool bPrevKeyVDown = false;
     bool bPrevKeyLDown = false;
@@ -232,4 +241,8 @@ private:
     glm::mat4 PrevProjMatrix = glm::mat4(1.0f);
     glm::mat4 PrevViewProjMatrix = glm::mat4(1.0f);
     bool bHasPrevCamera = false;
+
+    // Stage 15: 资产缓存与 Global SDF 运行时遥测
+    std::string AssetCacheSummary;
+    bool bAssetVerifyPassed = true;
 };

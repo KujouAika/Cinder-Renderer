@@ -46,10 +46,17 @@ struct FHudState
     bool bHasShadowStats = false;
     uint32_t HiZMaxMip = 0;
 
+    // --- Stage 15: .cmesh 资产缓存与 Global 3-Clipmap SDF 遥测 ---
+    std::string AssetCacheSummary;
+    double GlobalSdfMemoryMb = 12.0;
+    uint32_t GlobalSdfRebuildCount = 0;
+    double GlobalSdfLastComposeMs = 0.0;
+    bool bHasGlobalSdfComposeTiming = false;
+
     // --- 可交互实时渲染控制 ---
     int PipelineMode = 0; // 0 = Indirect, 1 = MeshShader, 2 = Hybrid (HW+SW)
     int RenderPath = 0;   // 0 = Forward, 1 = VisBuffer
-    int VizMode = 0;      // 0 = Shaded, 1 = Phase, 2 = HiZ, 3 = Meshlets, 4 = VisBuffer, 5 = Cascades, 6 = LOD, 7 = Hybrid
+    int VizMode = 0;      // 0 = Shaded, 1 = Phase, 2 = HiZ, 3 = Meshlets, 4 = VisBuffer, 5 = Cascades, 6 = LOD, 7 = Hybrid, 8 = Global SDF
     int HiZDebugMip = 0;
     float SwRasterThresholdPx = 16.0f;
     bool bShadowsEnabled = true;

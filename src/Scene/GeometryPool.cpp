@@ -47,6 +47,89 @@ uint32_t FGeometryPool::AddMesh(const FMeshData& InData, float InLocalGeometricE
     return MeshId;
 }
 
+uint32_t FGeometryPool::AddMeshPrebuilt(const FCmeshAsset& InAsset)
+{
+    if ((Meshes.size() % MAX_LOD_LEVELS) != 0U)
+    {
+        throw std::runtime_error("错误：FGeometryPool::AddMeshPrebuilt 要求当前网格数对齐 MAX_LOD_LEVELS！");
+    }
+    if (InAsset.SdfResolution != CMESH_SDF_RESOLUTION ||
+        InAsset.SdfVoxels.size() != CMESH_SDF_VOXEL_COUNT)
+    {
+        throw std::runtime_error("错误：FGeometryPool::AddMeshPrebuilt 接收到无效局部 SDF 数据！");
+    }
+
+    const uint32_t BaseMeshId = static_cast<uint32_t>(Meshes.size() / MAX_LOD_LEVELS);
+
+    for (uint32_t Lod = 0; Lod < MAX_LOD_LEVELS; ++Lod)
+    {
+        const FCmeshLodAsset& LodAsset = InAsset.Lods[Lod];
+        if (LodAsset.Vertices.empty() || LodAsset.Indices.empty() || LodAsset.Meshlets.empty())
+        {
+            throw std::runtime_error("错误：FGeometryPool::AddMeshPrebuilt 接收到空 LOD 或空 Meshlet 数据！");
+        }
+
+        const uint32_t GlobalVertOffset = static_cast<uint32_t>(StagingVertices.size());
+        const uint32_t FirstIndex = static_cast<uint32_t>(StagingIndices.size());
+        const uint32_t MeshletOffset = static_cast<uint32_t>(StagingMeshlets.size());
+        const uint32_t BaseMeshletVertOffset = static_cast<uint32_t>(StagingMeshletVertices.size());
+        const uint32_t BaseMeshletTriOffset = static_cast<uint32_t>(StagingMeshletTriangles.size());
+
+        FMeshEntry Entry{};
+        Entry.IndexCount = static_cast<uint32_t>(LodAsset.Indices.size());
+        Entry.FirstIndex = FirstIndex;
+        Entry.VertexOffset = static_cast<int32_t>(GlobalVertOffset);
+        Entry.VertexCount = static_cast<uint32_t>(LodAsset.Vertices.size());
+        Entry.MeshletOffset = MeshletOffset;
+        Entry.MeshletCount = static_cast<uint32_t>(LodAsset.Meshlets.size());
+        Entry.LocalGeometricError = LodAsset.LocalGeometricError;
+        Entry.LocalBoundingSphere = LodAsset.LocalBoundingSphere;
+        Entry.BoundsMin = LodAsset.BoundsMin;
+        Entry.BoundsMax = LodAsset.BoundsMax;
+
+        StagingVertices.insert(StagingVertices.end(), LodAsset.Vertices.begin(), LodAsset.Vertices.end());
+        StagingIndices.insert(StagingIndices.end(), LodAsset.Indices.begin(), LodAsset.Indices.end());
+
+        // 直接载入预构建 Meshlet 并重定位 VertexOffset / TriangleOffset
+        StagingMeshlets.reserve(StagingMeshlets.size() + LodAsset.Meshlets.size());
+        for (FGpuMeshlet Meshlet : LodAsset.Meshlets)
+        {
+            Meshlet.VertexOffset += BaseMeshletVertOffset;
+            Meshlet.TriangleOffset += BaseMeshletTriOffset;
+            StagingMeshlets.push_back(Meshlet);
+        }
+
+        // 将相对本 LOD 的局部顶点索引重定位至全局 Mega-Vertex 偏移
+        StagingMeshletVertices.reserve(StagingMeshletVertices.size() + LodAsset.MeshletVertices.size());
+        for (uint32_t LocalVertIdx : LodAsset.MeshletVertices)
+        {
+            StagingMeshletVertices.push_back(LocalVertIdx + GlobalVertOffset);
+        }
+
+        StagingMeshletTriangles.insert(
+            StagingMeshletTriangles.end(),
+            LodAsset.MeshletTriangles.begin(),
+            LodAsset.MeshletTriangles.end());
+
+        Meshes.push_back(Entry);
+    }
+
+    // 记录该逻辑 BaseMesh 的 32^3 局部 SDF 元数据与体素
+    FMeshLocalSdfInfo SdfInfo{};
+    SdfInfo.SdfBoundsMin = InAsset.SdfBoundsMin;
+    SdfInfo.SdfBoundsMax = InAsset.SdfBoundsMax;
+    SdfInfo.MeshBoundsMin = InAsset.Lods[0].BoundsMin;
+    SdfInfo.MeshBoundsMax = InAsset.Lods[0].BoundsMax;
+    SdfInfo.SdfOffset = static_cast<uint32_t>(LocalSdfVoxels.size());
+    SdfInfo.SdfResolution = InAsset.SdfResolution;
+    SdfInfo.Flags = InAsset.Flags;
+
+    LocalSdfInfos.push_back(SdfInfo);
+    LocalSdfVoxels.insert(LocalSdfVoxels.end(), InAsset.SdfVoxels.begin(), InAsset.SdfVoxels.end());
+
+    return BaseMeshId;
+}
+
 void FGeometryPool::BuildGpuBuffers(FRHIDevice& InDevice)
 {
     if (StagingVertices.empty() || StagingIndices.empty())
@@ -72,14 +155,14 @@ void FGeometryPool::BuildGpuBuffers(FRHIDevice& InDevice)
         StagingIndices.data());
     InDevice.SetResourceName(MegaIndexBuffer.GetBuffer(), "MegaIndexBuffer");
 
-    // 3. 自动为每个网格构建硬件 Meshlet 聚类、包围球与背面法线圆锥，并上传 GPUOnly BDA 缓冲
-    std::vector<FGpuMeshlet> StagingMeshlets;
-    std::vector<uint32_t> StagingMeshletVertices;
-    std::vector<uint32_t> StagingMeshletTriangles;
-
+    // 3. 对未预构建 Meshlet 的旧路径网格自动构建 Meshlet；预构建 .cmesh 资产直接复用已加载数据
     for (size_t MeshIdx = 0; MeshIdx < Meshes.size(); ++MeshIdx)
     {
         FMeshEntry& Entry = Meshes[MeshIdx];
+        if (Entry.MeshletCount > 0U)
+        {
+            continue;
+        }
         const uint32_t GlobalVertOffset = static_cast<uint32_t>(Entry.VertexOffset);
         const FMeshletBuildResult BuildRes = FMeshletBuilder::BuildMeshlets(
             StagingVertices.data() + GlobalVertOffset,
@@ -140,11 +223,17 @@ void FGeometryPool::BuildGpuBuffers(FRHIDevice& InDevice)
                   << ", Err=" << Meshes[MeshIdx].LocalGeometricError << ")" << std::endl;
     }
 
-    // 上传完成后释放 CPU 暂存副本
+    // 上传完成后释放 CPU 暂存几何副本（保留轻量化 LocalSdfVoxels 供 GlobalSdfClipmap 初始化上传）
     StagingVertices.clear();
     StagingVertices.shrink_to_fit();
     StagingIndices.clear();
     StagingIndices.shrink_to_fit();
+    StagingMeshlets.clear();
+    StagingMeshlets.shrink_to_fit();
+    StagingMeshletVertices.clear();
+    StagingMeshletVertices.shrink_to_fit();
+    StagingMeshletTriangles.clear();
+    StagingMeshletTriangles.shrink_to_fit();
 }
 
 void FGeometryPool::ReleaseGpuBuffers()
@@ -154,6 +243,8 @@ void FGeometryPool::ReleaseGpuBuffers()
     MeshletBuffer.Reset();
     MegaVertexBuffer.Reset();
     MegaIndexBuffer.Reset();
+    LocalSdfInfos.clear();
+    LocalSdfVoxels.clear();
     TotalMeshletCount = 0;
 }
 

@@ -1,5 +1,6 @@
 ﻿#include "Application/Application.h"
 #include "Core/Macro.h"
+#include <filesystem>
 #include <iostream>
 #include <string>
 
@@ -12,6 +13,17 @@ namespace
     FAppConfig ParseCommandLine(int InArgc, char* InArgv[])
     {
         FAppConfig Config{};
+
+        // 默认将 .cmesh 二进制资产缓存写入可执行文件同级 Assets 目录，保持代码仓库洁净
+        if (InArgc > 0 && InArgv[0] != nullptr)
+        {
+            std::error_code Ec;
+            const std::filesystem::path ExePath = std::filesystem::absolute(InArgv[0], Ec);
+            if (!Ec && ExePath.has_parent_path())
+            {
+                Config.AssetCacheDir = (ExePath.parent_path() / "Assets").string();
+            }
+        }
 
         for (int i = 1; i < InArgc; ++i)
         {
@@ -204,9 +216,13 @@ namespace
                 {
                     Config.VizMode = EDebugVizMode::Hybrid;
                 }
+                else if (VizValue == "sdf")
+                {
+                    Config.VizMode = EDebugVizMode::Sdf;
+                }
                 else
                 {
-                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades | lod | hybrid）");
+                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades | lod | hybrid | sdf）");
                 }
             }
             else if (Arg == "--viz=shaded")
@@ -240,6 +256,26 @@ namespace
             else if (Arg == "--viz=hybrid")
             {
                 Config.VizMode = EDebugVizMode::Hybrid;
+            }
+            else if (Arg == "--viz=sdf")
+            {
+                Config.VizMode = EDebugVizMode::Sdf;
+            }
+            else if (Arg == "--rebake-assets")
+            {
+                Config.bRebakeAssets = true;
+            }
+            else if (Arg == "--verify-assets")
+            {
+                Config.bVerifyAssets = true;
+            }
+            else if (Arg == "--asset-cache" && i + 1 < InArgc)
+            {
+                Config.AssetCacheDir = InArgv[++i];
+            }
+            else if (Arg.rfind("--asset-cache=", 0) == 0)
+            {
+                Config.AssetCacheDir = Arg.substr(14);
             }
             else if (Arg == "--freeze-cull")
             {

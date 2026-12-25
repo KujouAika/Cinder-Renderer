@@ -457,9 +457,10 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             float G;
             float B;
         };
-        static constexpr std::array<FPassVisualSpec, 14> PassSpecs =
+        static constexpr std::array<FPassVisualSpec, 16> PassSpecs =
         {{
             { "FrameTotal",     0.32f, 0.78f, 0.96f },
+            { "GlobalSdf",      0.24f, 0.92f, 0.84f },
             { "ShadowCSM",      0.95f, 0.66f, 0.22f },
             { "Phase1Cull",     0.58f, 0.52f, 0.96f },
             { "Phase1Draw",     0.28f, 0.78f, 0.56f },
@@ -472,6 +473,7 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             { "VisBufferShade", 0.94f, 0.46f, 0.52f },
             { "SkyAtmosphere",  0.34f, 0.64f, 0.98f },
             { "PostProcess",    0.98f, 0.54f, 0.30f },
+            { "SdfDebug",       0.32f, 0.88f, 0.92f },
             { "UiOverlay",      0.66f, 0.74f, 0.86f }
         }};
 
@@ -696,6 +698,28 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
         {
             ImGui::TextColored(AccentMuted, "Collecting first completed GPU frame...");
         }
+
+        if (!InOutState.AssetCacheSummary.empty())
+        {
+            ImGui::TextColored(AccentCyan, "[AssetCache] %s", InOutState.AssetCacheSummary.c_str());
+        }
+        if (InOutState.bHasGlobalSdfComposeTiming)
+        {
+            ImGui::TextColored(
+                AccentGreen,
+                "[GlobalSdf] %.0f MB (3x128x64x128) | Reb=%u | %.3f ms",
+                InOutState.GlobalSdfMemoryMb,
+                InOutState.GlobalSdfRebuildCount,
+                InOutState.GlobalSdfLastComposeMs);
+        }
+        else
+        {
+            ImGui::TextColored(
+                AccentGreen,
+                "[GlobalSdf] %.0f MB (3x128x64x128) | Reb=%u",
+                InOutState.GlobalSdfMemoryMb,
+                InOutState.GlobalSdfRebuildCount);
+        }
     }
 
     // =========================================================================
@@ -757,13 +781,14 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             "VisBuffer IDs",
             "CSM Cascades",
             "Error-Metric LOD",
-            "Hybrid (HW/SW)"
+            "Hybrid (HW/SW)",
+            "Global SDF"
         };
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Debug Viz:");
         ImGui::SameLine(86.0f);
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 8);
+        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 9);
 
         if (InOutState.VizMode == 2)
         {

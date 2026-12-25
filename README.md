@@ -102,8 +102,8 @@ flowchart LR
 - [x] **HDR & Sky Atmosphere**: 16-bit HDR pipeline, 10-bit (`A2B10G10R10`) HDR10 output (`VK_EXT_hdr_metadata`), ACES/AgX/Khronos Neutral tone mapping, Dual-Kawase Bloom, and LUT-based physically based **Sky Atmosphere** (Hillaire 2020) with tiled 32³ Aerial Perspective.
 - [x] **Software Rasterizer**: Compute Shader 64-bit atomic rasterizer (`shaderBufferInt64Atomics`, 256× sub-pixel Top-Left fixed-point edge equations) for sub-pixel/micro triangles.
 - [x] **Hybrid Pipeline**: Dynamic per-meshlet switching between Hardware Mesh Shaders and Compute Software Rasterization (Nanite-style, `107.78 dB` PSNR, `--pipeline hybrid` / `--viz hybrid`).
-- [ ] **Asset Pipeline**: Custom binary `.cmesh` asset format (vertices, multi-LODs, meshlets, bounding cones, and local SDFs).
-- [ ] **SDF**: Per-mesh Signed Distance Field baking & Global 3-Clipmap SDF composition.
+- [x] **Asset Pipeline**: Custom binary `.cmesh` asset format (vertices, multi-LODs, meshlets, bounding cones, FNV-1a checksum, and local `32³` SDFs; `2.8 ms` warm load).
+- [x] **SDF**: Per-mesh Signed Distance Field baking (`32³`, multi-threaded BVH) & Global 3-Clipmap SDF composition (`3 × 128×64×128 = 12 MB`, `InterlockedMin`, `--viz sdf`).
 - [ ] **SWRT**: Software Ray Tracing via SDF Sphere Tracing.
 - [ ] **Hybrid Shadows**: Seamless blending of near-field CSM + far/contact SDF ray-traced soft shadows.
 - [ ] **Radiance Cache**: World-space 3D irradiance probe hierarchy (Lumen-style indirect GI).
