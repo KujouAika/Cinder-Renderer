@@ -42,7 +42,9 @@ static const uint64_t MAT_FACTORS_OFFSET    = 48ULL;
 [[vk::binding(0, 0)]] SamplerState gSamplers[];
 [[vk::binding(0, 1)]] Texture2D<float4> gTextures[];
 
+#include "SdfCommon.hlsli"
 #include "ShadowCommon.hlsli"
+#include "RadianceCacheCommon.hlsli"
 
 struct FBindlessPbrPushConstants
 {
@@ -249,26 +251,52 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
 
     const float3 F0 = lerp(float3(0.04, 0.04, 0.04), Albedo, Metallic);
 
-    // 4. 直接光（主太阳光 * 3-Cascade CSM 软阴影 + 冷色补光）
+    // 4. 直接光（主太阳光 * CSM / SDF / Hybrid 软阴影）
     const float3 SunL = normalize(SunDirIntensity.xyz);
     const float3 SunRadiance = SunColorAmbient.rgb * SunDirIntensity.w;
     uint CascadeIdx = 3u;
-    const float ShadowFactor = EvaluateCascadedShadow(
+    const float ShadowFactor = EvaluateShadow(
         PC.FrameDataAddr,
         Input.WorldPos,
         GeoN,
         SunL,
         Input.ClipPos.xy,
         CascadeIdx);
+
+    // 调试可视化: --viz shadows (纯灰度阴影可见度因子 [0..1])
+    if (PC.VizMode == 10u)
+    {
+        return float4(ShadowFactor, ShadowFactor, ShadowFactor, 1.0);
+    }
+
     float3 DirectLight = EvaluateDirectionalLight(N, V, SunL, SunRadiance, Albedo, Metallic, Roughness, F0) * ShadowFactor;
 
+    // 5. Stage 16 Lumen 风格 3D Radiance Cache (L1 SH 间接漫反射 + 真多弹射 Color Bleeding)
+    const float HemiFactor = N.y * 0.5 + 0.5;
+    const float3 FallbackHemi = lerp(GroundColor.rgb, SkyColor.rgb, HemiFactor) * SunColorAmbient.a;
+
+    const uint64_t RadCacheAddr = vk::RawBufferLoad<uint64_t>(PC.FrameDataAddr + FRAME_RADCACHE_OFFSET, 8);
+    const uint GiFlags = vk::RawBufferLoad<uint>(PC.FrameDataAddr + FRAME_GIFLAGS_OFFSET, 4);
+    float GiCoverage = 0.0;
+    float3 IndirectIrradiance = FallbackHemi;
+    if ((GiFlags & 1u) != 0u && RadCacheAddr != 0ULL)
+    {
+        const float3 GiIrradiance = EvaluateRadianceCacheGI(RadCacheAddr, Input.WorldPos, GeoN, N, GiCoverage);
+        IndirectIrradiance = lerp(FallbackHemi, GiIrradiance, GiCoverage);
+    }
+
+    // 调试可视化: --viz gi (纯间接漫反射辐照度 * AO，无 Bloom，直显 Color Bleeding)
+    if (PC.VizMode == 9u)
+    {
+        return float4(max(IndirectIrradiance * AO, 0.0), 1.0);
+    }
+
+    // 启用 Radiance Cache GI 时衰减静态冷色补光，避免人工补光冲淡真实间接弹射色
     const float3 FillL = normalize(float3(-SunL.x, 0.38, -SunL.z));
-    const float3 FillRadiance = SkyColor.rgb * 0.70;
+    const float3 FillRadiance = SkyColor.rgb * lerp(0.70, 0.12, GiCoverage);
     DirectLight += EvaluateDirectionalLight(N, V, FillL, FillRadiance, Albedo, Metallic, Roughness, F0);
 
-    // 5. AO 调制半球漫反射与近似天空/太阳镜面环境反射
-    const float HemiFactor = N.y * 0.5 + 0.5;
-    const float3 AmbientDiff = lerp(GroundColor.rgb, SkyColor.rgb, HemiFactor) * Albedo * (1.0 - Metallic) * SunColorAmbient.a * AO;
+    const float3 AmbientDiff = IndirectIrradiance * Albedo * (1.0 - Metallic) * AO;
 
     const float3 R = reflect(-V, N);
     const float ReflHemi = saturate(R.y * 0.5 + 0.5);

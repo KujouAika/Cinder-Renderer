@@ -37,6 +37,9 @@ FApplication::FApplication(const FAppConfig& InConfig)
     , bAtmosphereEnabled(!InConfig.bDisableAtmosphere)
     , bBloomEnabled(!InConfig.bDisableBloom)
     , BloomIntensity(std::clamp(InConfig.BloomIntensity, 0.0f, 0.5f))
+    , ActiveShadowMode(InConfig.ShadowMode)
+    , bGiEnabled(!InConfig.bDisableGi)
+    , GiIntensity(std::clamp(InConfig.GiIntensity, 0.0f, 3.0f))
 {
     // 初始化 SDL (SDL_INIT_VIDEO 会自动初始化事件子系统)
     if (SDL_Init(SDL_INIT_VIDEO) != 0)
@@ -1013,12 +1016,15 @@ void FApplication::BuildScene()
 
     GpuScene.BuildGpuBuffers(*RHIDevice, GeometryPool, std::move(Instances));
 
-    // 6b. 初始化 Global 3-Clipmap SDF 子系统（上传 32^3 局部 SDF 与分配 3 x 4 MB 嵌套 Clipmap）
+    // 6b. 初始化 Global 3-Clipmap SDF 子系统（上传 32^3 局部 SDF 与分配 3 x 4 MB 嵌套 Clipmap + 512 KB Albedo 体积）
     GlobalSdfClipmap.Init(
         *RHIDevice,
         GeometryPool,
         GpuScene.GetInstanceCount(),
         RHIDevice->GetSwapchain()->GetFormat());
+
+    // 6c. 初始化 Lumen 风格 3D Radiance Cache (16x8x16 = 2048 L1 SH 探针 GI)
+    RadianceCache.Init(*RHIDevice);
 
     // 7. 初始化 GPU-Driven 3-Cascade CSM 阴影子系统（按 Multi-LOD 可见槽容量分配）
     CascadedShadowMap.Init(
@@ -1049,6 +1055,10 @@ void FApplication::BuildScene()
         PipelineModeName = "MeshShader (VK_EXT_mesh_shader)";
     }
 
+    const char* ShadowModeName = (ActiveShadowMode == EShadowMode::Csm)
+        ? "CSM"
+        : ((ActiveShadowMode == EShadowMode::Sdf) ? "SDF" : "Hybrid (CSM+SDF)");
+
     std::cout << "GPU-Driven 高密度场景初始化完成: 实例数=" << GpuScene.GetInstanceCount()
               << ", 材质数=" << MaterialManager.GetMaterialCount()
               << ", 渲染管线=" << PipelineModeName
@@ -1057,7 +1067,8 @@ void FApplication::BuildScene()
               << ", 视锥剔除=" << (Config.bDisableFrustumCull ? "关闭" : "开启")
               << ", Two-Phase Hi-Z 遮挡剔除=" << (Config.bDisableOcclusionCull ? "关闭" : "开启")
               << ", 背面圆锥剔除=" << (Config.bDisableConeCull ? "关闭" : "开启")
-              << ", 3-Cascade CSM 阴影=" << (bShadowsEnabled ? "开启" : "关闭")
+              << ", 阴影=" << (bShadowsEnabled ? ShadowModeName : "关闭")
+              << ", RadianceCache GI=" << (bGiEnabled ? "开启" : "关闭") << " (Int=" << GiIntensity << ")"
               << ", GPU Error-Metric LOD=" << (bLodEnabled ? "开启" : "关闭")
               << " (Threshold=" << LodPixelErrorThreshold << " px)"
               << ", Shadow Sub-Texel Cull=" << (bShadowSubTexelCullEnabled ? "开启" : "关闭")
@@ -1218,6 +1229,14 @@ void FApplication::UpdateCameraInput(float InDeltaTime)
     }
     bPrevKey9Down = bKey9Down;
 
+    const bool bKey0Down = AppWindow->IsKeyDown(SDL_SCANCODE_0);
+    if (bKey0Down && !bPrevKey0Down)
+    {
+        ActiveVizMode = EDebugVizMode::Gi;
+        std::cout << "可视化模式已切换: Indirect GI (3D Radiance Cache 间接漫反射辐照度)" << std::endl;
+    }
+    bPrevKey0Down = bKey0Down;
+
     // 交互式 L 键实时切换 3-Cascade CSM 动态阴影
     const bool bKeyLDown = AppWindow->IsKeyDown(SDL_SCANCODE_L);
     if (bKeyLDown && !bPrevKeyLDown)
@@ -1368,6 +1387,7 @@ void FApplication::ReleaseSceneResources()
         FrameBuffer.Reset();
     }
     CascadedShadowMap.Release();
+    RadianceCache.Release();
     GlobalSdfClipmap.Release();
     GpuScene.ReleaseGpuBuffers();
     MaterialManager.ReleaseGpuBuffer();
@@ -1655,6 +1675,12 @@ int FApplication::Run()
                 HudState.GlobalSdfLastComposeMs = LastGlobalSdfComposeMs;
                 HudState.bHasGlobalSdfComposeTiming = bHasGlobalSdfComposeTiming;
 
+                HudState.ShadowMode = static_cast<int>(ActiveShadowMode);
+                HudState.bGiEnabled = bGiEnabled;
+                HudState.GiIntensity = GiIntensity;
+                HudState.RadianceCacheProbeKb = RadianceCache.GetProbeBufferMemoryKb();
+                HudState.AlbedoVolumeKb = GlobalSdfClipmap.GetAlbedoVolumeMemoryKb();
+
                 HudState.PipelineMode = static_cast<int>(ActivePipelineMode);
                 HudState.RenderPath = static_cast<int>(ActiveRenderPath);
                 HudState.VizMode = static_cast<int>(ActiveVizMode);
@@ -1756,6 +1782,10 @@ int FApplication::Run()
                 bAtmosphereEnabled = HudState.bAtmosphereEnabled;
                 bBloomEnabled = HudState.bBloomEnabled;
                 BloomIntensity = std::clamp(HudState.BloomIntensity, 0.0f, 0.5f);
+
+                ActiveShadowMode = static_cast<EShadowMode>(std::clamp(HudState.ShadowMode, 0, 2));
+                bGiEnabled = HudState.bGiEnabled;
+                GiIntensity = std::clamp(HudState.GiIntensity, 0.0f, 3.0f);
 
                 if (HudState.bFreezeFrustum != bCullFrozen)
                 {
@@ -1885,6 +1915,24 @@ int FApplication::Run()
                 Swapchain->GetFormat(),
                 Swapchain->IsHdr10Active());
 
+            const float GroundFallbackLuma =
+                (GroundAmbientColor.r + GroundAmbientColor.g + GroundAmbientColor.b) * (1.0f / 3.0f);
+            RadianceCache.UpdateFrameData(
+                FrameSlot,
+                RenderedFrames,
+                Camera,
+                SunDir,
+                SunColor,
+                SunIntensity,
+                SkyAmbientColor,
+                GroundFallbackLuma,
+                GiIntensity,
+                bGiEnabled,
+                bAtmosphereEnabled,
+                GlobalSdfClipmap.GetGlobalSdfDataPtr(FrameSlot),
+                SkyAtmosphere.GetSkyDataPtr(FrameSlot),
+                GlobalSdfClipmap.GetAlbedoVolumeBindlessId());
+
             // 更新当前 Frame-in-Flight 槽位的 FrameData BDA Buffer
             FGpuFrameData FrameData{};
             FrameData.ViewMatrix = ViewMat;
@@ -1918,6 +1966,9 @@ int FApplication::Run()
                 bShadowSubTexelCullEnabled ? 1.0f : 0.0f);
             FrameData.SkyDataAddr = SkyAtmosphere.GetSkyDataPtr(FrameSlot);
             FrameData.SkyFlags = bAtmosphereEnabled ? SKY_FLAG_ENABLE_ATMOSPHERE : 0U;
+            FrameData.RadianceCacheAddr = RadianceCache.GetRadianceCacheDataPtr(FrameSlot);
+            FrameData.ShadowMode = static_cast<uint32_t>(ActiveShadowMode);
+            FrameData.GiFlags = bGiEnabled ? GI_FLAG_ENABLE_GI : 0U;
             FrameDataBuffers[FrameSlot].Update(FrameData);
 
             // 保存本帧相机矩阵供下一帧 Phase 1 时序重投影使用
@@ -1993,11 +2044,30 @@ int FApplication::Run()
             Scissor.Height = Extent.Height;
 
             // =================================================================
-            // 0. Global 3-Clipmap SDF 增量脏更新 + GPU-Driven 3-Cascade CSM 阴影 Pass
+            // 0. Global 3-Clipmap SDF 增量脏更新 + Sky LUT 更新 + 3D Radiance Cache GI + CSM 阴影 Pass
             // =================================================================
+            const bool bNeedSkyAndGi =
+                (ActiveVizMode != EDebugVizMode::HiZ) &&
+                (ActiveVizMode != EDebugVizMode::Sdf);
+            const bool bRecordShadowCsm =
+                bShadowsEnabled &&
+                (ActiveShadowMode != EShadowMode::Sdf);
+
             CmdList->BeginGpuTimestamp("FrameTotal");
-            GlobalSdfClipmap.RecordUpdatePass(CmdList, FrameSlot, GpuScene);
-            if (bShadowsEnabled)
+            GlobalSdfClipmap.RecordUpdatePass(
+                CmdList,
+                FrameSlot,
+                GpuScene,
+                MaterialManager.GetMaterialBufferPtr());
+            if (bNeedSkyAndGi && bAtmosphereEnabled)
+            {
+                SkyAtmosphere.RecordLutUpdatePass(CmdList, FrameSlot);
+            }
+            if (bNeedSkyAndGi && bGiEnabled)
+            {
+                RadianceCache.RecordUpdatePass(CmdList, FrameSlot);
+            }
+            if (bRecordShadowCsm)
             {
                 CascadedShadowMap.RecordShadowPass(CmdList, FrameSlot, GeometryPool, GpuScene);
             }
@@ -2780,7 +2850,7 @@ int FApplication::Run()
             {
                 if (bAtmosphereEnabled)
                 {
-                    SkyAtmosphere.RecordPass(
+                    SkyAtmosphere.RecordCompositePass(
                         CmdList,
                         FrameSlot,
                         DepthTexture.get(),
@@ -2893,8 +2963,8 @@ int FApplication::Run()
             }
 
             LastRenderedFrameSlot = FrameSlot;
-            SlotRecordedShadows[FrameSlot] = bShadowsEnabled;
-            bLastFrameRecordedShadows = bShadowsEnabled;
+            SlotRecordedShadows[FrameSlot] = bRecordShadowCsm;
+            bLastFrameRecordedShadows = bRecordShadowCsm;
             const bool bIsLastPlannedFrame = (Config.MaxFrames > 0 && NextFrameIndex == Config.MaxFrames);
             if (bIsLastPlannedFrame || Config.MaxFrames == 0 || Config.bVerifyFrustum)
             {

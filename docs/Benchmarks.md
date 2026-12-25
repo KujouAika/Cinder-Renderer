@@ -93,3 +93,14 @@ All measurements were recorded on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×7
 | Global SDF Cold Compose (100k high-poly, all 3 clipmaps) | — | **1.071 ms** | Sphere-box + sub-voxel GPU cull |
 | Global SDF Steady-State Compose | **0.000 ms** | **0.000 ms** | Incremental snapped-origin dirty tracking |
 | `--viz sdf` Sphere Tracing (100k, `1280×720`) | 0.565 ms | **0.579 ms** | 96-step trace + tetrahedron normal + 4-step AO |
+
+---
+
+## 6. Stage 16 — SWRT Soft Shadows + Hybrid CSM/SDF + 3D Radiance Cache L1 SH GI (`1280×720`, Hybrid High-Poly, 58 Steady Frames)
+
+| Workload | `RadianceCache` (ms) | `ShadowCSM` (ms) | `VisBufferShade` (ms) | `FrameTotal` (ms) | Global SDF Cold / Steady |
+|---|---:|---:|---:|---:|---|
+| 10k high-poly (`street`) | **0.150** | 0.130 | 0.193 | **1.001** | 0.429 ms / 0.000 ms |
+| 10k high-poly (`overview`) | **0.160** | 0.109 | 0.386 | **1.581** | 0.557 ms / 0.000 ms |
+| 50k high-poly (`street`) | **0.165** | 0.634 | 0.205 | **1.548** | 1.521 ms / 0.000 ms |
+| 50k high-poly (`overview`) | **0.178** | 0.633 | 0.352 | **1.746** | 1.348 ms / 0.000 ms |

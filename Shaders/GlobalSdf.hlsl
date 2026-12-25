@@ -13,12 +13,19 @@
 static const uint64_t INSTANCE_STRIDE_BYTES = 176ULL;
 static const uint64_t INST_MODEL_OFFSET     = 0ULL;
 static const uint64_t INST_SPHERE_OFFSET    = 128ULL;
+static const uint64_t INST_TINT_OFFSET      = 144ULL;
 static const uint64_t INST_IDS_OFFSET       = 160ULL; // x=MeshId(BaseMeshId), y=MaterialId, z=Flags, w=Pad
+
+static const uint64_t MATERIAL_STRIDE_BYTES = 64ULL;
+static const uint64_t MAT_BASECOLOR_OFFSET  = 0ULL;
+static const uint64_t MAT_TEXIDS_OFFSET     = 32ULL;
 
 static const uint64_t SDF_META_STRIDE_BYTES = 64ULL;
 static const uint CMESH_FLAG_ANALYTICAL_GROUND = 2u;
 
-// 全局 Bindless Set 3 别名：Clipmap uint32 缓冲 + DispatchIndirect 原子计数缓冲
+// 全局 Bindless Set 0/1/3 别名：采样器 + PBR 纹理（取顶层 Mip 平均色）+ Clipmap/AlbedoVolume + DispatchIndirect
+[[vk::binding(0, 0)]] SamplerState gSamplers[];
+[[vk::binding(0, 1)]] Texture2D<float4> gTextures[];
 [[vk::binding(0, 3)]] RWStructuredBuffer<uint> gSdfClipmaps[];
 [[vk::binding(0, 3)]] RWByteAddressBuffer gStorageBuffers[];
 
@@ -29,6 +36,7 @@ struct FGlobalSdfComposePushConstants
     uint64_t LocalSdfBufferAddr;
     uint64_t SdfMeshMetaBufferAddr;
     uint64_t InstanceListBufferAddr;
+    uint64_t MaterialBufferAddr;
     uint DispatchArgsBindlessId;
     uint ClipmapIndex;
     uint InstanceCount;
@@ -107,6 +115,32 @@ void CSClearClipmap(uint3 DispatchThreadID : SV_DispatchThreadID)
     const float SeedDist = clamp(VoxelWorldY, -Clip.InfluenceMargin * 2.0, Clip.InfluenceMargin);
 
     gSdfClipmaps[NonUniformResourceIndex(Clip.BufferBindlessId)][Idx] = FloatToSortableUint(SeedDist);
+
+    // Stage 16: Clipmap 0 同步清零并播种 64x32x64 全局 Albedo 体积 (512 KB)
+    if (PC.ClipmapIndex == 0u)
+    {
+        const uint4 AlbedoMeta = vk::RawBufferLoad<uint4>(PC.GlobalSdfDataAddr + SDF_DATA_ALBEDO_META_OFF, 16);
+        const uint AlbedoBufId = AlbedoMeta.x;
+        const uint3 AlbedoDims = AlbedoMeta.yzw;
+        const uint AlbedoTotal = AlbedoDims.x * AlbedoDims.y * AlbedoDims.z;
+        if (Idx < AlbedoTotal)
+        {
+            const uint ASlice = AlbedoDims.x * AlbedoDims.y;
+            const uint Az = Idx / ASlice;
+            const uint ARem = Idx - Az * ASlice;
+            const uint Ay = ARem / AlbedoDims.x;
+            const float AlbedoVoxel = Clip.VoxelSize * 2.0;
+            const float AWorldY = Clip.Origin.y + (float(Ay) + 0.5) * AlbedoVoxel;
+
+            // 地面邻近体素播种暖中性石砖广场色 (0.54, 0.56, 0.60)，距离量化值 220 确保落地柱体优先覆盖
+            uint SeedAlbedo = 0xFFFFFFFFu;
+            if (abs(AWorldY) <= AlbedoVoxel * 0.85)
+            {
+                SeedAlbedo = PackAlbedoVoxel(float3(0.54, 0.56, 0.60), 220u);
+            }
+            gSdfClipmaps[NonUniformResourceIndex(AlbedoBufId)][Idx] = SeedAlbedo;
+        }
+    }
 }
 
 // =============================================================================
@@ -165,8 +199,10 @@ void CSCullClipmapInstances(uint3 DispatchThreadID : SV_DispatchThreadID)
 }
 
 // =============================================================================
-// Pass 3: CSSplatClipmapInstances - 1 Workgroup (64 线程) 协作泼溅 1 个实例的局部 SDF
+// Pass 3: CSSplatClipmapInstances - 1 Workgroup (64 线程) 协作泼溅 1 个实例的局部 SDF (+ Clipmap 0 表面 Albedo)
 // =============================================================================
+groupshared float3 gInstanceLinearAlbedo;
+
 [numthreads(64, 1, 1)]
 void CSSplatClipmapInstances(
     uint3 GroupID : SV_GroupID,
@@ -208,7 +244,9 @@ void CSSplatClipmapInstances(
     }
 
     const float4 WorldSphere = vk::RawBufferLoad<float4>(InstAddr + INST_SPHERE_OFFSET, 16);
-    const uint BaseMeshId = vk::RawBufferLoad<uint>(InstAddr + INST_IDS_OFFSET, 4);
+    const uint4 InstIds = vk::RawBufferLoad<uint4>(InstAddr + INST_IDS_OFFSET, 16);
+    const uint BaseMeshId = InstIds.x;
+    const uint MaterialId = InstIds.y;
 
     const uint64_t MetaAddr = PC.SdfMeshMetaBufferAddr + uint64_t(BaseMeshId) * SDF_META_STRIDE_BYTES;
     const float4 SdfMinAndOff = vk::RawBufferLoad<float4>(MetaAddr + 0ULL,  16);
@@ -244,13 +282,39 @@ void CSSplatClipmapInstances(
         return;
     }
 
+    // Stage 16: 仅在 Clipmap 0 合成时由 Lane 0 计算本实例真实线性 Albedo (顶层 Mip 纹理均色 * BaseColorFactor * ColorTint)
+    const uint Lane = GroupThreadID.x;
+    const uint4 AlbedoMeta = (PC.ClipmapIndex == 0u)
+        ? vk::RawBufferLoad<uint4>(PC.GlobalSdfDataAddr + SDF_DATA_ALBEDO_META_OFF, 16)
+        : uint4(0u, 0u, 0u, 0u);
+    if (PC.ClipmapIndex == 0u)
+    {
+        if (Lane == 0u)
+        {
+            float3 LinAlbedo = float3(0.55, 0.55, 0.55);
+            if (PC.MaterialBufferAddr != 0ULL)
+            {
+                const float3 ColorTint = vk::RawBufferLoad<float4>(InstAddr + INST_TINT_OFFSET, 16).rgb;
+                const uint64_t MatAddr = PC.MaterialBufferAddr + uint64_t(MaterialId) * MATERIAL_STRIDE_BYTES;
+                const float3 BaseColor = vk::RawBufferLoad<float4>(MatAddr + MAT_BASECOLOR_OFFSET, 16).rgb;
+                const uint4 TexIds = vk::RawBufferLoad<uint4>(MatAddr + MAT_TEXIDS_OFFSET, 16);
+                SamplerState Smp = gSamplers[NonUniformResourceIndex(TexIds.w)];
+                const float3 TexAvg = gTextures[NonUniformResourceIndex(TexIds.x)].SampleLevel(Smp, float2(0.5, 0.5), 10.0).rgb;
+                LinAlbedo = saturate(TexAvg * BaseColor * ColorTint);
+            }
+            gInstanceLinearAlbedo = LinAlbedo;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    const float3 InstAlbedo = (PC.ClipmapIndex == 0u) ? gInstanceLinearAlbedo : float3(0.0, 0.0, 0.0);
+    const float AlbedoBand = Clip.VoxelSize * 1.4;
+
     const uint SizeX = uint(MaxV.x - MinV.x + 1);
     const uint SizeY = uint(MaxV.y - MinV.y + 1);
     const uint SizeZ = uint(MaxV.z - MinV.z + 1);
     const uint BoxVoxelCount = SizeX * SizeY * SizeZ;
     const uint SizeXY = SizeX * SizeY;
 
-    const uint Lane = GroupThreadID.x;
     const uint BufSlot = Clip.BufferBindlessId;
     const float SphereCutoff = WorldSphere.w + Margin;
     const float SphereCutoffSq = SphereCutoff * SphereCutoff;
@@ -321,6 +385,25 @@ void CSSplatClipmapInstances(
             {
                 uint IgnoredOld = 0u;
                 InterlockedMin(gSdfClipmaps[NonUniformResourceIndex(BufSlot)][FlatIdx], SortableDist, IgnoredOld);
+            }
+
+            // Stage 16: Clipmap 0 表面薄壳 (|WorldDist| < 1.4 * VoxelSize) 同步原子写入粗粒度 Albedo 体积
+            if (PC.ClipmapIndex == 0u && abs(WorldDist) < AlbedoBand)
+            {
+                const uint3 ACoord = uint3(Vx >> 1u, Vy >> 1u, Vz >> 1u);
+                const uint3 ADims = AlbedoMeta.yzw;
+                if (all(ACoord < ADims))
+                {
+                    const uint AFlatIdx = (ACoord.z * ADims.y + ACoord.y) * ADims.x + ACoord.x;
+                    const uint DistQuant8 = min(uint((abs(WorldDist) / AlbedoBand) * 200.0), 200u);
+                    const uint PackedAlbedo = PackAlbedoVoxel(InstAlbedo, DistQuant8);
+                    const uint ExistingAlbedo = gSdfClipmaps[NonUniformResourceIndex(AlbedoMeta.x)][AFlatIdx];
+                    if (PackedAlbedo < ExistingAlbedo)
+                    {
+                        uint IgnoredAlbedo = 0u;
+                        InterlockedMin(gSdfClipmaps[NonUniformResourceIndex(AlbedoMeta.x)][AFlatIdx], PackedAlbedo, IgnoredAlbedo);
+                    }
+                }
             }
         }
     }

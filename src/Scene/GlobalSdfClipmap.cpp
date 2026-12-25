@@ -79,6 +79,16 @@ void FGlobalSdfClipmap::Init(
         bClipmapDirty[c] = true;
     }
 
+    // 2b. 分配粗粒度全局 Albedo 体积 (64 x 32 x 64 x 4B = 512 KB)，匹配 Clipmap 0 范围供真多弹射 Color Bleeding 使用
+    AlbedoVolumeBuffer.Create(
+        InDevice,
+        ALBEDO_VOXEL_COUNT,
+        ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
+        ERHIMemoryUsage::GPUOnly);
+    InDevice.SetResourceName(AlbedoVolumeBuffer.GetBuffer(), "GlobalAlbedoVolume64x32x64");
+    AlbedoVolumeBindlessId = InDevice.RegisterBindlessStorageBuffer(AlbedoVolumeBuffer.GetBuffer());
+    AlbedoVolumeState = ERHIResourceState::Undefined;
+
     // 3. 分配每 Clipmap 重叠实例列表与 VkDispatchIndirectCommand 缓冲
     InstanceListBuffer.Create(
         InDevice,
@@ -118,6 +128,8 @@ void FGlobalSdfClipmap::Init(
     std::cout << "Global 3-Clipmap SDF 子系统初始化完成: "
               << CLIPMAP_COUNT << " x (" << CLIPMAP_DIM_X << "x" << CLIPMAP_DIM_Y << "x" << CLIPMAP_DIM_Z
               << ") = " << std::fixed << std::setprecision(2) << GetTotalMemoryMb() << " MB"
+              << ", AlbedoVol=" << ALBEDO_DIM_X << "x" << ALBEDO_DIM_Y << "x" << ALBEDO_DIM_Z
+              << " (" << GetAlbedoVolumeMemoryKb() << " KB, Set3Slot=" << AlbedoVolumeBindlessId << ")"
               << ", LocalSdf=" << (LocalSdfBuffer.GetByteSize() / 1024.0) << " KB (" << BaseMeshCount << " BaseMeshes)"
               << ", Set3Slots=[" << ClipmapBindlessIds[0] << "," << ClipmapBindlessIds[1] << "," << ClipmapBindlessIds[2] << "]"
               << std::defaultfloat << std::endl;
@@ -189,6 +201,9 @@ void FGlobalSdfClipmap::Release()
     }
     DispatchArgsBuffer.Reset();
     InstanceListBuffer.Reset();
+    AlbedoVolumeBuffer.Reset();
+    AlbedoVolumeState = ERHIResourceState::Undefined;
+    AlbedoVolumeBindlessId = 0;
     for (uint32_t c = 0; c < CLIPMAP_COUNT; ++c)
     {
         ClipmapBuffers[c].Reset();
@@ -300,6 +315,10 @@ void FGlobalSdfClipmap::UpdateFrameData(
     Data.InvViewProjMatrix = glm::inverse(InCamera.GetViewProjMatrix());
     Data.CameraPosAndMaxDist = glm::vec4(CamPos, 220.0f);
     Data.SunDirAndEncoding = glm::vec4(glm::normalize(InSunDir), EncodingBits);
+    Data.AlbedoVolumeBindlessId = AlbedoVolumeBindlessId;
+    Data.AlbedoDimX = ALBEDO_DIM_X;
+    Data.AlbedoDimY = ALBEDO_DIM_Y;
+    Data.AlbedoDimZ = ALBEDO_DIM_Z;
 
     GlobalSdfDataBuffers[InFrameSlot].Update(Data);
 }
@@ -307,7 +326,8 @@ void FGlobalSdfClipmap::UpdateFrameData(
 uint32_t FGlobalSdfClipmap::RecordUpdatePass(
     FRHICommandList* InCmdList,
     uint32_t InFrameSlot,
-    const FGpuScene& InGpuScene)
+    const FGpuScene& InGpuScene,
+    TGpuPtr<FGpuMaterialData> InMaterialBufferPtr)
 {
     if (!bIsInitialized || InCmdList == nullptr)
     {
@@ -337,7 +357,7 @@ uint32_t FGlobalSdfClipmap::RecordUpdatePass(
     InCmdList->BeginDebugLabel("GlobalSdfClipmapComposePass");
 
     std::vector<FRHIBufferBarrier> FinalReadBarriers;
-    FinalReadBarriers.reserve(DirtyCount);
+    FinalReadBarriers.reserve(DirtyCount + 1U);
 
     for (uint32_t c = 0; c < CLIPMAP_COUNT; ++c)
     {
@@ -352,19 +372,29 @@ uint32_t FGlobalSdfClipmap::RecordUpdatePass(
         PC.LocalSdfBufferAddr = LocalSdfBuffer.GetGpuPtr();
         PC.SdfMeshMetaBufferAddr = SdfMeshMetaBuffer.GetGpuPtr();
         PC.InstanceListBufferAddr = InstanceListBuffer.GetGpuPtr();
+        PC.MaterialBufferAddr = InMaterialBufferPtr;
         PC.DispatchArgsBindlessId = DispatchArgsBindlessId;
         PC.ClipmapIndex = c;
         PC.InstanceCount = InstanceCount;
         PC.BaseMeshCount = BaseMeshCount;
         PC.MinInstanceRadius = MinInstanceRadii[c];
 
-        // 1. Pass 1: CSClearClipmap（播种解析地面 y=0 并清零 DispatchArgs[c]）
-        InCmdList->BufferBarrier({
-            { ClipmapBuffers[c].GetBuffer(), ClipmapStates[c],  ERHIResourceState::UnorderedAccess },
-            { DispatchArgsBuffer.GetBuffer(), DispatchArgsState, ERHIResourceState::UnorderedAccess }
-        });
-        ClipmapStates[c] = ERHIResourceState::UnorderedAccess;
-        DispatchArgsState = ERHIResourceState::UnorderedAccess;
+        // 1. Pass 1: CSClearClipmap（播种解析地面 y=0，Clipmap 0 同步清零/播种 64x32x64 Albedo 体积）
+        {
+            std::vector<FRHIBufferBarrier> ClearBarriers =
+            {
+                { ClipmapBuffers[c].GetBuffer(), ClipmapStates[c],  ERHIResourceState::UnorderedAccess },
+                { DispatchArgsBuffer.GetBuffer(), DispatchArgsState, ERHIResourceState::UnorderedAccess }
+            };
+            if (c == 0U)
+            {
+                ClearBarriers.push_back({ AlbedoVolumeBuffer.GetBuffer(), AlbedoVolumeState, ERHIResourceState::UnorderedAccess });
+                AlbedoVolumeState = ERHIResourceState::UnorderedAccess;
+            }
+            InCmdList->BufferBarrier(ClearBarriers);
+            ClipmapStates[c] = ERHIResourceState::UnorderedAccess;
+            DispatchArgsState = ERHIResourceState::UnorderedAccess;
+        }
 
         InCmdList->BindPipeline(ClearClipmapPipeline.get());
         InCmdList->BindBindlessResources(ClearClipmapPipeline.get());
@@ -383,14 +413,22 @@ uint32_t FGlobalSdfClipmap::RecordUpdatePass(
         InCmdList->PushConstants(0, sizeof(FGlobalSdfComposePushConstants), &PC);
         InCmdList->Dispatch(CullGroupCountX, 1U, 1U);
 
-        // 3. Pass 3: CSSplatClipmapInstances（Indirect 派发，每工作组 64 线程协作写入 1 个实例的局部 SDF）
-        InCmdList->BufferBarrier({
-            { ClipmapBuffers[c].GetBuffer(),  ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
-            { DispatchArgsBuffer.GetBuffer(), ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
-            { InstanceListBuffer.GetBuffer(), ERHIResourceState::UnorderedAccess, ERHIResourceState::ComputeShaderResource }
-        });
-        DispatchArgsState = ERHIResourceState::IndirectArgument;
-        InstanceListState = ERHIResourceState::ComputeShaderResource;
+        // 3. Pass 3: CSSplatClipmapInstances（Indirect 派发，每工作组 64 线程协作写入局部 SDF 及 Clipmap 0 表面 Albedo）
+        {
+            std::vector<FRHIBufferBarrier> SplatBarriers =
+            {
+                { ClipmapBuffers[c].GetBuffer(),  ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
+                { DispatchArgsBuffer.GetBuffer(), ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
+                { InstanceListBuffer.GetBuffer(), ERHIResourceState::UnorderedAccess, ERHIResourceState::ComputeShaderResource }
+            };
+            if (c == 0U)
+            {
+                SplatBarriers.push_back({ AlbedoVolumeBuffer.GetBuffer(), ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess });
+            }
+            InCmdList->BufferBarrier(SplatBarriers);
+            DispatchArgsState = ERHIResourceState::IndirectArgument;
+            InstanceListState = ERHIResourceState::ComputeShaderResource;
+        }
 
         InCmdList->BindPipeline(SplatInstancesPipeline.get());
         InCmdList->BindBindlessResources(SplatInstancesPipeline.get());
@@ -406,6 +444,16 @@ uint32_t FGlobalSdfClipmap::RecordUpdatePass(
             ERHIResourceState::ComputeAndFragmentResource
         });
         ClipmapStates[c] = ERHIResourceState::ComputeAndFragmentResource;
+
+        if (c == 0U)
+        {
+            FinalReadBarriers.push_back({
+                AlbedoVolumeBuffer.GetBuffer(),
+                ERHIResourceState::UnorderedAccess,
+                ERHIResourceState::ComputeAndFragmentResource
+            });
+            AlbedoVolumeState = ERHIResourceState::ComputeAndFragmentResource;
+        }
     }
 
     if (!FinalReadBarriers.empty())

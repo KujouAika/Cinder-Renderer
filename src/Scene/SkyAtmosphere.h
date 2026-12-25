@@ -126,7 +126,23 @@ public:
         uint32_t InDepthTexBindlessSlot,
         uint32_t InHdrColorUavBindlessSlot);
 
-    // 录制 LUT 更新与全屏天空/空气透视合成 Pass（含精确 Sync2 屏障与 [SkyAtmosphere] 时间戳）
+    // Stage 16: 拆分 LUT 预计算/逐帧更新 Pass（须在 Radiance Cache GI 之前运行，确保首帧 SkyViewLUT 就绪）
+    void RecordLutUpdatePass(
+        FRHICommandList* InCmdList,
+        uint32_t InFrameSlot);
+
+    // 录制全屏天空穹顶、物理太阳圆盘与空气透视合成 Pass（含精确 Sync2 屏障与 [SkyAtmosphere] 时间戳）
+    void RecordCompositePass(
+        FRHICommandList* InCmdList,
+        uint32_t InFrameSlot,
+        FRHITexture* InDepthTexture,
+        ERHIResourceState& InOutDepthState,
+        FRHITexture* InHdrColorTexture,
+        ERHIResourceState& InOutHdrColorState,
+        uint32_t InScreenWidth,
+        uint32_t InScreenHeight);
+
+    // 兼容聚合入口：依次录制 LUT 更新与全屏合成 Pass
     void RecordPass(
         FRHICommandList* InCmdList,
         uint32_t InFrameSlot,

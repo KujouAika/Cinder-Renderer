@@ -12,6 +12,7 @@
 #include "Scene/HiZPyramid.h"
 #include "Scene/Material.h"
 #include "Scene/PostProcess.h"
+#include "Scene/RadianceCache.h"
 #include "Scene/SkyAtmosphere.h"
 #include "Scene/TextureGenerator.h"
 #include "UI/DebugHud.h"
@@ -49,7 +50,9 @@ enum class EDebugVizMode : uint8_t
     Cascades = 5,  // 3-Cascade CSM 阴影级联分布可视化 (Emerald / Amber / Cobalt)
     Lod = 6,       // GPU-Driven 屏幕空间误差度量 Multi-LOD 分级可视化 (绿/青/琥珀/珊瑚红)
     Hybrid = 7,    // Stage 14 HW(青色) vs SW(洋红) 混合光栅化路由可视化
-    Sdf = 8        // Stage 15 Global 3-Clipmap SDF 全屏 Sphere Tracing 可视化
+    Sdf = 8,       // Stage 15 Global 3-Clipmap SDF 全屏 Sphere Tracing 可视化
+    Gi = 9,        // Stage 16 3D Radiance Cache 纯间接漫反射辐照度可视化 (直显 Color Bleeding)
+    Shadows = 10   // Stage 16 纯灰度阴影可见度因子可视化 (CSM / SDF / Hybrid 对比)
 };
 
 struct FAppConfig
@@ -101,6 +104,11 @@ struct FAppConfig
     bool bRebakeAssets = false;
     bool bVerifyAssets = false;
     std::string AssetCacheDir;
+
+    // Stage 16: SWRT 软阴影 / 混合阴影 (CSM+SDF) 与 Lumen 风格 3D Radiance Cache GI 参数
+    EShadowMode ShadowMode = EShadowMode::Hybrid;
+    bool bDisableGi = false;
+    float GiIntensity = 1.0f;
 };
 
 struct FBindlessPbrTextureIds
@@ -148,6 +156,7 @@ private:
     FMaterialManager MaterialManager;
     FGpuScene GpuScene;
     FGlobalSdfClipmap GlobalSdfClipmap;
+    FRadianceCache RadianceCache;
     FHiZPyramid HiZPyramid;
     FCascadedShadowMap CascadedShadowMap;
     FSkyAtmosphere SkyAtmosphere;
@@ -215,6 +224,7 @@ private:
     bool bPrevKey7Down = false;
     bool bPrevKey8Down = false;
     bool bPrevKey9Down = false;
+    bool bPrevKey0Down = false;
     bool bPrevKeyMDown = false;
     bool bPrevKeyVDown = false;
     bool bPrevKeyLDown = false;
@@ -235,6 +245,11 @@ private:
     bool bAtmosphereEnabled = true;
     bool bBloomEnabled = true;
     float BloomIntensity = 0.04f;
+
+    // Stage 16: SWRT 软阴影与 3D Radiance Cache GI 运行时交互状态
+    EShadowMode ActiveShadowMode = EShadowMode::Hybrid;
+    bool bGiEnabled = true;
+    float GiIntensity = 1.0f;
 
     std::array<glm::vec4, 6> FrozenFrustumPlanes{};
     glm::mat4 PrevViewMatrix = glm::mat4(1.0f);

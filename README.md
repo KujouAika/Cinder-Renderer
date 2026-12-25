@@ -20,6 +20,8 @@ A modern **Vulkan 1.3+ GPU-Driven Renderer** written in C++20, built around **Bu
 | ![64-Bit Visibility Buffer Triangle IDs](docs/images/visbuffer_ids_closeup.jpg) | ![GPU Screen-Space Error-Metric Multi-LOD](docs/images/gpu_multi_lod_overview.jpg) |
 | **Linear HDR + Hillaire 2020 Sky Atmosphere** | **Nanite-Style HW/SW Hybrid Rasterization** |
 | ![Linear HDR + Hillaire 2020 Sky Atmosphere Sunrise](docs/images/hdr_atmosphere_sunrise.jpg) | ![HW Mesh Shader vs 64-Bit Atomic SW Rasterizer](docs/images/hybrid_hw_sw_raster.jpg) |
+| **Global 3-Clipmap SDF Sphere Tracing** | **3D Radiance Cache GI (Color Bleeding)** |
+| ![Global 3-Clipmap SDF Sphere Tracing](docs/images/global_sdf_clipmap.jpg) | ![3D Radiance Cache Indirect GI Color Bleeding](docs/images/radiance_cache_color_bleeding.jpg) |
 
 <details>
 <summary><b>Reverse-Z Hi-Z Depth Pyramid Visualization</b></summary>
@@ -104,9 +106,9 @@ flowchart LR
 - [x] **Hybrid Pipeline**: Dynamic per-meshlet switching between Hardware Mesh Shaders and Compute Software Rasterization (Nanite-style, `107.78 dB` PSNR, `--pipeline hybrid` / `--viz hybrid`).
 - [x] **Asset Pipeline**: Custom binary `.cmesh` asset format (vertices, multi-LODs, meshlets, bounding cones, FNV-1a checksum, and local `32³` SDFs; `2.8 ms` warm load).
 - [x] **SDF**: Per-mesh Signed Distance Field baking (`32³`, multi-threaded BVH) & Global 3-Clipmap SDF composition (`3 × 128×64×128 = 12 MB`, `InterlockedMin`, `--viz sdf`).
-- [ ] **SWRT**: Software Ray Tracing via SDF Sphere Tracing.
-- [ ] **Hybrid Shadows**: Seamless blending of near-field CSM + far/contact SDF ray-traced soft shadows.
-- [ ] **Radiance Cache**: World-space 3D irradiance probe hierarchy (Lumen-style indirect GI).
+- [x] **SWRT**: Software Ray Tracing via Global SDF Sphere Tracing (soft penumbra shadows & multi-bounce GI rays).
+- [x] **Hybrid Shadows**: Seamless blending of near-field `2048²` CSM (`< 26m`) + far/contact SDF ray-traced soft shadows (`> 48m`, `--shadow-mode csm|sdf|hybrid`).
+- [x] **Radiance Cache**: World-space `16×8×16` 3D L1 SH irradiance probe cache (`2,048` probes, `128 KB`) + `64×32×64` Albedo Volume (`512 KB`) for Lumen-style multi-bounce Color Bleeding (`0.15 ms`, `--viz gi`).
 - [ ] **Denoising**: Spatio-temporal filter chain (temporal reprojection + variance-guided À-Trous spatial filter).
 - [ ] **RTX 40 Hardware RT**: `VK_KHR_ray_query`, Shader Execution Reordering (`VK_NV_ray_tracing_invocation_reorder` SER), and Opacity Micromaps (`VK_EXT_opacity_micromap` OMM).
 - [ ] **Streaming & Optimization**: Render Graph automatic barriers, Async Compute overlap, Meshlet DAG streaming, and TaskGraph / LRU memory management.

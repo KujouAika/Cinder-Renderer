@@ -67,6 +67,7 @@ function(compile_shader SHADER_SOURCE PROFILE ENTRY_POINT OUTPUT_FILENAME)
         COMMAND ${SPIRV_VAL_EXECUTABLE} --target-env vulkan1.3 ${FULL_OUTPUT_PATH}
         MAIN_DEPENDENCY ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE}
         DEPENDS
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/RadianceCacheCommon.hlsli
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/SdfCommon.hlsli
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ShadowCommon.hlsli
             ${CMAKE_CURRENT_SOURCE_DIR}/shaders/SkyAtmosphereCommon.hlsli
@@ -87,7 +88,7 @@ compile_shader("shaders/Triangle.hlsl"    "ps_6_0" "PSMain" "Triangle.frag.spv")
 compile_shader("shaders/BdaMesh.hlsl"     "vs_6_6" "VSMain" "BdaMesh.vert.spv")
 compile_shader("shaders/BdaMesh.hlsl"     "ps_6_6" "PSMain" "BdaMesh.frag.spv")
 compile_shader("shaders/BindlessPbr.hlsl"  "vs_6_6" "VSMain"       "BindlessPbr.vert.spv")
-compile_shader("shaders/BindlessPbr.hlsl"  "ps_6_6" "PSMain"       "BindlessPbr.frag.spv")
+compile_shader("shaders/BindlessPbr.hlsl"  "ps_6_6" "PSMain"       "BindlessPbr.frag.spv" -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 compile_shader("shaders/FrustumCull.hlsl"  "cs_6_6" "CSMain"       "FrustumCull.comp.spv")
 compile_shader("shaders/HiZBuild.hlsl"          "cs_6_6" "CSMain"          "HiZBuild.comp.spv")
 compile_shader("shaders/HiZBuild.hlsl"          "cs_6_6" "CSMainFused"     "HiZBuildFused.comp.spv")
@@ -106,7 +107,7 @@ compile_shader("shaders/VisBufferWriteIndirect.hlsl" "ps_6_6" "PSMain" "VisBuffe
 compile_shader("shaders/VisBufferWriteMeshlet.hlsl"  "ms_6_6" "MSMain" "VisBufferWriteMeshlet.mesh.spv" -fspv-extension=SPV_EXT_mesh_shader -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 compile_shader("shaders/VisBufferWriteMeshlet.hlsl"  "ps_6_6" "PSMain" "VisBufferWriteMeshlet.frag.spv" -fspv-extension=SPV_EXT_mesh_shader -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 compile_shader("shaders/VisBufferShade.hlsl"         "vs_6_6" "VSMain" "VisBufferShade.vert.spv")
-compile_shader("shaders/VisBufferShade.hlsl"         "ps_6_6" "PSMain" "VisBufferShade.frag.spv")
+compile_shader("shaders/VisBufferShade.hlsl"         "ps_6_6" "PSMain" "VisBufferShade.frag.spv" -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 compile_shader("shaders/SwRasterize.hlsl"            "cs_6_6" "CSClearSwVisBuffer" "SwRasterClear.comp.spv" -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 compile_shader("shaders/SwRasterize.hlsl"            "cs_6_6" "CSMain"             "SwRasterize.comp.spv"   -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 compile_shader("shaders/HybridResolve.hlsl"          "vs_6_6" "VSMain"             "HybridResolve.vert.spv")
@@ -129,6 +130,7 @@ compile_shader("shaders/GlobalSdf.hlsl"              "cs_6_6" "CSCullClipmapInst
 compile_shader("shaders/GlobalSdf.hlsl"              "cs_6_6" "CSSplatClipmapInstances" "GlobalSdfSplat.comp.spv" -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 compile_shader("shaders/SdfDebug.hlsl"               "vs_6_6" "VSMain"                  "SdfDebug.vert.spv")
 compile_shader("shaders/SdfDebug.hlsl"               "ps_6_6" "PSMain"                  "SdfDebug.frag.spv"       -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/RadianceCache.hlsl"          "cs_6_6" "CSUpdateRadianceCache"   "RadianceCacheUpdate.comp.spv" -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 
 # Target 管理 Shader 任务
 add_custom_target(CompileShaders ALL DEPENDS ${ALL_GENERATED_SPV_FILES})
@@ -233,6 +235,8 @@ add_library(CinderScene STATIC
     src/Scene/MeshletBuilder.h
     src/Scene/PostProcess.cpp
     src/Scene/PostProcess.h
+    src/Scene/RadianceCache.cpp
+    src/Scene/RadianceCache.h
     src/Scene/SceneBuilder.cpp
     src/Scene/SceneBuilder.h
     src/Scene/SkyAtmosphere.cpp

@@ -6,10 +6,32 @@
 // =============================================================================
 
 static const uint SDF_CLIPMAP_COUNT = 3u;
-static const uint64_t SDF_CLIPMAP_DESC_STRIDE = 48ULL;
-static const uint64_t SDF_DATA_INV_VP_OFFSET  = 144ULL;
-static const uint64_t SDF_DATA_CAMERA_OFFSET  = 208ULL;
-static const uint64_t SDF_DATA_SUN_OFFSET     = 224ULL;
+static const uint64_t SDF_CLIPMAP_DESC_STRIDE   = 48ULL;
+static const uint64_t SDF_DATA_INV_VP_OFFSET    = 144ULL;
+static const uint64_t SDF_DATA_CAMERA_OFFSET    = 208ULL;
+static const uint64_t SDF_DATA_SUN_OFFSET       = 224ULL;
+static const uint64_t SDF_DATA_ALBEDO_META_OFF  = 240ULL; // uint4(AlbedoBufId, DimX, DimY, DimZ)
+
+// Albedo 体积紧凑打包：(DistQuant8 << 24) | (B8 << 16) | (G8 << 8) | R8
+// 采用 sqrt (Gamma 2.0) 量化以兼顾暗部与高饱和色彩精度，InterlockedMin 自动保留距表面最近的 Albedo
+uint PackAlbedoVoxel(float3 InLinearAlbedo, uint InDistQuant8)
+{
+    const float3 Enc = saturate(sqrt(max(InLinearAlbedo, float3(0.0, 0.0, 0.0))));
+    const uint R8 = uint(Enc.r * 255.0 + 0.5);
+    const uint G8 = uint(Enc.g * 255.0 + 0.5);
+    const uint B8 = uint(Enc.b * 255.0 + 0.5);
+    const uint D8 = min(InDistQuant8, 254u);
+    return (D8 << 24u) | (B8 << 16u) | (G8 << 8u) | R8;
+}
+
+float3 UnpackAlbedoVoxel(uint InPacked)
+{
+    const float3 Enc = float3(
+        float(InPacked & 0xFFu),
+        float((InPacked >> 8u) & 0xFFu),
+        float((InPacked >> 16u) & 0xFFu)) * (1.0 / 255.0);
+    return Enc * Enc;
+}
 
 // IEEE-754 float -> 严格保序 uint32 双射（负数按位取反，非负数翻转符号位）
 uint FloatToSortableUint(float InValue)
@@ -187,6 +209,161 @@ bool TraceGlobalSdf(
     }
 
     return false;
+}
+
+// =============================================================================
+// Stage 16: 粗粒度全局 Albedo 体积 (64 x 32 x 64, 512 KB) 采样器
+//   - 匹配 Clipmap 0 空间边界 (1.0m 体素)，2x2x2 有效体素加权过滤消除块状渗色边界
+//   - 域外或空体素安全回退至暖中性石材 (0.48, 0.48, 0.50)
+// =============================================================================
+float3 SampleGlobalAlbedoVolume(uint64_t InSdfDataAddr, float3 InWorldPos)
+{
+    static const float3 FALLBACK_ALBEDO = float3(0.48, 0.48, 0.50);
+    if (InSdfDataAddr == 0ULL)
+    {
+        return FALLBACK_ALBEDO;
+    }
+
+    const FSdfClipmapDesc Clip0 = LoadSdfClipmapDesc(InSdfDataAddr, 0u);
+    const uint4 AlbedoMeta = vk::RawBufferLoad<uint4>(InSdfDataAddr + SDF_DATA_ALBEDO_META_OFF, 16);
+    const uint AlbedoBufId = AlbedoMeta.x;
+    const uint3 AlbedoDims = AlbedoMeta.yzw;
+    if (AlbedoDims.x == 0u || AlbedoDims.y == 0u || AlbedoDims.z == 0u)
+    {
+        return FALLBACK_ALBEDO;
+    }
+
+    const float AlbedoVoxel = Clip0.VoxelSize * 2.0;
+    const float3 LocalF = (InWorldPos - Clip0.Origin) / AlbedoVoxel;
+    if (any(LocalF < float3(0.0, 0.0, 0.0)) || any(LocalF >= float3(AlbedoDims)))
+    {
+        return FALLBACK_ALBEDO;
+    }
+
+    const float3 GridF = clamp(LocalF - 0.5, float3(0.0, 0.0, 0.0), float3(AlbedoDims) - 1.0001);
+    const uint3 Base = uint3(GridF);
+    const uint3 Next = min(Base + 1u, AlbedoDims - 1u);
+    const float3 Frac = GridF - float3(Base);
+
+    float3 ColorSum = float3(0.0, 0.0, 0.0);
+    float WeightSum = 0.0;
+
+    [unroll]
+    for (uint dz = 0u; dz < 2u; ++dz)
+    {
+        const uint Z = (dz == 0u) ? Base.z : Next.z;
+        const float Wz = (dz == 0u) ? (1.0 - Frac.z) : Frac.z;
+        [unroll]
+        for (uint dy = 0u; dy < 2u; ++dy)
+        {
+            const uint Y = (dy == 0u) ? Base.y : Next.y;
+            const float Wy = (dy == 0u) ? (1.0 - Frac.y) : Frac.y;
+            [unroll]
+            for (uint dx = 0u; dx < 2u; ++dx)
+            {
+                const uint X = (dx == 0u) ? Base.x : Next.x;
+                const float Wx = (dx == 0u) ? (1.0 - Frac.x) : Frac.x;
+                const uint FlatIdx = (Z * AlbedoDims.y + Y) * AlbedoDims.x + X;
+                const uint Packed = gSdfClipmapsRead[NonUniformResourceIndex(AlbedoBufId)][FlatIdx];
+                if (Packed != 0xFFFFFFFFu)
+                {
+                    const float W = Wx * Wy * Wz;
+                    ColorSum += UnpackAlbedoVoxel(Packed) * W;
+                    WeightSum += W;
+                }
+            }
+        }
+    }
+
+    if (WeightSum > 1e-4)
+    {
+        return ColorSum / WeightSum;
+    }
+
+    return FALLBACK_ALBEDO;
+}
+
+// =============================================================================
+// Stage 16: SWRT Sphere Tracing 软阴影 (Inigo Quilez 平滑半影)
+//   - 按起点所在 Clipmap 体素尺寸自适应法线偏移，消除全部 3 级 Clipmap 自阴影伪影
+//   - 最多步进 InMaxSteps (直照 28 步 / GI 弹射 12 步)，命中即早停
+// =============================================================================
+float TraceGlobalSdfSoftShadow(
+    uint64_t InSdfDataAddr,
+    float3 InWorldPos,
+    float3 InGeoN,
+    float3 InSunDir,
+    float InMaxDist,
+    float InPenumbraK,
+    uint InMaxSteps = 28u)
+{
+    if (InSdfDataAddr == 0ULL)
+    {
+        return 1.0;
+    }
+
+    if (dot(InGeoN, InSunDir) <= 0.0)
+    {
+        return 0.0;
+    }
+
+    // 根据起点所在 Clipmap 自适应偏移，避免 0.5m / 1.5m / 3.75m 级联上的自阴影条纹
+    float LocalVoxel = 0.50;
+    [unroll]
+    for (uint c = 0u; c < SDF_CLIPMAP_COUNT; ++c)
+    {
+        const FSdfClipmapDesc Clip = LoadSdfClipmapDesc(InSdfDataAddr, c);
+        const float EdgeMargin = Clip.VoxelSize * ((c < 2u) ? 1.5 : 0.75);
+        if (all(InWorldPos >= Clip.Origin + EdgeMargin) && all(InWorldPos <= Clip.Origin + Clip.Extent - EdgeMargin))
+        {
+            LocalVoxel = Clip.VoxelSize;
+            break;
+        }
+    }
+
+    const float NormalBias = max(0.35, LocalVoxel * 0.85);
+    const float SunBias = max(0.15, LocalVoxel * 0.30);
+    const float3 RayOrigin = InWorldPos + InGeoN * NormalBias + InSunDir * SunBias;
+
+    float T = 0.05;
+    float Res = 1.0;
+
+    [loop]
+    for (uint Step = 0u; Step < InMaxSteps; ++Step)
+    {
+        const float3 Pos = RayOrigin + InSunDir * T;
+        uint ClipIdx = SDF_CLIPMAP_COUNT;
+        const float Dist = SampleGlobalSdf(InSdfDataAddr, Pos, ClipIdx);
+
+        if (Dist < 0.02)
+        {
+            return 0.0;
+        }
+
+        // 仅当体素未在 InfluenceMargin 处饱和（即确实邻近真实遮挡几何）时才更新半影，
+        // 避免空旷空气中被钳位的 SDF 上限导致受光面出现虚假灰雾与等值带
+        bool bSaturatedAir = false;
+        if (ClipIdx < SDF_CLIPMAP_COUNT)
+        {
+            const float ClipMargin = vk::RawBufferLoad<float4>(
+                InSdfDataAddr + uint64_t(ClipIdx) * SDF_CLIPMAP_DESC_STRIDE + 16ULL,
+                16).w;
+            bSaturatedAir = (Dist >= ClipMargin * 0.88);
+        }
+
+        if (!bSaturatedAir)
+        {
+            Res = min(Res, InPenumbraK * Dist / max(T, 0.15));
+        }
+
+        T += clamp(Dist * 0.92, 0.08, 12.0);
+        if (T >= InMaxDist)
+        {
+            break;
+        }
+    }
+
+    return saturate(Res);
 }
 
 #endif // SDF_COMMON_NO_SAMPLING

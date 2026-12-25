@@ -9,6 +9,13 @@
 
 static const uint64_t FRAME_VIEW_MATRIX_OFFSET   = 0ULL;
 static const uint64_t FRAME_SHADOW_DATA_OFFSET   = 608ULL;
+static const uint64_t FRAME_RADCACHE_OFFSET      = 656ULL;
+static const uint64_t FRAME_SHADOWMODE_OFFSET    = 664ULL;
+static const uint64_t FRAME_GIFLAGS_OFFSET       = 668ULL;
+
+static const uint SHADOW_MODE_CSM    = 0u;
+static const uint SHADOW_MODE_SDF    = 1u;
+static const uint SHADOW_MODE_HYBRID = 2u;
 
 // FGpuShadowData 字节偏移 (严格 544 字节)
 static const uint64_t SHADOW_LIGHT_VP_OFFSET     = 0ULL;   // float4x4[3]
@@ -207,6 +214,85 @@ float EvaluateCascadedShadow(
     }
 
     return Shadow;
+}
+
+// =============================================================================
+// Stage 16: 统一阴影求值接口 (0=CSM Only, 1=SDF Only, 2=Hybrid CSM+SDF)
+//   - bShadowsEnabled == false 时对全部模式立即返回 1.0
+//   - Hybrid 模式下 < 26m 仅走 2048^2 CSM（零 SDF 光线步进开销），
+//     26..48m smoothstep 平滑融合，>= 48m 无缝交由 Global 3-Clipmap SDF 软阴影延展至 200m+
+// =============================================================================
+float EvaluateShadow(
+    uint64_t FrameDataAddr,
+    float3 WorldPos,
+    float3 GeoN,
+    float3 SunL,
+    float2 ScreenPixelPos,
+    out uint OutCascadeIdx)
+{
+    OutCascadeIdx = 3u;
+
+    const uint64_t ShadowDataAddr = vk::RawBufferLoad<uint64_t>(FrameDataAddr + FRAME_SHADOW_DATA_OFFSET, 8);
+    if (ShadowDataAddr != 0ULL)
+    {
+        const uint4 ShadowFlags = vk::RawBufferLoad<uint4>(ShadowDataAddr + SHADOW_FLAGS_OFFSET, 16);
+        if (ShadowFlags.x == 0u)
+        {
+            return 1.0;
+        }
+    }
+
+    const uint ShadowMode = vk::RawBufferLoad<uint>(FrameDataAddr + FRAME_SHADOWMODE_OFFSET, 4);
+    if (ShadowMode == SHADOW_MODE_CSM)
+    {
+        return EvaluateCascadedShadow(FrameDataAddr, WorldPos, GeoN, SunL, ScreenPixelPos, OutCascadeIdx);
+    }
+
+    const float ViewZ = ShadowLoadMulMat4(FrameDataAddr + FRAME_VIEW_MATRIX_OFFSET, float4(WorldPos, 1.0)).z;
+    const float ViewDepth = -ViewZ;
+
+    // 同步推导级联索引以兼容 --viz cascades
+    if (ShadowDataAddr != 0ULL)
+    {
+        const float4 SplitDepths = vk::RawBufferLoad<float4>(ShadowDataAddr + SHADOW_SPLITS_OFFSET, 16);
+        if (ViewDepth > 0.0 && ViewDepth < SplitDepths.w)
+        {
+            OutCascadeIdx = (ViewDepth < SplitDepths.x) ? 0u : ((ViewDepth < SplitDepths.y) ? 1u : 2u);
+        }
+    }
+
+    // Hybrid 近场 (< 26m)：仅走高锐度 2048^2 CSM，不触发 SDF Sphere Tracing
+    if (ShadowMode == SHADOW_MODE_HYBRID && ViewDepth < 26.0)
+    {
+        return EvaluateCascadedShadow(FrameDataAddr, WorldPos, GeoN, SunL, ScreenPixelPos, OutCascadeIdx);
+    }
+
+    const uint64_t RadCacheAddr = vk::RawBufferLoad<uint64_t>(FrameDataAddr + FRAME_RADCACHE_OFFSET, 8);
+    const uint64_t SdfDataAddr = (RadCacheAddr != 0ULL)
+        ? vk::RawBufferLoad<uint64_t>(RadCacheAddr + 32ULL, 8)
+        : 0ULL;
+
+    if (SdfDataAddr == 0ULL)
+    {
+        return EvaluateCascadedShadow(FrameDataAddr, WorldPos, GeoN, SunL, ScreenPixelPos, OutCascadeIdx);
+    }
+
+    if (ShadowMode == SHADOW_MODE_SDF)
+    {
+        return TraceGlobalSdfSoftShadow(SdfDataAddr, WorldPos, GeoN, SunL, 96.0, 12.0, 28u);
+    }
+
+    // Hybrid 过渡带 (26m .. 48m)：平滑融合 CSM 与 Global SDF 软阴影
+    if (ViewDepth < 48.0)
+    {
+        const float CsmShadow = EvaluateCascadedShadow(FrameDataAddr, WorldPos, GeoN, SunL, ScreenPixelPos, OutCascadeIdx);
+        const float SdfShadow = TraceGlobalSdfSoftShadow(SdfDataAddr, WorldPos, GeoN, SunL, 96.0, 12.0, 28u);
+        const float BlendT = smoothstep(26.0, 48.0, ViewDepth);
+        return lerp(CsmShadow, SdfShadow, BlendT);
+    }
+
+    // Hybrid 远场 (>= 48m .. 200m+)：全由 Global 3-Clipmap SDF 软阴影无缝承接
+    return TraceGlobalSdfSoftShadow(SdfDataAddr, WorldPos, GeoN, SunL, 110.0, 12.0, 28u);
 }
 
 // 级联分布调试叠色 (VizMode == 5: Cascade 0 = Emerald, Cascade 1 = Amber, Cascade 2 = Cobalt)

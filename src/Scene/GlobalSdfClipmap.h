@@ -49,39 +49,46 @@ struct alignas(16) FGpuGlobalSdfClipmapDesc
 static_assert(sizeof(FGpuGlobalSdfClipmapDesc) == 48, "FGpuGlobalSdfClipmapDesc 必须严格为 48 字节以匹配 HLSL");
 
 // =============================================================================
-// FGpuGlobalSdfData: 严格 240 字节、16 字节对齐的全局 3-Clipmap SDF 参数缓冲
-//   - 与 shaders/SdfCommon.hlsli 逐字节对齐，供 GlobalSdf / SdfDebug / 未来 GI 共享读取
+// FGpuGlobalSdfData: 严格 256 字节、16 字节对齐的全局 3-Clipmap SDF + 粗粒度 Albedo 体积参数缓冲
+//   - 与 shaders/SdfCommon.hlsli 逐字节对齐，供 GlobalSdf / SdfDebug / SWRT 阴影 / Radiance Cache 共享读取
 // =============================================================================
 struct alignas(16) FGpuGlobalSdfData
 {
-    std::array<FGpuGlobalSdfClipmapDesc, 3> Clipmaps{};      // Byte   0..143
-    glm::mat4 InvViewProjMatrix = glm::mat4(1.0f);           // Byte 144..207
-    glm::vec4 CameraPosAndMaxDist = glm::vec4(0.0f, 0.0f, 0.0f, 220.0f); // Byte 208..223
-    glm::vec4 SunDirAndEncoding = glm::vec4(0.5f, 0.8f, 0.3f, 0.0f);     // Byte 224..239 (w = asfloat(EncodingMode))
+    std::array<FGpuGlobalSdfClipmapDesc, 3> Clipmaps{};                      // Byte   0..143
+    glm::mat4 InvViewProjMatrix = glm::mat4(1.0f);                           // Byte 144..207
+    glm::vec4 CameraPosAndMaxDist = glm::vec4(0.0f, 0.0f, 0.0f, 220.0f);     // Byte 208..223
+    glm::vec4 SunDirAndEncoding = glm::vec4(0.5f, 0.8f, 0.3f, 0.0f);         // Byte 224..239 (w = asfloat(EncodingMode))
+    uint32_t AlbedoVolumeBindlessId = 0;                                     // Byte 240..243 (Set 3 64x32x64 RWStructuredBuffer<uint>)
+    uint32_t AlbedoDimX = 64;                                                // Byte 244..247
+    uint32_t AlbedoDimY = 32;                                                // Byte 248..251
+    uint32_t AlbedoDimZ = 64;                                                // Byte 252..255
 };
-static_assert(sizeof(FGpuGlobalSdfData) == 240, "FGpuGlobalSdfData 必须严格为 240 字节以匹配 HLSL");
+static_assert(sizeof(FGpuGlobalSdfData) == 256, "FGpuGlobalSdfData 必须严格为 256 字节以匹配 HLSL");
 static_assert(offsetof(FGpuGlobalSdfData, InvViewProjMatrix) == 144, "InvViewProjMatrix 偏移必须为 144");
 static_assert(offsetof(FGpuGlobalSdfData, CameraPosAndMaxDist) == 208, "CameraPosAndMaxDist 偏移必须为 208");
 static_assert(offsetof(FGpuGlobalSdfData, SunDirAndEncoding) == 224, "SunDirAndEncoding 偏移必须为 224");
+static_assert(offsetof(FGpuGlobalSdfData, AlbedoVolumeBindlessId) == 240, "AlbedoVolumeBindlessId 偏移必须为 240");
 
 // =============================================================================
-// FGlobalSdfComposePushConstants: GlobalSdf.hlsl 3 个计算核共享推送常量 (严格 64 字节 <= 128B)
+// FGlobalSdfComposePushConstants: GlobalSdf.hlsl 3 个计算核共享推送常量 (严格 72 字节 <= 128B)
 // =============================================================================
 struct FGlobalSdfComposePushConstants
 {
-    TGpuPtr<FGpuGlobalSdfData> GlobalSdfDataAddr; // Byte  0..7
-    TGpuPtr<FGpuInstanceData> InstanceBufferAddr; // Byte  8..15
-    TGpuPtr<float> LocalSdfBufferAddr;            // Byte 16..23
+    TGpuPtr<FGpuGlobalSdfData> GlobalSdfDataAddr;   // Byte  0.. 7
+    TGpuPtr<FGpuInstanceData> InstanceBufferAddr;   // Byte  8..15
+    TGpuPtr<float> LocalSdfBufferAddr;              // Byte 16..23
     TGpuPtr<FGpuSdfMeshMeta> SdfMeshMetaBufferAddr; // Byte 24..31
-    TGpuPtr<uint32_t> InstanceListBufferAddr;     // Byte 32..39
-    uint32_t DispatchArgsBindlessId = 0;          // Byte 40..43
-    uint32_t ClipmapIndex = 0;                    // Byte 44..47
-    uint32_t InstanceCount = 0;                   // Byte 48..51
-    uint32_t BaseMeshCount = 0;                   // Byte 52..55
-    float MinInstanceRadius = 0.0f;               // Byte 56..59
-    uint32_t Pad0 = 0;                            // Byte 60..63
+    TGpuPtr<uint32_t> InstanceListBufferAddr;       // Byte 32..39
+    TGpuPtr<FGpuMaterialData> MaterialBufferAddr;   // Byte 40..47
+    uint32_t DispatchArgsBindlessId = 0;            // Byte 48..51
+    uint32_t ClipmapIndex = 0;                      // Byte 52..55
+    uint32_t InstanceCount = 0;                     // Byte 56..59
+    uint32_t BaseMeshCount = 0;                     // Byte 60..63
+    float MinInstanceRadius = 0.0f;                 // Byte 64..67
+    uint32_t Pad0 = 0;                              // Byte 68..71
 };
-static_assert(sizeof(FGlobalSdfComposePushConstants) == 64, "FGlobalSdfComposePushConstants 必须严格为 64 字节");
+static_assert(sizeof(FGlobalSdfComposePushConstants) == 72, "FGlobalSdfComposePushConstants 必须严格为 72 字节");
+static_assert(offsetof(FGlobalSdfComposePushConstants, MaterialBufferAddr) == 40, "MaterialBufferAddr 偏移必须为 40");
 
 // =============================================================================
 // FSdfDebugPushConstants: SdfDebug.hlsl 全屏 Sphere Tracing 调试推送常量 (严格 16 字节)
@@ -110,6 +117,12 @@ public:
     static constexpr uint32_t CLIPMAP_DIM_Y = 64U;
     static constexpr uint32_t CLIPMAP_DIM_Z = 128U;
     static constexpr uint32_t CLIPMAP_VOXEL_COUNT = CLIPMAP_DIM_X * CLIPMAP_DIM_Y * CLIPMAP_DIM_Z;
+
+    // Stage 16: 粗粒度全局 Albedo 体积 (匹配 Clipmap 0 64x32x64m 范围, 体素 1.0m, 总计 512 KB)
+    static constexpr uint32_t ALBEDO_DIM_X = 64U;
+    static constexpr uint32_t ALBEDO_DIM_Y = 32U;
+    static constexpr uint32_t ALBEDO_DIM_Z = 64U;
+    static constexpr uint32_t ALBEDO_VOXEL_COUNT = ALBEDO_DIM_X * ALBEDO_DIM_Y * ALBEDO_DIM_Z;
 
     FGlobalSdfClipmap() = default;
     ~FGlobalSdfClipmap() = default;
@@ -142,7 +155,8 @@ public:
     uint32_t RecordUpdatePass(
         FRHICommandList* InCmdList,
         uint32_t InFrameSlot,
-        const FGpuScene& InGpuScene);
+        const FGpuScene& InGpuScene,
+        TGpuPtr<FGpuMaterialData> InMaterialBufferPtr);
 
     // 全屏 Sphere Tracing 调试可视化 Pass (--viz sdf / 快捷键 9)，直接写入交换链
     void RecordDebugPass(
@@ -153,6 +167,12 @@ public:
     TGpuPtr<FGpuGlobalSdfData> GetGlobalSdfDataPtr(uint32_t InFrameSlot) const
     {
         return GlobalSdfDataBuffers[InFrameSlot].GetGpuPtr();
+    }
+
+    uint32_t GetAlbedoVolumeBindlessId() const { return AlbedoVolumeBindlessId; }
+    double GetAlbedoVolumeMemoryKb() const
+    {
+        return static_cast<double>(ALBEDO_VOXEL_COUNT * sizeof(uint32_t)) / 1024.0;
     }
 
     bool IsInitialized() const { return bIsInitialized; }
@@ -183,10 +203,14 @@ private:
     std::array<bool, CLIPMAP_COUNT> bHasOriginHistory{};
     std::array<bool, CLIPMAP_COUNT> bClipmapDirty{};
 
-    // GPU 资源：3 x 4 MB Clipmap (Set 3) + 640 KB 局部 SDF + 元数据 + 剔除队列 + 间接派发参数
+    // GPU 资源：3 x 4 MB Clipmap (Set 3) + 512 KB 粗粒度 Albedo 体积 (Set 3) + 640 KB 局部 SDF + 元数据 + 剔除队列 + 间接派发参数
     std::array<TGpuBuffer<uint32_t>, CLIPMAP_COUNT> ClipmapBuffers;
     std::array<uint32_t, CLIPMAP_COUNT> ClipmapBindlessIds{};
     std::array<ERHIResourceState, CLIPMAP_COUNT> ClipmapStates{};
+
+    TGpuBuffer<uint32_t> AlbedoVolumeBuffer;
+    uint32_t AlbedoVolumeBindlessId = 0;
+    ERHIResourceState AlbedoVolumeState = ERHIResourceState::Undefined;
 
     TGpuBuffer<float> LocalSdfBuffer;
     TGpuBuffer<FGpuSdfMeshMeta> SdfMeshMetaBuffer;

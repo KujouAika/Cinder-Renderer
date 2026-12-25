@@ -372,8 +372,8 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
     const float MaxPanelHeight = std::max(DisplayHeight - 24.0f, 180.0f);
 
     ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(376.0f, 0.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(356.0f, 120.0f), ImVec2(430.0f, MaxPanelHeight));
+    ImGui::SetNextWindowSize(ImVec2(456.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(440.0f, 120.0f), ImVec2(490.0f, MaxPanelHeight));
 
     const ImGuiWindowFlags WindowFlags = ImGuiWindowFlags_AlwaysAutoResize;
     if (!ImGui::Begin("Cinder Engine | GPU-Driven HUD", nullptr, WindowFlags))
@@ -457,10 +457,11 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             float G;
             float B;
         };
-        static constexpr std::array<FPassVisualSpec, 16> PassSpecs =
+        static constexpr std::array<FPassVisualSpec, 17> PassSpecs =
         {{
             { "FrameTotal",     0.32f, 0.78f, 0.96f },
             { "GlobalSdf",      0.24f, 0.92f, 0.84f },
+            { "RadianceCache",  0.98f, 0.42f, 0.24f },
             { "ShadowCSM",      0.95f, 0.66f, 0.22f },
             { "Phase1Cull",     0.58f, 0.52f, 0.96f },
             { "Phase1Draw",     0.28f, 0.78f, 0.56f },
@@ -516,9 +517,9 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
     }
 
     // =========================================================================
-    // 3. HDR & Sky Atmosphere (Stage 13: Swapchain HDR10 / Hillaire LUT / ToneMap / Bloom)
+    // 3. HDR & Sky Atmosphere (Stage 13: 默认折叠以保证 720p 下 Stage 16 GI 面板完整展示)
     // =========================================================================
-    if (ImGui::CollapsingHeader("HDR & Sky Atmosphere", ImGuiTreeNodeFlags_DefaultOpen))
+    if (ImGui::CollapsingHeader("HDR & Sky Atmosphere"))
     {
         // Swapchain 状态行 + VK_EXT_hdr_metadata 徽标
         ImGui::TextColored(AccentMuted, "Output:");
@@ -601,6 +602,37 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             ImGui::SetNextItemWidth(-1.0f);
             ImGui::SliderFloat("##BloomIntensitySlider", &InOutState.BloomIntensity, 0.0f, 0.25f, "Int: %.3f");
         }
+    }
+
+    // =========================================================================
+    // 3b. SWRT Shadows & Radiance Cache GI (Stage 16)
+    // =========================================================================
+    if (ImGui::CollapsingHeader("SWRT Shadows & Radiance Cache GI", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        static constexpr const char* ShadowModeLabels[] =
+        {
+            "CSM Only",
+            "SDF Only",
+            "Hybrid CSM+SDF"
+        };
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Shadow Mode:");
+        ImGui::SameLine(98.0f);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::Combo("##ShadowModeCombo", &InOutState.ShadowMode, ShadowModeLabels, 3);
+
+        ImGui::Checkbox("Enable 3D Radiance Cache GI", &InOutState.bGiEnabled);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("GI Intensity:");
+        ImGui::SameLine(98.0f);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##GiIntensitySlider", &InOutState.GiIntensity, 0.0f, 3.0f, "%.2f");
+
+        ImGui::TextColored(
+            AccentAmber,
+            "[RadianceCache] 16x8x16 (2048 probes, %.0f KB) | AlbedoVol: %.0f KB",
+            InOutState.RadianceCacheProbeKb,
+            InOutState.AlbedoVolumeKb);
     }
 
     // =========================================================================
@@ -782,13 +814,15 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             "CSM Cascades",
             "Error-Metric LOD",
             "Hybrid (HW/SW)",
-            "Global SDF"
+            "Global SDF",
+            "Indirect GI",
+            "Shadow Factor"
         };
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Debug Viz:");
         ImGui::SameLine(86.0f);
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 9);
+        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 11);
 
         if (InOutState.VizMode == 2)
         {

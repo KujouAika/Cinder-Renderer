@@ -220,9 +220,17 @@ namespace
                 {
                     Config.VizMode = EDebugVizMode::Sdf;
                 }
+                else if (VizValue == "gi")
+                {
+                    Config.VizMode = EDebugVizMode::Gi;
+                }
+                else if (VizValue == "shadows")
+                {
+                    Config.VizMode = EDebugVizMode::Shadows;
+                }
                 else
                 {
-                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades | lod | hybrid | sdf）");
+                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades | lod | hybrid | sdf | gi | shadows）");
                 }
             }
             else if (Arg == "--viz=shaded")
@@ -260,6 +268,66 @@ namespace
             else if (Arg == "--viz=sdf")
             {
                 Config.VizMode = EDebugVizMode::Sdf;
+            }
+            else if (Arg == "--viz=gi")
+            {
+                Config.VizMode = EDebugVizMode::Gi;
+            }
+            else if (Arg == "--viz=shadows")
+            {
+                Config.VizMode = EDebugVizMode::Shadows;
+            }
+            else if (Arg == "--shadow-mode" && i + 1 < InArgc)
+            {
+                std::string ModeVal = InArgv[++i];
+                if (ModeVal == "csm")
+                {
+                    Config.ShadowMode = EShadowMode::Csm;
+                }
+                else if (ModeVal == "sdf")
+                {
+                    Config.ShadowMode = EShadowMode::Sdf;
+                }
+                else if (ModeVal == "hybrid")
+                {
+                    Config.ShadowMode = EShadowMode::Hybrid;
+                }
+                else
+                {
+                    throw std::runtime_error("错误：不支持的 --shadow-mode 参数值: " + ModeVal + "（仅支持 csm | sdf | hybrid）");
+                }
+            }
+            else if (Arg.rfind("--shadow-mode=", 0) == 0)
+            {
+                std::string ModeVal = Arg.substr(14);
+                if (ModeVal == "csm")
+                {
+                    Config.ShadowMode = EShadowMode::Csm;
+                }
+                else if (ModeVal == "sdf")
+                {
+                    Config.ShadowMode = EShadowMode::Sdf;
+                }
+                else if (ModeVal == "hybrid")
+                {
+                    Config.ShadowMode = EShadowMode::Hybrid;
+                }
+                else
+                {
+                    throw std::runtime_error("错误：不支持的 --shadow-mode 参数值: " + ModeVal + "（仅支持 csm | sdf | hybrid）");
+                }
+            }
+            else if (Arg == "--disable-gi")
+            {
+                Config.bDisableGi = true;
+            }
+            else if (Arg == "--gi-intensity" && i + 1 < InArgc)
+            {
+                Config.GiIntensity = std::stof(InArgv[++i]);
+            }
+            else if (Arg.rfind("--gi-intensity=", 0) == 0)
+            {
+                Config.GiIntensity = std::stof(Arg.substr(15));
             }
             else if (Arg == "--rebake-assets")
             {

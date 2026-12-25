@@ -300,25 +300,17 @@ void FSkyAtmosphere::UpdateFrameData(
     SkyDataBuffers[InFrameSlot].Update(Data);
 }
 
-void FSkyAtmosphere::RecordPass(
+void FSkyAtmosphere::RecordLutUpdatePass(
     FRHICommandList* InCmdList,
-    uint32_t InFrameSlot,
-    FRHITexture* InDepthTexture,
-    ERHIResourceState& InOutDepthState,
-    FRHITexture* InHdrColorTexture,
-    ERHIResourceState& InOutHdrColorState,
-    uint32_t InScreenWidth,
-    uint32_t InScreenHeight)
+    uint32_t InFrameSlot)
 {
     check(bIsInitialized);
     check(InCmdList != nullptr);
-    check(InDepthTexture != nullptr && InHdrColorTexture != nullptr);
 
     FSkyAtmospherePushConstants PC{};
     PC.SkyDataAddr = SkyDataBuffers[InFrameSlot].GetGpuPtr();
 
-    InCmdList->BeginGpuTimestamp("SkyAtmosphere");
-    InCmdList->BeginDebugLabel("HillaireSkyAtmospherePass");
+    InCmdList->BeginDebugLabel("HillaireSkyLutsPass");
 
     // 1. 静态 LUT 预计算（Transmittance 256x64 + MultiScattering 32x32，仅首帧或参数变更时执行）
     if (bStaticLutsDirty)
@@ -381,11 +373,40 @@ void FSkyAtmosphere::RecordPass(
         (AERIAL_GRID_SIZE + 3U) / 4U,
         1U);
 
-    // 3. 精确 Sync2 屏障准备全屏合成：LUT -> ComputeShaderResource, Depth -> ComputeShaderResource, HdrColor -> UnorderedAccess
+    // 3. 转换 SkyViewLUT 与 AerialLUT 至 ComputeShaderResource（供 RadianceCache GI 与后续全屏合成共享只读）
+    InCmdList->ResourceBarrier({
+        { SkyViewLut.get(), SkyViewState, ERHIResourceState::ComputeShaderResource },
+        { AerialLut.get(), AerialState, ERHIResourceState::ComputeShaderResource }
+    });
+    SkyViewState = ERHIResourceState::ComputeShaderResource;
+    AerialState = ERHIResourceState::ComputeShaderResource;
+
+    InCmdList->EndDebugLabel();
+}
+
+void FSkyAtmosphere::RecordCompositePass(
+    FRHICommandList* InCmdList,
+    uint32_t InFrameSlot,
+    FRHITexture* InDepthTexture,
+    ERHIResourceState& InOutDepthState,
+    FRHITexture* InHdrColorTexture,
+    ERHIResourceState& InOutHdrColorState,
+    uint32_t InScreenWidth,
+    uint32_t InScreenHeight)
+{
+    check(bIsInitialized);
+    check(InCmdList != nullptr);
+    check(InDepthTexture != nullptr && InHdrColorTexture != nullptr);
+
+    FSkyAtmospherePushConstants PC{};
+    PC.SkyDataAddr = SkyDataBuffers[InFrameSlot].GetGpuPtr();
+
+    InCmdList->BeginGpuTimestamp("SkyAtmosphere");
+    InCmdList->BeginDebugLabel("HillaireSkyAerialCompositePass");
+
+    // 1. 精确 Sync2 屏障准备全屏合成：Depth -> ComputeShaderResource, HdrColor -> UnorderedAccess
     std::vector<FRHITextureBarrier> CompositeBarriers;
-    CompositeBarriers.reserve(4);
-    CompositeBarriers.push_back({ SkyViewLut.get(), SkyViewState, ERHIResourceState::ComputeShaderResource });
-    CompositeBarriers.push_back({ AerialLut.get(), AerialState, ERHIResourceState::ComputeShaderResource });
+    CompositeBarriers.reserve(2);
     if (InOutDepthState != ERHIResourceState::ComputeShaderResource)
     {
         CompositeBarriers.push_back({ InDepthTexture, InOutDepthState, ERHIResourceState::ComputeShaderResource });
@@ -393,12 +414,9 @@ void FSkyAtmosphere::RecordPass(
     }
     CompositeBarriers.push_back({ InHdrColorTexture, InOutHdrColorState, ERHIResourceState::UnorderedAccess });
     InCmdList->ResourceBarrier(CompositeBarriers);
-
-    SkyViewState = ERHIResourceState::ComputeShaderResource;
-    AerialState = ERHIResourceState::ComputeShaderResource;
     InOutHdrColorState = ERHIResourceState::UnorderedAccess;
 
-    // 4. 全屏 Compute 合成天空穹顶、物理太阳圆盘与几何体空气透视至 HdrColorTexture
+    // 2. 全屏 Compute 合成天空穹顶、物理太阳圆盘与几何体空气透视至 HdrColorTexture
     InCmdList->BindPipeline(CompositePipeline.get());
     InCmdList->BindBindlessResources(CompositePipeline.get());
     InCmdList->PushConstants(0, sizeof(FSkyAtmospherePushConstants), &PC);
@@ -409,4 +427,26 @@ void FSkyAtmosphere::RecordPass(
 
     InCmdList->EndDebugLabel();
     InCmdList->EndGpuTimestamp("SkyAtmosphere");
+}
+
+void FSkyAtmosphere::RecordPass(
+    FRHICommandList* InCmdList,
+    uint32_t InFrameSlot,
+    FRHITexture* InDepthTexture,
+    ERHIResourceState& InOutDepthState,
+    FRHITexture* InHdrColorTexture,
+    ERHIResourceState& InOutHdrColorState,
+    uint32_t InScreenWidth,
+    uint32_t InScreenHeight)
+{
+    RecordLutUpdatePass(InCmdList, InFrameSlot);
+    RecordCompositePass(
+        InCmdList,
+        InFrameSlot,
+        InDepthTexture,
+        InOutDepthState,
+        InHdrColorTexture,
+        InOutHdrColorState,
+        InScreenWidth,
+        InScreenHeight);
 }
