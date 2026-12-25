@@ -1,0 +1,56 @@
+# Cinder Renderer — Real-GPU Benchmarks
+
+All measurements were recorded on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×720`, Release build, `VK_EXT_descriptor_buffer`, `vkCmdWriteTimestamp2` averaged over 58 steady-state frames out of 60).
+
+---
+
+## 1. Two-Phase Hi-Z GPU-Driven Scaling (Mesh-Batched Indirect, Fused 5-Mip LDS Hi-Z, Indirect Post-HiZ Skip)
+
+### 10,000 Instances
+| Camera | Two-Phase Hi-Z | Frustum Passed | Total Drawn | Occlusion Culled | DrawCalls | FrameTotal (ms) | Phase1Cull | Phase1Draw | MidHiZ | Phase2Cull | Phase2Draw | PostHiZ | Speedup vs OFF |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `occluder` | **ON** | 4,699 | 11 | 4,688 (99.8%) | **3** | **0.109** | 0.012 | 0.053 | 0.022 | 0.008 | 0.002 | 0.006 | **2.12×** |
+| `occluder` | OFF | 4,699 | 4,699 | 0 (0.0%) | 5 | 0.231 | 0.013 | 0.215 | — | — | — | — | 1.00× |
+| `street` | **ON** | 6,499 | 679 | 5,820 (89.6%) | **5** | **0.127** | 0.013 | 0.068 | 0.023 | 0.008 | 0.002 | 0.006 | **1.96×** |
+| `street` | OFF | 6,499 | 6,499 | 0 (0.0%) | 5 | 0.249 | 0.012 | 0.223 | — | — | — | — | 1.00× |
+| `overview` | **ON** | 5,799 | 3,621 | 2,178 (37.6%) | **5** | **0.198** | 0.014 | 0.131 | 0.023 | 0.016 | 0.002 | 0.006 | **1.18×** |
+| `overview` | OFF | 5,799 | 5,799 | 0 (0.0%) | 5 | 0.234 | 0.012 | 0.219 | — | — | — | — | 1.00× |
+
+### 50,000 Instances
+| Camera | Two-Phase Hi-Z | Frustum Passed | Total Drawn | Occlusion Culled | DrawCalls | FrameTotal (ms) | Phase1Cull | Phase1Draw | MidHiZ | Phase2Cull | Phase2Draw | PostHiZ | Speedup vs OFF |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `occluder` | **ON** | 22,067 | 11 | 22,056 (100.0%) | **3** | **0.115** | 0.015 | 0.055 | 0.023 | 0.009 | 0.002 | 0.006 | **7.42×** |
+| `occluder` | OFF | 22,067 | 22,067 | 0 (0.0%) | 5 | 0.853 | 0.024 | 0.825 | — | — | — | — | 1.00× |
+| `street` | **ON** | 29,320 | 2,994 | 26,326 (89.8%) | **5** | **0.131** | 0.015 | 0.071 | 0.022 | 0.009 | 0.002 | 0.006 | **6.69×** |
+| `street` | OFF | 29,320 | 29,320 | 0 (0.0%) | 5 | 0.877 | 0.019 | 0.855 | — | — | — | — | 1.00× |
+| `overview` | **ON** | 22,657 | 7,869 | 14,788 (65.3%) | **5** | **0.313** | 0.017 | 0.248 | 0.025 | 0.009 | 0.002 | 0.006 | **2.70×** |
+| `overview` | OFF | 22,657 | 22,657 | 0 (0.0%) | 5 | 0.846 | 0.016 | 0.820 | — | — | — | — | 1.00× |
+
+### 100,000 Instances
+| Camera | Two-Phase Hi-Z | Frustum Passed | Total Drawn | Occlusion Culled | DrawCalls | FrameTotal (ms) | Phase1Cull | Phase1Draw | MidHiZ | Phase2Cull | Phase2Draw | PostHiZ | Speedup vs OFF |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `occluder` | **ON** | 38,923 | 11 | 38,912 (100.0%) | **3** | **0.114** | 0.015 | 0.054 | 0.022 | 0.009 | 0.002 | 0.006 | **14.95×** |
+| `occluder` | OFF | 38,923 | 38,923 | 0 (0.0%) | 5 | 1.704 | 0.022 | 1.678 | — | — | — | — | 1.00× |
+| `street` | **ON** | 47,713 | 3,030 | 44,683 (93.6%) | **3** | **0.139** | 0.016 | 0.077 | 0.022 | 0.010 | 0.002 | 0.007 | **12.99×** |
+| `street` | OFF | 47,713 | 47,713 | 0 (0.0%) | 5 | 1.805 | 0.025 | 1.756 | — | — | — | — | 1.00× |
+| `overview` | **ON** | 40,143 | 11,500 | 28,643 (71.4%) | **5** | **0.474** | 0.017 | 0.405 | 0.022 | 0.016 | 0.002 | 0.006 | **3.67×** |
+| `overview` | OFF | 40,143 | 40,143 | 0 (0.0%) | 5 | 1.740 | 0.050 | 1.681 | — | — | — | — | 1.00× |
+
+---
+
+## 2. Phase X Full-Stack Benchmarks (`--high-poly`, Mesh Shaders + 64-Bit VisBuffer + 3-Cascade `2048²` CSM + GPU Multi-LOD)
+
+| Instances | Camera | Mode | ShadowCSM (ms) | Phase1Draw (ms) | VisBufferShade (ms) | FrameTotal (ms) | Speedup | `[LodStats]` (`L0 / L1 / L2 / L3`) |
+|---:|---|---|---:|---:|---:|---:|---:|---|
+| 10,000 | `overview` | **Multi-LOD + Shadow Opt ON** | **0.114** | **0.034** | 0.096 | **0.303** | **4.05×** | `9 / 9 / 98 / 3,513` |
+| 10,000 | `overview` | Baseline (`--disable-lod --disable-shadow-subtexel`) | 0.812 | 0.252 | 0.098 | 1.227 | 1.00× | `3,621 / 0 / 0 / 0` |
+| 10,000 | `street` | **Multi-LOD + Shadow Opt ON** | **0.115** | **0.022** | 0.099 | **0.297** | **3.41×** | `6 / 52 / 116 / 518` |
+| 10,000 | `street` | Baseline (`--disable-lod --disable-shadow-subtexel`) | 0.733 | 0.028 | 0.101 | 1.014 | 1.00× | `679 / 0 / 0 / 0` |
+| 50,000 | `overview` | **Multi-LOD + Shadow Opt ON** | **0.309** | **0.046** | 0.120 | **0.621** | **6.71×** | `14 / 74 / 164 / 7,652` |
+| 50,000 | `overview` | Baseline (`--disable-lod --disable-shadow-subtexel`) | 3.457 | 0.462 | 0.118 | 4.169 | 1.00× | `7,869 / 0 / 0 / 0` |
+| 50,000 | `street` | **Multi-LOD + Shadow Opt ON** | **0.255** | **0.025** | 0.103 | **0.521** | **6.09×** | `7 / 57 / 218 / 2,849` |
+| 50,000 | `street` | Baseline (`--disable-lod --disable-shadow-subtexel`) | 2.891 | 0.067 | 0.105 | 3.173 | 1.00× | `2,994 / 0 / 0 / 0` |
+| 100,000 | `overview` | **Multi-LOD + Shadow Opt ON** | **0.629** | **0.066** | 0.114 | **0.887** | **8.60×** | `14 / 83 / 174 / 11,230` |
+| 100,000 | `overview` | Baseline (`--disable-lod --disable-shadow-subtexel`) | 6.678 | 0.705 | 0.115 | 7.624 | 1.00× | `11,499 / 0 / 0 / 0` |
+| 100,000 | `street` | **Multi-LOD + Shadow Opt ON** | **0.376** | **0.104** | 0.103 | **0.671** | **8.36×** | `8 / 50 / 209 / 2,824` |
+| 100,000 | `street` | Baseline (`--disable-lod --disable-shadow-subtexel`) | 5.341 | 0.053 | 0.104 | 5.611 | 1.00× | `3,028 / 0 / 0 / 0` |
