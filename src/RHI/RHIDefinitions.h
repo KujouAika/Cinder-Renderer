@@ -24,6 +24,39 @@ enum class ERHIDescriptorMode : uint8_t
     DescriptorSet     // Vulkan 1.2 descriptorIndexing UpdateAfterBind 回退模式
 };
 
+// 着色器前端语言选择 (Stage 18: HLSL/DXC 与 Slang 模块化双链路)
+enum class ERHIShaderLang : uint8_t
+{
+    Hlsl = 0,  // 经典 DXC HLSL 6.6 着色器
+    Slang = 1  // 现代 Slang (IGeometry/IMaterial/IToneMapper + ParameterBlock) 着色器
+};
+
+// 图形管线构建模式 (Stage 18: Monolithic 单体 vs VK_EXT_graphics_pipeline_library 4-Part 模块化链接)
+enum class ERHIPsoMode : uint8_t
+{
+    Monolithic = 0, // 传统单体全量编译创建
+    Gpl = 1         // VK_EXT_graphics_pipeline_library 4 阶段模块化子库缓存与快速链接
+};
+
+// VK_EXT_graphics_pipeline_library (GPL) 统计与基准遥测数据
+struct FGplStats
+{
+    bool bSupported = false;
+    bool bFastLinking = false;
+    bool bEnabled = false;
+    uint32_t VertexInputLibCount = 0;
+    uint32_t PreRasterLibCount = 0;
+    uint32_t FragmentShaderLibCount = 0;
+    uint32_t FragmentOutputLibCount = 0;
+    uint32_t TotalSharedLibs = 0;
+    uint32_t LinkedPsoCount = 0;
+    uint32_t CacheHitCount = 0;
+    double MonolithicAvgMs = 0.0;
+    double GplColdBuildMs = 0.0;
+    double GplIncrementalLinkMs = 0.0;
+    double LinkSpeedup = 0.0;
+};
+
 // 像素与深度格式
 enum class ERHIFormat : uint8_t
 {
@@ -303,6 +336,9 @@ struct FRHIGraphicsPipelineDesc
 
     // 是否使用全局共享的 Bindless 管线布局 (Set 0=Samplers, Set 1=SampledImages, Set 2=StorageImages)
     bool bUseBindlessLayout = false;
+
+    // 是否允许在设备启用 GPL 时采用 VK_EXT_graphics_pipeline_library 4-Part 模块化子库链接
+    bool bAllowGpl = true;
 
     // 可选：外部管理的原生管线布局句柄（如 Bindless 共享布局）；为空时自动创建并拥有
     void* NativePipelineLayout = nullptr;

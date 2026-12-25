@@ -115,3 +115,16 @@ All measurements were recorded on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×7
 |---|---:|---:|---:|---:|---:|
 | 10k high-poly (`street`) | **0.754** | 0.255 | 0.153 | 0.135 | **1.915** |
 | 50k high-poly (`street`) | **0.840** | 0.269 | 0.163 | 0.651 | **2.208** |
+
+---
+
+## 8. Stage 18 — Slang (`2025.17.2`) + `VK_EXT_graphics_pipeline_library` (GPL) Modular PSO Linking
+
+> **Pixel Equivalence Gates**: `HLSL Monolithic` vs `HLSL GPL` = **`∞ dB` (bit-exact)** | `HLSL GPL` vs `Slang GPL` = **`85.60 dB` (`MaxAbsDiff = 2`)**.
+
+| Mode / Cache State | `MonolithicAvgMs` | `GplColdBuildMs` | `GplIncrementalLinkMs` | Link Speedup | Shared Libs / Linked PSOs |
+|---|---:|---:|---:|---:|---|
+| Debug `--validation-sync` (cold driver) | 172.066 | 96.111 | **0.063** | **2,739.91×** | `22 (VI:1/Pre:8/Frag:8/FO:5)` / `8` |
+| Debug `--validation-sync` (warm driver, Slang) | 3.538 | 2.945 | **0.021** | **171.73×** | `22 (VI:1/Pre:8/Frag:8/FO:5)` / `8` |
+| Release (warm driver, Slang Forward) | 0.621 | 0.566 | **0.005** | **124.24×** | `22 (VI:1/Pre:8/Frag:8/FO:5)` / `8` |
+| Release (warm driver, Slang Hybrid) | 0.585 | 0.568 | **0.005** | **110.34×** | `22 (VI:1/Pre:8/Frag:8/FO:5)` / `8` |

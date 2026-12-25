@@ -11,6 +11,7 @@
 #include <vector>
 
 class FVulkanBindlessManager;
+class FVulkanGplCache;
 class FVulkanProfiler;
 class FVulkanQueue;
 class FWindow;
@@ -41,7 +42,8 @@ public:
         FWindow& InWindowObj,
         bool bInEnableSyncValidation = false,
         ERHIDescriptorMode InRequestedDescriptorMode = ERHIDescriptorMode::DescriptorBuffer,
-        bool bInRequestHdr10 = false);
+        bool bInRequestHdr10 = false,
+        ERHIPsoMode InRequestedPsoMode = ERHIPsoMode::Gpl);
     virtual ~FVulkanDevice() override;
 
     virtual void Init() override;
@@ -70,6 +72,10 @@ public:
     virtual bool SupportsDescriptorBuffer() const override { return bSupportsDescriptorBuffer; }
     virtual bool SupportsMeshShader() const override { return bSupportsMeshShader; }
     virtual bool SupportsBufferInt64Atomics() const override { return bSupportsBufferInt64Atomics; }
+    virtual bool SupportsGraphicsPipelineLibrary() const override { return bSupportsGpl; }
+    virtual bool IsGplEnabled() const override { return bGplEnabled; }
+    virtual FGplStats GetGplStats() const override;
+    virtual void RunGplBenchmark() override;
     bool SupportsImageInt64Atomics() const { return bSupportsImageInt64Atomics; }
     virtual uint32_t RegisterBindlessSampler(FRHISampler* InSampler) override;
     virtual uint32_t RegisterBindlessTexture(FRHITextureView* InView) override;
@@ -133,6 +139,12 @@ private:
     void CreateAllocator();
 
     VkShaderModule CreateShaderModule(const std::vector<char>& InCode) const;
+    VkPipeline CreateGraphicsPipelineMonolithicRaw(
+        const FRHIGraphicsPipelineDesc& InDesc,
+        VkPipelineLayout& OutLayout,
+        bool& OutOwnsLayout,
+        VkShaderStageFlags& OutPushConstantStages,
+        double& OutBuildMs);
     void CreateTrianglePipeline();
     void CreateCommandPools();
     void CreateCommandBuffers();
@@ -151,11 +163,15 @@ private:
 
     ERHIDescriptorMode RequestedDescriptorMode = ERHIDescriptorMode::DescriptorBuffer;
     ERHIDescriptorMode ActiveDescriptorMode = ERHIDescriptorMode::DescriptorSet;
+    ERHIPsoMode RequestedPsoMode = ERHIPsoMode::Gpl;
     bool bSupportsDescriptorBuffer = false;
     VkPhysicalDeviceDescriptorBufferPropertiesEXT DescriptorBufferProps{};
     bool bSupportsMeshShader = false;
     bool bSupportsBufferInt64Atomics = false;
     bool bSupportsImageInt64Atomics = false;
+    bool bSupportsGpl = false;
+    bool bGplFastLinking = false;
+    bool bGplEnabled = false;
 #ifdef VK_EXT_mesh_shader
     VkPhysicalDeviceMeshShaderPropertiesEXT MeshShaderProps{};
     PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXTFn = nullptr;
@@ -173,8 +189,19 @@ private:
     VmaAllocator Allocator = VK_NULL_HANDLE;
 
     std::unique_ptr<FVulkanBindlessManager> BindlessManager;
+    std::unique_ptr<FVulkanGplCache> GplCache;
     std::unique_ptr<FVulkanProfiler> Profiler;
     std::unique_ptr<FRHIPipeline> TrianglePipeline;
+
+    // Stage 18: GPL 统计与基准测试累计量
+    double AccumMonolithicBuildMs = 0.0;
+    uint32_t MonolithicPsoCount = 0;
+    double AccumGplColdBuildMs = 0.0;
+    double AccumGplLinkOnlyMs = 0.0;
+    double BenchMonolithicAvgMs = 0.0;
+    double BenchGplIncrementalLinkMs = 0.0;
+    bool bHasGplBenchmark = false;
+    std::vector<FRHIGraphicsPipelineDesc> RecordedBindlessGraphicsDescs;
 
     std::unique_ptr<FVulkanQueue> GraphicsQueue;
     std::unique_ptr<FVulkanQueue> PresentQueue;

@@ -116,6 +116,10 @@ struct FAppConfig
 
     // Stage 17: SVGF 时空降噪管线参数
     bool bDisableDenoiser = false;
+
+    // Stage 18: Slang 着色器前端与 VK_EXT_graphics_pipeline_library (GPL) 管线模式
+    ERHIShaderLang ShaderLang = ERHIShaderLang::Hlsl;
+    ERHIPsoMode PsoMode = ERHIPsoMode::Gpl;
 };
 
 struct FBindlessPbrTextureIds

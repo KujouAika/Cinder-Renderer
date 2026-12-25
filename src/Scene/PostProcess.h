@@ -92,7 +92,12 @@ public:
     FPostProcess& operator=(const FPostProcess&) = delete;
 
     // 初始化采样器、Bloom 与 ToneMap 管线及初始分辨率 Bloom 金字塔
-    void Init(FRHIDevice& InDevice, uint32_t InWidth, uint32_t InHeight, ERHIFormat InSwapchainFormat);
+    void Init(
+        FRHIDevice& InDevice,
+        uint32_t InWidth,
+        uint32_t InHeight,
+        ERHIFormat InSwapchainFormat,
+        ERHIShaderLang InShaderLang = ERHIShaderLang::Hlsl);
 
     // 响应分辨率变化原地重建 5 级 Bloom 纹理与更新持久化 Bindless 槽位（零槽位泄漏）
     void Resize(FRHIDevice& InDevice, uint32_t InWidth, uint32_t InHeight);
@@ -114,7 +119,7 @@ public:
 private:
     static constexpr uint32_t INVALID_BINDLESS_SLOT = UINT32_MAX;
 
-    void CreatePipelines(FRHIDevice& InDevice, ERHIFormat InSwapchainFormat);
+    void CreatePipelines(FRHIDevice& InDevice, ERHIFormat InSwapchainFormat, ERHIShaderLang InShaderLang);
 
     bool bIsInitialized = false;
     uint32_t BaseWidth = 0;

@@ -19,7 +19,7 @@ constexpr const char* APP_NAME = "Cinder Renderer";
 constexpr uint32_t APP_VERSION = CA_MAKE_VERSION(3, 0, 0);
 
 constexpr const char* ENGINE_NAME = "Cinder Engine";
-constexpr uint32_t ENGINE_VERSION = CA_MAKE_VERSION(17, 0, 0);
+constexpr uint32_t ENGINE_VERSION = CA_MAKE_VERSION(18, 0, 0);
 
 // -----------------------------------------------------------------------------
 // 3. 全局渲染配置

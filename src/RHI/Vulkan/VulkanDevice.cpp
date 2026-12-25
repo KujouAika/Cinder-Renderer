@@ -14,6 +14,7 @@
 #include "RHI/Vulkan/VulkanDevice.h"
 #include "RHI/Vulkan/VulkanBindlessManager.h"
 #include "RHI/Vulkan/VulkanBuffer.h"
+#include "RHI/Vulkan/VulkanGplCache.h"
 #include "RHI/Vulkan/VulkanProfiler.h"
 #include "RHI/Vulkan/VulkanQueue.h"
 #include "RHI/Vulkan/VulkanSampler.h"
@@ -21,7 +22,10 @@
 #include "RHI/Vulkan/VulkanTexture.h"
 #include "Application/Window.h"
 #include "Core/ImageWriter.h"
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <iomanip>
 
 namespace
 {
@@ -183,12 +187,14 @@ FVulkanDevice::FVulkanDevice(
     FWindow& InWindowObj,
     bool bInEnableSyncValidation,
     ERHIDescriptorMode InRequestedDescriptorMode,
-    bool bInRequestHdr10)
+    bool bInRequestHdr10,
+    ERHIPsoMode InRequestedPsoMode)
     : WindowRef(InWindowObj)
     , bEnableSyncValidation(bInEnableSyncValidation)
     , bValidationActive(bEnableRHIValidation || bInEnableSyncValidation)
     , bRequestHdr10(bInRequestHdr10)
     , RequestedDescriptorMode(InRequestedDescriptorMode)
+    , RequestedPsoMode(InRequestedPsoMode)
 {
 }
 
@@ -210,6 +216,11 @@ void FVulkanDevice::Init()
 
     BindlessManager = std::make_unique<FVulkanBindlessManager>(*this, ActiveDescriptorMode, DescriptorBufferProps);
     BindlessManager->Init();
+
+    if (bSupportsGpl)
+    {
+        GplCache = std::make_unique<FVulkanGplCache>(*this, *BindlessManager);
+    }
 
     Profiler = std::make_unique<FVulkanProfiler>();
     Profiler->Init(PhysicalDevice, LogicalDevice, QueueIndices.GraphicsFamily.value());
@@ -293,6 +304,11 @@ void FVulkanDevice::Destroy()
     CommandBuffers.clear();
 
     TrianglePipeline.reset();
+    if (GplCache)
+    {
+        GplCache->Destroy();
+        GplCache.reset();
+    }
     if (Profiler)
     {
         Profiler->Destroy();
@@ -506,6 +522,8 @@ void FVulkanDevice::CreateLogicalDevice()
     bool bHasMeshShaderExt = false;
     bool bHasHdrMetadataExt = false;
     bool bHasShaderImageAtomicInt64Ext = false;
+    bool bHasPipelineLibraryExt = false;
+    bool bHasGplExt = false;
     for (const auto& Ext : AvailableExtensions)
     {
         if (std::strcmp(Ext.extensionName, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME) == 0)
@@ -528,6 +546,16 @@ void FVulkanDevice::CreateLogicalDevice()
             bHasMeshShaderExt = true;
         }
 #endif
+#ifdef VK_EXT_graphics_pipeline_library
+        if (std::strcmp(Ext.extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) == 0)
+        {
+            bHasPipelineLibraryExt = true;
+        }
+        if (std::strcmp(Ext.extensionName, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) == 0)
+        {
+            bHasGplExt = true;
+        }
+#endif
     }
 
     // 1. 先查询物理设备支持的全部 1.0 / 1.2 / 1.3 及扩展特性
@@ -542,6 +570,11 @@ void FVulkanDevice::CreateLogicalDevice()
 #ifdef VK_EXT_mesh_shader
     VkPhysicalDeviceMeshShaderFeaturesEXT SupportedMeshShaderFeatures{};
     ZeroVulkanStruct(SupportedMeshShaderFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT);
+#endif
+
+#ifdef VK_EXT_graphics_pipeline_library
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT SupportedGplFeatures{};
+    ZeroVulkanStruct(SupportedGplFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
 #endif
 
     void* SupportedFeatureTail = nullptr;
@@ -564,6 +597,13 @@ void FVulkanDevice::CreateLogicalDevice()
         SupportedFeatureTail = &SupportedMeshShaderFeatures;
     }
 #endif
+#ifdef VK_EXT_graphics_pipeline_library
+    if (bHasPipelineLibraryExt && bHasGplExt)
+    {
+        SupportedGplFeatures.pNext = SupportedFeatureTail;
+        SupportedFeatureTail = &SupportedGplFeatures;
+    }
+#endif
 
     VkPhysicalDeviceVulkan13Features SupportedVulkan13{};
     ZeroVulkanStruct(SupportedVulkan13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
@@ -573,18 +613,26 @@ void FVulkanDevice::CreateLogicalDevice()
     ZeroVulkanStruct(SupportedVulkan12, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
     SupportedVulkan12.pNext = &SupportedVulkan13;
 
+    VkPhysicalDeviceVulkan11Features SupportedVulkan11{};
+    ZeroVulkanStruct(SupportedVulkan11, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
+    SupportedVulkan11.pNext = &SupportedVulkan12;
+
     VkPhysicalDeviceFeatures2 SupportedFeatures2{};
     ZeroVulkanStruct(SupportedFeatures2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
-    SupportedFeatures2.pNext = &SupportedVulkan12;
+    SupportedFeatures2.pNext = &SupportedVulkan11;
 
     vkGetPhysicalDeviceFeatures2(PhysicalDevice, &SupportedFeatures2);
 
-    // 查询 Descriptor Buffer 与 Mesh Shader 物理设备属性
+    // 查询 Descriptor Buffer、Mesh Shader 与 GPL 物理设备属性
     ZeroVulkanStruct(DescriptorBufferProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT);
 #ifdef VK_EXT_mesh_shader
     ZeroVulkanStruct(MeshShaderProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT);
 #endif
-    if (bHasDescriptorBufferExt || bHasMeshShaderExt)
+#ifdef VK_EXT_graphics_pipeline_library
+    VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT GplProps{};
+    ZeroVulkanStruct(GplProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT);
+#endif
+    if (bHasDescriptorBufferExt || bHasMeshShaderExt || (bHasPipelineLibraryExt && bHasGplExt))
     {
         void* SupportedPropsTail = nullptr;
         if (bHasDescriptorBufferExt)
@@ -597,6 +645,13 @@ void FVulkanDevice::CreateLogicalDevice()
         {
             MeshShaderProps.pNext = SupportedPropsTail;
             SupportedPropsTail = &MeshShaderProps;
+        }
+#endif
+#ifdef VK_EXT_graphics_pipeline_library
+        if (bHasPipelineLibraryExt && bHasGplExt)
+        {
+            GplProps.pNext = SupportedPropsTail;
+            SupportedPropsTail = &GplProps;
         }
 #endif
         VkPhysicalDeviceProperties2 SupportedProps2{};
@@ -620,6 +675,22 @@ void FVulkanDevice::CreateLogicalDevice()
 #else
     bSupportsMeshShader = false;
 #endif
+
+#ifdef VK_EXT_graphics_pipeline_library
+    bSupportsGpl =
+        bHasPipelineLibraryExt &&
+        bHasGplExt &&
+        (SupportedGplFeatures.graphicsPipelineLibrary == VK_TRUE);
+    bGplFastLinking = bSupportsGpl && (GplProps.graphicsPipelineLibraryFastLinking == VK_TRUE);
+#else
+    bSupportsGpl = false;
+    bGplFastLinking = false;
+#endif
+    bGplEnabled = (RequestedPsoMode == ERHIPsoMode::Gpl) && bSupportsGpl;
+    if (RequestedPsoMode == ERHIPsoMode::Gpl && !bSupportsGpl)
+    {
+        std::cout << "提示：当前 GPU 不支持 VK_EXT_graphics_pipeline_library，自动回退至 Monolithic 单体 PSO 模式" << std::endl;
+    }
 
     bSupportsBufferInt64Atomics = (SupportedVulkan12.shaderBufferInt64Atomics == VK_TRUE);
 #ifdef VK_EXT_shader_image_atomic_int64
@@ -711,6 +782,11 @@ void FVulkanDevice::CreateLogicalDevice()
     ZeroVulkanStruct(EnabledMeshShaderFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT);
 #endif
 
+#ifdef VK_EXT_graphics_pipeline_library
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT EnabledGplFeatures{};
+    ZeroVulkanStruct(EnabledGplFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
+#endif
+
     void* EnabledExtraFeatureTail = nullptr;
     if (bHasHdrMetadataExt)
     {
@@ -746,6 +822,17 @@ void FVulkanDevice::CreateLogicalDevice()
     }
 #endif
 
+#ifdef VK_EXT_graphics_pipeline_library
+    if (bSupportsGpl)
+    {
+        EnabledExtensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        EnabledExtensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+        EnabledGplFeatures.graphicsPipelineLibrary = VK_TRUE;
+        EnabledGplFeatures.pNext = EnabledExtraFeatureTail;
+        EnabledExtraFeatureTail = &EnabledGplFeatures;
+    }
+#endif
+
     VkPhysicalDeviceVulkan13Features EnabledVulkan13{};
     ZeroVulkanStruct(EnabledVulkan13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
     EnabledVulkan13.dynamicRendering = VK_TRUE;
@@ -775,13 +862,18 @@ void FVulkanDevice::CreateLogicalDevice()
     EnabledVulkan12.imagelessFramebuffer = bSupportsImagelessFramebuffer ? VK_TRUE : VK_FALSE;
     EnabledVulkan12.pNext = &EnabledVulkan13;
 
+    VkPhysicalDeviceVulkan11Features EnabledVulkan11{};
+    ZeroVulkanStruct(EnabledVulkan11, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
+    EnabledVulkan11.shaderDrawParameters = SupportedVulkan11.shaderDrawParameters;
+    EnabledVulkan11.pNext = &EnabledVulkan12;
+
     VkPhysicalDeviceFeatures2 EnabledFeatures2{};
     ZeroVulkanStruct(EnabledFeatures2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
     EnabledFeatures2.features.samplerAnisotropy = VK_TRUE;
     EnabledFeatures2.features.geometryShader = SupportedFeatures2.features.geometryShader;
     EnabledFeatures2.features.shaderInt64 = VK_TRUE;
     EnabledFeatures2.features.multiDrawIndirect = VK_TRUE;
-    EnabledFeatures2.pNext = &EnabledVulkan12;
+    EnabledFeatures2.pNext = &EnabledVulkan11;
 
     VkDeviceCreateInfo CreateInfo{};
     ZeroVulkanStruct(CreateInfo, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
@@ -849,6 +941,7 @@ void FVulkanDevice::CreateLogicalDevice()
               << (ActiveDescriptorMode == ERHIDescriptorMode::DescriptorBuffer ? " [VK_EXT_descriptor_buffer]" : " [DescriptorSet]")
               << (bSupportsMeshShader ? " + [VK_EXT_mesh_shader]" : "")
               << (bSupportsBufferInt64Atomics ? " + [shaderBufferInt64Atomics]" : "")
+              << (bGplEnabled ? " + [VK_EXT_graphics_pipeline_library]" : (bSupportsGpl ? " + [GPL-Ready/Monolithic]" : ""))
               << ")" << std::endl;
 
     GraphicsQueue = std::make_unique<FVulkanQueue>(*this, QueueIndices.GraphicsFamily.value(), EVulkanQueueType::Graphics);
@@ -1868,8 +1961,15 @@ std::unique_ptr<FRHISampler> FVulkanDevice::CreateSampler(const FRHISamplerDesc&
     return std::make_unique<FVulkanSampler>(SamplerHandle, LogicalDevice, InDesc);
 }
 
-std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateGraphicsPipeline(const FRHIGraphicsPipelineDesc& InDesc)
+VkPipeline FVulkanDevice::CreateGraphicsPipelineMonolithicRaw(
+    const FRHIGraphicsPipelineDesc& InDesc,
+    VkPipelineLayout& OutLayout,
+    bool& OutOwnsLayout,
+    VkShaderStageFlags& OutPushConstantStages,
+    double& OutBuildMs)
 {
+    const auto BuildStart = std::chrono::high_resolution_clock::now();
+
     std::vector<VkPipelineShaderStageCreateInfo> ShaderStages;
     VkShaderModule VertexShaderModule = VK_NULL_HANDLE;
     VkShaderModule TaskShaderModule = VK_NULL_HANDLE;
@@ -1955,43 +2055,43 @@ std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateGraphicsPipeline(const FRHIGr
         ShaderStages.push_back(FragmentStage);
     }
 
-    VkShaderStageFlags PushConstantStageFlags = VulkanUtils::ToVkShaderStageFlags(InDesc.PushConstantStages);
+    OutPushConstantStages = VulkanUtils::ToVkShaderStageFlags(InDesc.PushConstantStages);
+    OutLayout = VK_NULL_HANDLE;
+    OutOwnsLayout = false;
 
-    VkPipelineLayout Layout = VK_NULL_HANDLE;
-    bool bOwnsLayout = false;
     if (InDesc.bUseBindlessLayout)
     {
         check(BindlessManager != nullptr);
-        Layout = BindlessManager->GetPipelineLayout();
-        PushConstantStageFlags = BindlessManager->GetPushConstantStages();
-        bOwnsLayout = false;
+        OutLayout = BindlessManager->GetPipelineLayout();
+        OutPushConstantStages = BindlessManager->GetPushConstantStages();
+        OutOwnsLayout = false;
     }
     else if (InDesc.NativePipelineLayout != nullptr)
     {
-        Layout = static_cast<VkPipelineLayout>(InDesc.NativePipelineLayout);
-        bOwnsLayout = false;
+        OutLayout = static_cast<VkPipelineLayout>(InDesc.NativePipelineLayout);
+        OutOwnsLayout = false;
     }
     else
     {
         VkPushConstantRange PushConstantRange{};
-        PushConstantRange.stageFlags = PushConstantStageFlags;
+        PushConstantRange.stageFlags = OutPushConstantStages;
         PushConstantRange.offset = 0;
         PushConstantRange.size = InDesc.PushConstantSize;
 
         VkPipelineLayoutCreateInfo LayoutInfo{};
         ZeroVulkanStruct(LayoutInfo, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
-        if (InDesc.PushConstantSize > 0 && PushConstantStageFlags != 0)
+        if (InDesc.PushConstantSize > 0 && OutPushConstantStages != 0)
         {
             LayoutInfo.pushConstantRangeCount = 1;
             LayoutInfo.pPushConstantRanges = &PushConstantRange;
         }
 
-        if (vkCreatePipelineLayout(LogicalDevice, &LayoutInfo, nullptr, &Layout) != VK_SUCCESS)
+        if (vkCreatePipelineLayout(LogicalDevice, &LayoutInfo, nullptr, &OutLayout) != VK_SUCCESS)
         {
             DestroyTempShaderModules();
             throw std::runtime_error("错误：创建图形管线布局失败！");
         }
-        bOwnsLayout = true;
+        OutOwnsLayout = true;
     }
 
     VkPipelineVertexInputStateCreateInfo VertexInputInfo{};
@@ -2100,7 +2200,7 @@ std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateGraphicsPipeline(const FRHIGr
     PipelineInfo.pDepthStencilState = &DepthStencil;
     PipelineInfo.pColorBlendState = &ColorBlending;
     PipelineInfo.pDynamicState = &DynamicState;
-    PipelineInfo.layout = Layout;
+    PipelineInfo.layout = OutLayout;
     PipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
     PipelineInfo.basePipelineIndex = -1;
     PipelineInfo.pNext = &PipelineRenderingInfo;
@@ -2112,11 +2212,65 @@ std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateGraphicsPipeline(const FRHIGr
 
     if (Result != VK_SUCCESS)
     {
-        if (bOwnsLayout && Layout != VK_NULL_HANDLE)
+        if (OutOwnsLayout && OutLayout != VK_NULL_HANDLE)
         {
-            vkDestroyPipelineLayout(LogicalDevice, Layout, nullptr);
+            vkDestroyPipelineLayout(LogicalDevice, OutLayout, nullptr);
+            OutLayout = VK_NULL_HANDLE;
         }
         throw std::runtime_error("错误：创建图形管线失败: " + InDesc.DebugName);
+    }
+
+    const auto BuildEnd = std::chrono::high_resolution_clock::now();
+    OutBuildMs = std::chrono::duration<double, std::milli>(BuildEnd - BuildStart).count();
+    return PipelineHandle;
+}
+
+std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateGraphicsPipeline(const FRHIGraphicsPipelineDesc& InDesc)
+{
+    const bool bEligibleForGpl =
+        !InDesc.bUseMeshShader &&
+        InDesc.bUseBindlessLayout &&
+        InDesc.bAllowGpl &&
+        !InDesc.VertexShaderPath.empty();
+
+    if (bEligibleForGpl)
+    {
+        RecordedBindlessGraphicsDescs.push_back(InDesc);
+    }
+
+    // 标准 VS+FS Bindless 管线在 GPL 模式下走 4-Part 模块化子库缓存与快速链接
+    if (bEligibleForGpl && bGplEnabled && GplCache != nullptr)
+    {
+        double TotalBuildMs = 0.0;
+        double LinkOnlyMs = 0.0;
+        VkPipeline PipelineHandle = GplCache->LinkGraphicsPipeline(InDesc, TotalBuildMs, LinkOnlyMs);
+        AccumGplColdBuildMs += TotalBuildMs;
+        AccumGplLinkOnlyMs += LinkOnlyMs;
+
+        return std::make_unique<FVulkanPipeline>(
+            PipelineHandle,
+            BindlessManager->GetPipelineLayout(),
+            LogicalDevice,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            BindlessManager->GetPushConstantStages(),
+            false);
+    }
+
+    VkPipelineLayout Layout = VK_NULL_HANDLE;
+    bool bOwnsLayout = false;
+    VkShaderStageFlags PushConstantStageFlags = 0;
+    double BuildMs = 0.0;
+    VkPipeline PipelineHandle = CreateGraphicsPipelineMonolithicRaw(
+        InDesc,
+        Layout,
+        bOwnsLayout,
+        PushConstantStageFlags,
+        BuildMs);
+
+    if (bEligibleForGpl)
+    {
+        AccumMonolithicBuildMs += BuildMs;
+        ++MonolithicPsoCount;
     }
 
     if (!InDesc.DebugName.empty())
@@ -2602,4 +2756,174 @@ void FVulkanDevice::ResolveFinalGpuTimings(uint32_t InFrameSlot)
     {
         Profiler->ResolveFrameSlot(InFrameSlot);
     }
+}
+
+FGplStats FVulkanDevice::GetGplStats() const
+{
+    FGplStats Stats{};
+    Stats.bSupported = bSupportsGpl;
+    Stats.bFastLinking = bGplFastLinking;
+    Stats.bEnabled = bGplEnabled;
+
+    if (GplCache && bGplEnabled)
+    {
+        Stats.VertexInputLibCount = GplCache->GetVertexInputLibCount();
+        Stats.PreRasterLibCount = GplCache->GetPreRasterLibCount();
+        Stats.FragmentShaderLibCount = GplCache->GetFragmentShaderLibCount();
+        Stats.FragmentOutputLibCount = GplCache->GetFragmentOutputLibCount();
+        Stats.TotalSharedLibs = GplCache->GetTotalSharedLibCount();
+        Stats.LinkedPsoCount = GplCache->GetLinkedPsoCount();
+        Stats.CacheHitCount = GplCache->GetCacheHitCount();
+        if (Stats.LinkedPsoCount > 0U)
+        {
+            Stats.GplColdBuildMs = AccumGplColdBuildMs / static_cast<double>(Stats.LinkedPsoCount);
+        }
+    }
+
+    if (bHasGplBenchmark)
+    {
+        Stats.MonolithicAvgMs = BenchMonolithicAvgMs;
+        Stats.GplIncrementalLinkMs = BenchGplIncrementalLinkMs;
+    }
+    else if (MonolithicPsoCount > 0U)
+    {
+        Stats.MonolithicAvgMs = AccumMonolithicBuildMs / static_cast<double>(MonolithicPsoCount);
+    }
+    else if (Stats.LinkedPsoCount > 0U)
+    {
+        Stats.GplIncrementalLinkMs = AccumGplLinkOnlyMs / static_cast<double>(Stats.LinkedPsoCount);
+    }
+
+    if (Stats.MonolithicAvgMs > 1e-6 && Stats.GplIncrementalLinkMs > 1e-6)
+    {
+        Stats.LinkSpeedup = Stats.MonolithicAvgMs / Stats.GplIncrementalLinkMs;
+    }
+    else
+    {
+        Stats.LinkSpeedup = 1.0;
+    }
+
+    return Stats;
+}
+
+void FVulkanDevice::RunGplBenchmark()
+{
+    auto SpvExists = [](const std::string& InFilename) -> bool
+    {
+        std::error_code Ec;
+        return std::filesystem::exists(std::filesystem::path(SHADER_ROOT) / InFilename, Ec);
+    };
+
+    if (bGplEnabled && GplCache != nullptr && !RecordedBindlessGraphicsDescs.empty())
+    {
+        // 在实际活跃的 Bindless VS+FS 管线上执行真实变体基准测试（HLSL <-> Slang Fragment 子库替换）
+        struct FVariantPair
+        {
+            FRHIGraphicsPipelineDesc BaseDesc;
+            std::string AltFragPath;
+        };
+        std::vector<FVariantPair> Variants;
+
+        for (const FRHIGraphicsPipelineDesc& Desc : RecordedBindlessGraphicsDescs)
+        {
+            if (Desc.FragmentShaderPath == "PostProcessToneMap.frag.spv" && SpvExists("PostProcessToneMap.slang.frag.spv"))
+            {
+                Variants.push_back({ Desc, "PostProcessToneMap.slang.frag.spv" });
+            }
+            else if (Desc.FragmentShaderPath == "PostProcessToneMap.slang.frag.spv" && SpvExists("PostProcessToneMap.frag.spv"))
+            {
+                Variants.push_back({ Desc, "PostProcessToneMap.frag.spv" });
+            }
+            else if (Desc.FragmentShaderPath == "BindlessPbr.frag.spv" && SpvExists("BindlessPbr.slang.frag.spv"))
+            {
+                Variants.push_back({ Desc, "BindlessPbr.slang.frag.spv" });
+            }
+            else if (Desc.FragmentShaderPath == "BindlessPbr.slang.frag.spv" && SpvExists("BindlessPbr.frag.spv"))
+            {
+                Variants.push_back({ Desc, "BindlessPbr.frag.spv" });
+            }
+        }
+
+        // 若当前机器未安装 slangc，则回退使用 HiZDebug / SdfDebug 复用相同的 VI/PreRaster/FO 子库进行变体基准
+        if (Variants.empty())
+        {
+            for (const FRHIGraphicsPipelineDesc& Desc : RecordedBindlessGraphicsDescs)
+            {
+                if (Desc.FragmentShaderPath == "PostProcessToneMap.frag.spv" && SpvExists("SdfDebug.frag.spv"))
+                {
+                    Variants.push_back({ Desc, "SdfDebug.frag.spv" });
+                    break;
+                }
+            }
+        }
+
+        double MonoTotalMs = 0.0;
+        uint32_t MonoSamples = 0;
+        double IncLinkTotalMs = 0.0;
+        uint32_t IncLinkSamples = 0;
+
+        for (const FVariantPair& Pair : Variants)
+        {
+            // 1. 测量传统 Monolithic 全量构建相同变体管线的真实耗时
+            FRHIGraphicsPipelineDesc MonoDesc = Pair.BaseDesc;
+            MonoDesc.FragmentShaderPath = Pair.AltFragPath;
+            MonoDesc.DebugName = "GplBenchMonoVariant";
+
+            VkPipelineLayout TempLayout = VK_NULL_HANDLE;
+            bool bTempOwnsLayout = false;
+            VkShaderStageFlags TempStages = 0;
+            double MonoMs = 0.0;
+            VkPipeline TempMono = CreateGraphicsPipelineMonolithicRaw(
+                MonoDesc, TempLayout, bTempOwnsLayout, TempStages, MonoMs);
+            vkDestroyPipeline(LogicalDevice, TempMono, nullptr);
+            if (bTempOwnsLayout && TempLayout != VK_NULL_HANDLE)
+            {
+                vkDestroyPipelineLayout(LogicalDevice, TempLayout, nullptr);
+            }
+            MonoTotalMs += MonoMs;
+            ++MonoSamples;
+
+            // 2. 测量 GPL 复用共享 VI/PreRaster/FO 子库并增量链接该变体 Fragment 子库的真实耗时
+            const double LinkMs = GplCache->BenchmarkVariantSwapLinkMs(Pair.BaseDesc, Pair.AltFragPath, "PSMain");
+            IncLinkTotalMs += LinkMs;
+            ++IncLinkSamples;
+        }
+
+        if (MonoSamples > 0U)
+        {
+            BenchMonolithicAvgMs = MonoTotalMs / static_cast<double>(MonoSamples);
+        }
+        if (IncLinkSamples > 0U)
+        {
+            BenchGplIncrementalLinkMs = IncLinkTotalMs / static_cast<double>(IncLinkSamples);
+        }
+        else if (GplCache->GetLinkedPsoCount() > 0U)
+        {
+            BenchGplIncrementalLinkMs = AccumGplLinkOnlyMs / static_cast<double>(GplCache->GetLinkedPsoCount());
+        }
+        bHasGplBenchmark = (MonoSamples > 0U || IncLinkSamples > 0U);
+    }
+    else if (MonolithicPsoCount > 0U)
+    {
+        BenchMonolithicAvgMs = AccumMonolithicBuildMs / static_cast<double>(MonolithicPsoCount);
+        BenchGplIncrementalLinkMs = 0.0;
+        bHasGplBenchmark = true;
+    }
+
+    const FGplStats Stats = GetGplStats();
+    std::cout << std::fixed << std::setprecision(3)
+              << "[GplStats] Supported=" << (Stats.bSupported ? "Yes" : "No")
+              << ", Mode=" << (Stats.bEnabled ? "GPL" : "Monolithic")
+              << ", SharedLibs=" << Stats.TotalSharedLibs
+              << " (VI:" << Stats.VertexInputLibCount
+              << "/Pre:" << Stats.PreRasterLibCount
+              << "/Frag:" << Stats.FragmentShaderLibCount
+              << "/FO:" << Stats.FragmentOutputLibCount
+              << ", Hits:" << Stats.CacheHitCount << ")"
+              << ", LinkedPsos=" << Stats.LinkedPsoCount
+              << ", MonolithicAvgMs=" << Stats.MonolithicAvgMs
+              << ", GplColdBuildMs=" << Stats.GplColdBuildMs
+              << ", GplIncrementalLinkMs=" << Stats.GplIncrementalLinkMs
+              << ", LinkSpeedup=" << std::setprecision(2) << Stats.LinkSpeedup << "x"
+              << std::defaultfloat << std::endl;
 }

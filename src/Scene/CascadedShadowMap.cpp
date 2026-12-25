@@ -194,9 +194,9 @@ void FCascadedShadowMap::CreatePipelines(FRHIDevice& InDevice)
         Desc.DepthBiasConstantFactor = 1.25f;
         Desc.DepthBiasSlopeFactor = 1.75f;
         Desc.bBlendEnable = false;
-        Desc.bUseBindlessLayout = false;
+        Desc.bUseBindlessLayout = true;
         Desc.PushConstantSize = sizeof(FShadowDepthPushConstants);
-        Desc.PushConstantStages = ERHIShaderStage::Vertex;
+        Desc.PushConstantStages = ERHIShaderStage::All;
         Desc.DebugName = "ShadowDepthOnlyGraphicsPipeline";
         ShadowDepthPipeline = InDevice.CreateGraphicsPipeline(Desc);
     }
@@ -627,6 +627,7 @@ void FCascadedShadowMap::RecordShadowPass(
         InCmdList->SetScissor(ShadowScissor);
 
         InCmdList->BindPipeline(ShadowDepthPipeline.get());
+        InCmdList->BindBindlessResources(ShadowDepthPipeline.get());
         InCmdList->BindIndexBuffer(InGeometryPool.GetIndexBuffer(), 0, ERHIIndexType::UInt32);
 
         FShadowDepthPushConstants DepthPC{};

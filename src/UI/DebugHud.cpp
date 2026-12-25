@@ -399,6 +399,25 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
     ImGui::SameLine();
     ImGui::TextColored(AccentMuted, " | Frame #%u", InOutState.FrameIndex);
 
+    // Stage 18: Slang / HLSL 着色器前端与 GPL 模块化管线链接状态行
+    const char* ShaderLangStr = (InOutState.ShaderLang == ERHIShaderLang::Slang) ? "Slang" : "HLSL";
+    ImGui::TextColored(AccentMuted, "Shader:");
+    ImGui::SameLine();
+    ImGui::TextColored(InOutState.ShaderLang == ERHIShaderLang::Slang ? AccentCyan : AccentMuted, "%s", ShaderLangStr);
+    ImGui::SameLine();
+    if (InOutState.GplStats.bEnabled)
+    {
+        ImGui::TextColored(
+            AccentGreen,
+            "| PSO: GPL (%u libs, %.3f ms link)",
+            InOutState.GplStats.TotalSharedLibs,
+            InOutState.GplStats.GplIncrementalLinkMs);
+    }
+    else
+    {
+        ImGui::TextColored(AccentAmber, "| PSO: Monolithic");
+    }
+
     ImGui::Separator();
 
     // =========================================================================

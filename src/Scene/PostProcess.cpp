@@ -9,7 +9,8 @@ void FPostProcess::Init(
     FRHIDevice& InDevice,
     uint32_t InWidth,
     uint32_t InHeight,
-    ERHIFormat InSwapchainFormat)
+    ERHIFormat InSwapchainFormat,
+    ERHIShaderLang InShaderLang)
 {
     if (bIsInitialized)
     {
@@ -37,7 +38,7 @@ void FPostProcess::Init(
     InDevice.SetResourceName(LinearClampSampler.get(), "PostProcessLinearClampSampler");
     LinearClampSamplerId = InDevice.RegisterBindlessSampler(LinearClampSampler.get());
 
-    CreatePipelines(InDevice, InSwapchainFormat);
+    CreatePipelines(InDevice, InSwapchainFormat, InShaderLang);
     Resize(InDevice, InWidth, InHeight);
 
     bIsInitialized = true;
@@ -48,7 +49,7 @@ void FPostProcess::Init(
               << ")" << std::endl;
 }
 
-void FPostProcess::CreatePipelines(FRHIDevice& InDevice, ERHIFormat InSwapchainFormat)
+void FPostProcess::CreatePipelines(FRHIDevice& InDevice, ERHIFormat InSwapchainFormat, ERHIShaderLang InShaderLang)
 {
     {
         FRHIComputePipelineDesc Desc{};
@@ -71,10 +72,11 @@ void FPostProcess::CreatePipelines(FRHIDevice& InDevice, ERHIFormat InSwapchainF
     }
 
     {
+        const bool bUseSlang = (InShaderLang == ERHIShaderLang::Slang);
         FRHIGraphicsPipelineDesc Desc{};
-        Desc.VertexShaderPath = "PostProcessToneMap.vert.spv";
+        Desc.VertexShaderPath = bUseSlang ? "PostProcessToneMap.slang.vert.spv" : "PostProcessToneMap.vert.spv";
         Desc.VertexEntryPoint = "VSMain";
-        Desc.FragmentShaderPath = "PostProcessToneMap.frag.spv";
+        Desc.FragmentShaderPath = bUseSlang ? "PostProcessToneMap.slang.frag.spv" : "PostProcessToneMap.frag.spv";
         Desc.FragmentEntryPoint = "PSMain";
         Desc.ColorAttachmentFormats = { InSwapchainFormat };
         Desc.DepthAttachmentFormat = ERHIFormat::Undefined;
@@ -86,7 +88,7 @@ void FPostProcess::CreatePipelines(FRHIDevice& InDevice, ERHIFormat InSwapchainF
         Desc.bUseBindlessLayout = true;
         Desc.PushConstantSize = sizeof(FToneMapPushConstants);
         Desc.PushConstantStages = ERHIShaderStage::All;
-        Desc.DebugName = "PostProcessToneMapGraphicsPipeline";
+        Desc.DebugName = bUseSlang ? "PostProcessToneMapSlangPipeline" : "PostProcessToneMapGraphicsPipeline";
         ToneMapPipeline = InDevice.CreateGraphicsPipeline(Desc);
     }
 }

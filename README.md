@@ -83,10 +83,10 @@ flowchart LR
 - [x] **Descriptor Buffers**: Explicit GPU descriptor memory management via `VK_EXT_descriptor_buffer` with automatic fallback.
 
 ### Phase IV: Shader Infrastructure (Slang & GPL)
-- [ ] **Graphics Pipeline Library (GPL)**: Integrate `VK_EXT_graphics_pipeline_library` for fast modular PSO linking.
-- [ ] **Slang Integration**: Integrate `slangc` (`2025.17+` in Vulkan SDK) alongside/replacing HLSL build chain.
-- [ ] **Modern Shader Interface**: Wrap BDA and Bindless resources into Slang `Parameter Blocks`.
-- [ ] **Shader Modularization**: Refactor core geometry & material logic using Slang Interfaces (`IGeometry`, `IMaterial`).
+- [x] **Graphics Pipeline Library (GPL)**: Integrate `VK_EXT_graphics_pipeline_library` 4-part modular PSO linking (`22` shared libs, **`0.005 ms`** Release incremental link / **`124×`** speedup, bit-exact `∞ dB` PSNR).
+- [x] **Slang Integration**: Integrate `slangc 2025.17.2` alongside HLSL build chain (`--shader-lang hlsl|slang`, `85.60 dB` PSNR vs HLSL, 56/56 SPIR-V validated).
+- [x] **Modern Shader Interface**: Wrap BDA and Bindless resources into Slang `ParameterBlock` (`ParameterBlockSample.slang`) and typed `TBdaPtr<T>` helpers.
+- [x] **Shader Modularization**: Refactor core geometry, material & tone-mapping modules using Slang Interfaces (`IGeometry`, `IMaterial`, `IToneMapper`).
 
 ### Phase V: GPU-Driven Rendering
 - [x] **Indirect Drawing**: Wave-scalarized mesh-batched `vkCmdDrawIndexedIndirectCount`.

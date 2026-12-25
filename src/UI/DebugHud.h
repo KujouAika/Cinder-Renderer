@@ -29,6 +29,8 @@ struct FHudState
     uint32_t Width = 0;
     uint32_t Height = 0;
     ERHIDescriptorMode DescriptorMode = ERHIDescriptorMode::DescriptorBuffer;
+    ERHIShaderLang ShaderLang = ERHIShaderLang::Hlsl;
+    FGplStats GplStats{};
     bool bSupportsMeshShader = false;
     bool bSupportsBufferInt64Atomics = false;
     bool bRenderDocAttached = false;

@@ -48,6 +48,17 @@ if(NOT SPIRV_VAL_EXECUTABLE)
     message(FATAL_ERROR "Could not find spirv-val.exe!")
 endif()
 
+# Slang 编译器 (可选：存在时自动编译 shaders/slang/ 模块化着色器并验证 SPIR-V 1.6)
+find_program(SLANGC_EXECUTABLE slangc
+    HINTS "${VULKAN_SDK_PATH}/Bin"
+    DOC "Path to Slang Shader Compiler"
+)
+if(SLANGC_EXECUTABLE)
+    message(STATUS "Found Slang compiler: ${SLANGC_EXECUTABLE}")
+else()
+    message(WARNING "Could not find slangc! Skipping Slang shader compilation (HLSL toolchain remains fully functional).")
+endif()
+
 # ==============================================================================
 # 4. 预处理 (创建文件夹)
 # ==============================================================================
@@ -76,6 +87,39 @@ function(compile_shader SHADER_SOURCE PROFILE ENTRY_POINT OUTPUT_FILENAME)
     )
 
     # 将生成的完整路径添加到列表
+    list(APPEND ALL_GENERATED_SPV_FILES ${FULL_OUTPUT_PATH})
+    set(ALL_GENERATED_SPV_FILES ${ALL_GENERATED_SPV_FILES} PARENT_SCOPE)
+endfunction()
+
+function(compile_slang_shader SHADER_SOURCE STAGE ENTRY_POINT OUTPUT_FILENAME)
+    if(NOT SLANGC_EXECUTABLE)
+        return()
+    endif()
+
+    set(FULL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE}")
+    set(FULL_OUTPUT_PATH "${SHADER_OUTPUT_DIR}/${OUTPUT_FILENAME}")
+
+    add_custom_command(
+        OUTPUT ${FULL_OUTPUT_PATH}
+        COMMAND ${SLANGC_EXECUTABLE} ${FULL_SRC}
+            -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders/slang"
+            -target spirv
+            -profile sm_6_6
+            -capability spirv_1_6
+            -emit-spirv-directly
+            -fvk-use-scalar-layout
+            -fvk-use-entrypoint-name
+            -entry ${ENTRY_POINT}
+            -stage ${STAGE}
+            -o ${FULL_OUTPUT_PATH}
+        COMMAND ${SPIRV_VAL_EXECUTABLE} --target-env vulkan1.3 ${FULL_OUTPUT_PATH}
+        MAIN_DEPENDENCY ${FULL_SRC}
+        DEPENDS
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/slang/CinderInterfaces.slang
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/slang/ToneMapping.slang
+        COMMENT "Compiling & Validating Slang: ${SHADER_SOURCE} (${STAGE}:${ENTRY_POINT}) -> ${OUTPUT_FILENAME}"
+    )
+
     list(APPEND ALL_GENERATED_SPV_FILES ${FULL_OUTPUT_PATH})
     set(ALL_GENERATED_SPV_FILES ${ALL_GENERATED_SPV_FILES} PARENT_SCOPE)
 endfunction()
@@ -135,6 +179,13 @@ compile_shader("shaders/Denoiser.hlsl"               "cs_6_6" "CSTemporalAccumul
 compile_shader("shaders/Denoiser.hlsl"               "cs_6_6" "CSATrousFilter"          "DenoiserATrous.comp.spv"      -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 compile_shader("shaders/Denoiser.hlsl"               "cs_6_6" "CSDenoiserComposite"     "DenoiserComposite.comp.spv"   -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 
+# Stage 18: Slang 模块化接口与 ParameterBlock 着色器编译任务 (slangc + spirv-val vulkan1.3)
+compile_slang_shader("shaders/slang/PostProcessToneMap.slang"   "vertex"   "VSMain" "PostProcessToneMap.slang.vert.spv")
+compile_slang_shader("shaders/slang/PostProcessToneMap.slang"   "fragment" "PSMain" "PostProcessToneMap.slang.frag.spv")
+compile_slang_shader("shaders/slang/BindlessPbr.slang"          "vertex"   "VSMain" "BindlessPbr.slang.vert.spv")
+compile_slang_shader("shaders/slang/BindlessPbr.slang"          "fragment" "PSMain" "BindlessPbr.slang.frag.spv")
+compile_slang_shader("shaders/slang/ParameterBlockSample.slang" "compute"  "CSMain" "ParameterBlockSample.comp.spv")
+
 # Target 管理 Shader 任务
 add_custom_target(CompileShaders ALL DEPENDS ${ALL_GENERATED_SPV_FILES})
 
@@ -189,6 +240,8 @@ add_library(CinderVulkanRHI STATIC
     src/RHI/Vulkan/VulkanCommon.h
     src/RHI/Vulkan/VulkanDevice.cpp
     src/RHI/Vulkan/VulkanDevice.h
+    src/RHI/Vulkan/VulkanGplCache.cpp
+    src/RHI/Vulkan/VulkanGplCache.h
     src/RHI/Vulkan/VulkanHandle.h
     src/RHI/Vulkan/VulkanPipeline.h
     src/RHI/Vulkan/VulkanProfiler.cpp

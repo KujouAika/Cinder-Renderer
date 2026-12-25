@@ -88,8 +88,18 @@ void FApplication::Init()
         *AppWindow,
         Config.bEnableSyncValidation,
         Config.DescriptorMode,
-        Config.bRequestHdr10);
+        Config.bRequestHdr10,
+        Config.PsoMode);
     RHIDevice->Init();
+
+    if (Config.ShaderLang == ERHIShaderLang::Slang)
+    {
+        std::cout << "[ShaderLang] Active=Slang (slangc 2025.17.2) | IGeometry/IMaterial/IToneMapper" << std::endl;
+    }
+    else
+    {
+        std::cout << "[ShaderLang] Active=HLSL (DXC sm_6_6)" << std::endl;
+    }
 
     const FRHIExtent2D Extent = RHIDevice->GetSwapchain()->GetExtent();
     const float Aspect = static_cast<float>(Extent.Width) / static_cast<float>(std::max(Extent.Height, 1U));
@@ -118,8 +128,9 @@ void FApplication::Init()
     CreateHiZDebugPipeline();
     SkyAtmosphere.Init(*RHIDevice);
     SpatioTemporalDenoiser.Init(*RHIDevice, Extent.Width, Extent.Height);
-    PostProcess.Init(*RHIDevice, Extent.Width, Extent.Height, RHIDevice->GetSwapchain()->GetFormat());
+    PostProcess.Init(*RHIDevice, Extent.Width, Extent.Height, RHIDevice->GetSwapchain()->GetFormat(), Config.ShaderLang);
     BuildScene();
+    RHIDevice->RunGplBenchmark();
 
     const bool bHybridSupported =
         (VisBufferWriteMeshletPipeline != nullptr) &&
@@ -381,10 +392,11 @@ void FApplication::CreateOrResizeHdrColorTexture(uint32_t InWidth, uint32_t InHe
 
 void FApplication::CreateBindlessPbrPipeline()
 {
+    const bool bUseSlang = (Config.ShaderLang == ERHIShaderLang::Slang);
     FRHIGraphicsPipelineDesc Desc{};
-    Desc.VertexShaderPath = "BindlessPbr.vert.spv";
+    Desc.VertexShaderPath = bUseSlang ? "BindlessPbr.slang.vert.spv" : "BindlessPbr.vert.spv";
     Desc.VertexEntryPoint = "VSMain";
-    Desc.FragmentShaderPath = "BindlessPbr.frag.spv";
+    Desc.FragmentShaderPath = bUseSlang ? "BindlessPbr.slang.frag.spv" : "BindlessPbr.frag.spv";
     Desc.FragmentEntryPoint = "PSMain";
     Desc.ColorAttachmentFormats = { ERHIFormat::R16G16B16A16_SFLOAT };
     Desc.DepthAttachmentFormat = ERHIFormat::D32_SFLOAT;
@@ -398,7 +410,7 @@ void FApplication::CreateBindlessPbrPipeline()
     Desc.bUseBindlessLayout = true;
     Desc.PushConstantSize = sizeof(FBindlessPbrPushConstants);
     Desc.PushConstantStages = ERHIShaderStage::All;
-    Desc.DebugName = "BindlessPbrReverseZPipeline";
+    Desc.DebugName = bUseSlang ? "BindlessPbrSlangReverseZPipeline" : "BindlessPbrReverseZPipeline";
 
     BindlessPbrPipeline = RHIDevice->CreateGraphicsPipeline(Desc);
 }
@@ -1679,6 +1691,8 @@ int FApplication::Run()
                 HudState.Width = Extent.Width;
                 HudState.Height = Extent.Height;
                 HudState.DescriptorMode = RHIDevice->GetDescriptorMode();
+                HudState.ShaderLang = Config.ShaderLang;
+                HudState.GplStats = RHIDevice->GetGplStats();
                 HudState.bSupportsMeshShader = RHIDevice->SupportsMeshShader();
                 HudState.bSupportsBufferInt64Atomics = RHIDevice->SupportsBufferInt64Atomics();
                 HudState.bRenderDocAttached = RenderDoc.IsAttached();

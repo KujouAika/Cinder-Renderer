@@ -513,6 +513,70 @@ namespace
             {
                 Config.BloomIntensity = std::stof(Arg.substr(18));
             }
+            else if (Arg == "--shader-lang" && i + 1 < InArgc)
+            {
+                std::string LangVal = InArgv[++i];
+                if (LangVal == "hlsl")
+                {
+                    Config.ShaderLang = ERHIShaderLang::Hlsl;
+                }
+                else if (LangVal == "slang")
+                {
+                    Config.ShaderLang = ERHIShaderLang::Slang;
+                }
+                else
+                {
+                    throw std::runtime_error("错误：不支持的 --shader-lang 参数值: " + LangVal + "（仅支持 hlsl | slang）");
+                }
+            }
+            else if (Arg.rfind("--shader-lang=", 0) == 0)
+            {
+                std::string LangVal = Arg.substr(14);
+                if (LangVal == "hlsl")
+                {
+                    Config.ShaderLang = ERHIShaderLang::Hlsl;
+                }
+                else if (LangVal == "slang")
+                {
+                    Config.ShaderLang = ERHIShaderLang::Slang;
+                }
+                else
+                {
+                    throw std::runtime_error("错误：不支持的 --shader-lang 参数值: " + LangVal + "（仅支持 hlsl | slang）");
+                }
+            }
+            else if (Arg == "--pso-mode" && i + 1 < InArgc)
+            {
+                std::string PsoVal = InArgv[++i];
+                if (PsoVal == "monolithic")
+                {
+                    Config.PsoMode = ERHIPsoMode::Monolithic;
+                }
+                else if (PsoVal == "gpl")
+                {
+                    Config.PsoMode = ERHIPsoMode::Gpl;
+                }
+                else
+                {
+                    throw std::runtime_error("错误：不支持的 --pso-mode 参数值: " + PsoVal + "（仅支持 monolithic | gpl）");
+                }
+            }
+            else if (Arg.rfind("--pso-mode=", 0) == 0)
+            {
+                std::string PsoVal = Arg.substr(11);
+                if (PsoVal == "monolithic")
+                {
+                    Config.PsoMode = ERHIPsoMode::Monolithic;
+                }
+                else if (PsoVal == "gpl")
+                {
+                    Config.PsoMode = ERHIPsoMode::Gpl;
+                }
+                else
+                {
+                    throw std::runtime_error("错误：不支持的 --pso-mode 参数值: " + PsoVal + "（仅支持 monolithic | gpl）");
+                }
+            }
             else
             {
                 std::cerr << "警告：忽略未知命令行参数: " << Arg << std::endl;
