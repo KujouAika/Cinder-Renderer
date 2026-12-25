@@ -109,7 +109,7 @@ flowchart LR
 - [x] **SWRT**: Software Ray Tracing via Global SDF Sphere Tracing (soft penumbra shadows & multi-bounce GI rays).
 - [x] **Hybrid Shadows**: Seamless blending of near-field `2048²` CSM (`< 26m`) + far/contact SDF ray-traced soft shadows (`> 48m`, `--shadow-mode csm|sdf|hybrid`).
 - [x] **Radiance Cache**: World-space `16×8×16` 3D L1 SH irradiance probe cache (`2,048` probes, `128 KB`) + `64×32×64` Albedo Volume (`512 KB`) for Lumen-style multi-bounce Color Bleeding (`0.15 ms`, `--viz gi`).
-- [ ] **Denoising**: Spatio-temporal filter chain (temporal reprojection + variance-guided À-Trous spatial filter).
+- [x] **Denoising**: SVGF-style spatio-temporal filter chain (4-MRT demodulated GI/AO, 2×2 bilateral temporal reprojection with disocclusion rejection, variance-guided 3-level À-Trous wavelet filter; `2042×` Laplacian variance reduction, `--viz denoiser-split`).
 - [ ] **RTX 40 Hardware RT**: `VK_KHR_ray_query`, Shader Execution Reordering (`VK_NV_ray_tracing_invocation_reorder` SER), and Opacity Micromaps (`VK_EXT_opacity_micromap` OMM).
 - [ ] **Streaming & Optimization**: Render Graph automatic barriers, Async Compute overlap, Meshlet DAG streaming, and TaskGraph / LRU memory management.
 - [ ] **DLSS 4**: Streamline SDK integration (SR + FG).

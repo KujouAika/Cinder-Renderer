@@ -53,17 +53,18 @@ struct FHudState
     double GlobalSdfLastComposeMs = 0.0;
     bool bHasGlobalSdfComposeTiming = false;
 
-    // --- Stage 16: SWRT 软阴影与 Lumen 风格 3D Radiance Cache GI 控制与遥测 ---
+    // --- Stage 16/17: SWRT 软阴影、3D Radiance Cache GI 与 SVGF 时空降噪控制与遥测 ---
     int ShadowMode = 2; // 0 = CSM Only, 1 = SDF Only, 2 = Hybrid CSM+SDF
     bool bGiEnabled = true;
     float GiIntensity = 1.0f;
+    bool bDenoiserEnabled = true;
     double RadianceCacheProbeKb = 128.0;
     double AlbedoVolumeKb = 512.0;
 
     // --- 可交互实时渲染控制 ---
     int PipelineMode = 0; // 0 = Indirect, 1 = MeshShader, 2 = Hybrid (HW+SW)
     int RenderPath = 0;   // 0 = Forward, 1 = VisBuffer
-    int VizMode = 0;      // 0 = Shaded, 1 = Phase, 2 = HiZ, 3 = Meshlets, 4 = VisBuffer, 5 = Cascades, 6 = LOD, 7 = Hybrid, 8 = Global SDF, 9 = Indirect GI, 10 = Shadow Factor
+    int VizMode = 0;      // 0 = Shaded, ..., 10 = Shadow Factor, 11 = Denoiser Raw, 12 = Denoiser Clean, 13 = Denoiser Split
     int HiZDebugMip = 0;
     float SwRasterThresholdPx = 16.0f;
     bool bShadowsEnabled = true;

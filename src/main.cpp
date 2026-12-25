@@ -228,9 +228,21 @@ namespace
                 {
                     Config.VizMode = EDebugVizMode::Shadows;
                 }
+                else if (VizValue == "denoiser-raw")
+                {
+                    Config.VizMode = EDebugVizMode::DenoiserRaw;
+                }
+                else if (VizValue == "denoiser-clean")
+                {
+                    Config.VizMode = EDebugVizMode::DenoiserClean;
+                }
+                else if (VizValue == "denoiser-split")
+                {
+                    Config.VizMode = EDebugVizMode::DenoiserSplit;
+                }
                 else
                 {
-                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades | lod | hybrid | sdf | gi | shadows）");
+                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades | lod | hybrid | sdf | gi | shadows | denoiser-raw | denoiser-clean | denoiser-split）");
                 }
             }
             else if (Arg == "--viz=shaded")
@@ -277,6 +289,18 @@ namespace
             {
                 Config.VizMode = EDebugVizMode::Shadows;
             }
+            else if (Arg == "--viz=denoiser-raw")
+            {
+                Config.VizMode = EDebugVizMode::DenoiserRaw;
+            }
+            else if (Arg == "--viz=denoiser-clean")
+            {
+                Config.VizMode = EDebugVizMode::DenoiserClean;
+            }
+            else if (Arg == "--viz=denoiser-split")
+            {
+                Config.VizMode = EDebugVizMode::DenoiserSplit;
+            }
             else if (Arg == "--shadow-mode" && i + 1 < InArgc)
             {
                 std::string ModeVal = InArgv[++i];
@@ -320,6 +344,10 @@ namespace
             else if (Arg == "--disable-gi")
             {
                 Config.bDisableGi = true;
+            }
+            else if (Arg == "--disable-denoiser")
+            {
+                Config.bDisableDenoiser = true;
             }
             else if (Arg == "--gi-intensity" && i + 1 < InArgc)
             {

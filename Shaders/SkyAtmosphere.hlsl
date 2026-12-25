@@ -411,6 +411,12 @@ void CSSkyAerialComposite(uint3 DispatchThreadID : SV_DispatchThreadID)
     // 1. 天空像素 (Reverse-Z 远平面 Depth == 0.0)
     if (Depth <= 1e-6)
     {
+        // --viz denoiser-split (13): 保留中线 1 像素亮白分隔线贯穿天空区域
+        if (P.VizMode == 13u && DispatchThreadID.x == (ScreenW / 2u))
+        {
+            return;
+        }
+
         const float4 WorldClip = SkyLoadMulMat4(PC.SkyDataAddr + SKY_INV_VP_OFFSET, float4(NDC, 0.5, 1.0));
         const float3 WorldPoint = WorldClip.xyz / max(abs(WorldClip.w), 1e-6) * sign(WorldClip.w);
         const float3 RayDir = normalize(WorldPoint - P.CameraPosWorld);

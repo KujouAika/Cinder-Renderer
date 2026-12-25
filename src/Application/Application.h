@@ -14,6 +14,7 @@
 #include "Scene/PostProcess.h"
 #include "Scene/RadianceCache.h"
 #include "Scene/SkyAtmosphere.h"
+#include "Scene/SpatioTemporalDenoiser.h"
 #include "Scene/TextureGenerator.h"
 #include "UI/DebugHud.h"
 #include <array>
@@ -50,9 +51,12 @@ enum class EDebugVizMode : uint8_t
     Cascades = 5,  // 3-Cascade CSM 阴影级联分布可视化 (Emerald / Amber / Cobalt)
     Lod = 6,       // GPU-Driven 屏幕空间误差度量 Multi-LOD 分级可视化 (绿/青/琥珀/珊瑚红)
     Hybrid = 7,    // Stage 14 HW(青色) vs SW(洋红) 混合光栅化路由可视化
-    Sdf = 8,       // Stage 15 Global 3-Clipmap SDF 全屏 Sphere Tracing 可视化
-    Gi = 9,        // Stage 16 3D Radiance Cache 纯间接漫反射辐照度可视化 (直显 Color Bleeding)
-    Shadows = 10   // Stage 16 纯灰度阴影可见度因子可视化 (CSM / SDF / Hybrid 对比)
+    Sdf = 8,           // Stage 15 Global 3-Clipmap SDF 全屏 Sphere Tracing 可视化
+    Gi = 9,            // Stage 16 3D Radiance Cache 纯间接漫反射辐照度可视化 (直显 Color Bleeding)
+    Shadows = 10,      // Stage 16 纯灰度阴影可见度因子可视化 (CSM / SDF / Hybrid 对比)
+    DenoiserRaw = 11,  // Stage 17 SVGF 原始 1-spp 噪声解调间接 GI * SDF AO 可视化
+    DenoiserClean = 12,// Stage 17 SVGF 时空降噪后解调间接 GI * SDF AO 可视化
+    DenoiserSplit = 13 // Stage 17 SVGF 左原始噪声 / 右降噪分屏对比可视化
 };
 
 struct FAppConfig
@@ -82,7 +86,7 @@ struct FAppConfig
     bool bShowWindow = false;
     std::optional<bool> ShowHudOverride; // --hud / --no-hud；未指定时交互模式默认开启、定帧模式默认关闭
     ERenderPipelineMode PipelineMode = ERenderPipelineMode::Indirect;
-    ERenderPath RenderPath = ERenderPath::Forward;
+    ERenderPath RenderPath = ERenderPath::VisBuffer;
     EDebugVizMode VizMode = EDebugVizMode::Shaded;
     uint32_t HiZMipLevel = 0;
     ERHIDescriptorMode DescriptorMode = ERHIDescriptorMode::DescriptorBuffer;
@@ -109,6 +113,9 @@ struct FAppConfig
     EShadowMode ShadowMode = EShadowMode::Hybrid;
     bool bDisableGi = false;
     float GiIntensity = 1.0f;
+
+    // Stage 17: SVGF 时空降噪管线参数
+    bool bDisableDenoiser = false;
 };
 
 struct FBindlessPbrTextureIds
@@ -160,6 +167,7 @@ private:
     FHiZPyramid HiZPyramid;
     FCascadedShadowMap CascadedShadowMap;
     FSkyAtmosphere SkyAtmosphere;
+    FSpatioTemporalDenoiser SpatioTemporalDenoiser;
     FPostProcess PostProcess;
 
     std::unique_ptr<FRHISampler> AnisoSampler;
@@ -246,15 +254,17 @@ private:
     bool bBloomEnabled = true;
     float BloomIntensity = 0.04f;
 
-    // Stage 16: SWRT 软阴影与 3D Radiance Cache GI 运行时交互状态
+    // Stage 16/17: SWRT 软阴影、3D Radiance Cache GI 与 SVGF 时空降噪运行时交互状态
     EShadowMode ActiveShadowMode = EShadowMode::Hybrid;
     bool bGiEnabled = true;
     float GiIntensity = 1.0f;
+    bool bDenoiserEnabled = true;
 
     std::array<glm::vec4, 6> FrozenFrustumPlanes{};
     glm::mat4 PrevViewMatrix = glm::mat4(1.0f);
     glm::mat4 PrevProjMatrix = glm::mat4(1.0f);
     glm::mat4 PrevViewProjMatrix = glm::mat4(1.0f);
+    glm::vec3 PrevCameraPos = glm::vec3(0.0f);
     bool bHasPrevCamera = false;
 
     // Stage 15: 资产缓存与 Global SDF 运行时遥测

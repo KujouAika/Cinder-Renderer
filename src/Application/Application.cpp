@@ -40,6 +40,7 @@ FApplication::FApplication(const FAppConfig& InConfig)
     , ActiveShadowMode(InConfig.ShadowMode)
     , bGiEnabled(!InConfig.bDisableGi)
     , GiIntensity(std::clamp(InConfig.GiIntensity, 0.0f, 3.0f))
+    , bDenoiserEnabled(!InConfig.bDisableDenoiser)
 {
     // 初始化 SDL (SDL_INIT_VIDEO 会自动初始化事件子系统)
     if (SDL_Init(SDL_INIT_VIDEO) != 0)
@@ -116,6 +117,7 @@ void FApplication::Init()
     CreateTwoPhaseCullPipelines();
     CreateHiZDebugPipeline();
     SkyAtmosphere.Init(*RHIDevice);
+    SpatioTemporalDenoiser.Init(*RHIDevice, Extent.Width, Extent.Height);
     PostProcess.Init(*RHIDevice, Extent.Width, Extent.Height, RHIDevice->GetSwapchain()->GetFormat());
     BuildScene();
 
@@ -163,6 +165,15 @@ void FApplication::Init()
     if (ActiveVizMode == EDebugVizMode::VisBuffer && ActiveRenderPath != ERenderPath::VisBuffer)
     {
         std::cout << "提示：已指定 --viz visbuffer，自动启用 Visibility Buffer 渲染路径！" << std::endl;
+        ActiveRenderPath = ERenderPath::VisBuffer;
+    }
+
+    if ((ActiveVizMode == EDebugVizMode::DenoiserRaw ||
+         ActiveVizMode == EDebugVizMode::DenoiserClean ||
+         ActiveVizMode == EDebugVizMode::DenoiserSplit) &&
+        ActiveRenderPath != ERenderPath::VisBuffer)
+    {
+        std::cout << "提示：已指定 SVGF 降噪器调试可视化，自动启用 Visibility Buffer 渲染路径！" << std::endl;
         ActiveRenderPath = ERenderPath::VisBuffer;
     }
 
@@ -476,14 +487,19 @@ void FApplication::CreateVisBufferPipelines()
         VisBufferWriteMeshletPipeline = RHIDevice->CreateGraphicsPipeline(Desc);
     }
 
-    // 3. 全屏延迟材质重建与解析重心梯度着色管线 (输出至 16-bit 线性 HdrColorTexture)
+    // 3. 全屏延迟材质重建与解析重心梯度着色管线 (输出 4-MRT SVGF 解调目标: DirectSpec / RawIndirect / NormalDepth / DiffuseAlbedo)
     {
         FRHIGraphicsPipelineDesc Desc{};
         Desc.VertexShaderPath = "VisBufferShade.vert.spv";
         Desc.VertexEntryPoint = "VSMain";
         Desc.FragmentShaderPath = "VisBufferShade.frag.spv";
         Desc.FragmentEntryPoint = "PSMain";
-        Desc.ColorAttachmentFormats = { ERHIFormat::R16G16B16A16_SFLOAT };
+        Desc.ColorAttachmentFormats = {
+            ERHIFormat::R16G16B16A16_SFLOAT,
+            ERHIFormat::R16G16B16A16_SFLOAT,
+            ERHIFormat::R16G16B16A16_SFLOAT,
+            ERHIFormat::R16G16B16A16_SFLOAT
+        };
         Desc.DepthAttachmentFormat = ERHIFormat::Undefined;
         Desc.CullMode = ERHICullMode::None;
         Desc.FrontFace = ERHIFrontFace::CounterClockwise;
@@ -493,7 +509,7 @@ void FApplication::CreateVisBufferPipelines()
         Desc.bUseBindlessLayout = true;
         Desc.PushConstantSize = sizeof(FVisBufferShadePushConstants);
         Desc.PushConstantStages = ERHIShaderStage::All;
-        Desc.DebugName = "VisBufferShadeFullscreenPipeline";
+        Desc.DebugName = "VisBufferShadeFullscreenMrtPipeline";
 
         VisBufferShadePipeline = RHIDevice->CreateGraphicsPipeline(Desc);
     }
@@ -1069,6 +1085,7 @@ void FApplication::BuildScene()
               << ", 背面圆锥剔除=" << (Config.bDisableConeCull ? "关闭" : "开启")
               << ", 阴影=" << (bShadowsEnabled ? ShadowModeName : "关闭")
               << ", RadianceCache GI=" << (bGiEnabled ? "开启" : "关闭") << " (Int=" << GiIntensity << ")"
+              << ", SVGF Denoiser=" << (bDenoiserEnabled ? "开启" : "关闭")
               << ", GPU Error-Metric LOD=" << (bLodEnabled ? "开启" : "关闭")
               << " (Threshold=" << LodPixelErrorThreshold << " px)"
               << ", Shadow Sub-Texel Cull=" << (bShadowSubTexelCullEnabled ? "开启" : "关闭")
@@ -1258,7 +1275,11 @@ void FApplication::UpdateCameraInput(float InDeltaTime)
         else if (ActivePipelineMode != ERenderPipelineMode::Hybrid)
         {
             ActiveRenderPath = ERenderPath::Forward;
-            if (ActiveVizMode == EDebugVizMode::VisBuffer || ActiveVizMode == EDebugVizMode::Hybrid)
+            if (ActiveVizMode == EDebugVizMode::VisBuffer ||
+                ActiveVizMode == EDebugVizMode::Hybrid ||
+                ActiveVizMode == EDebugVizMode::DenoiserRaw ||
+                ActiveVizMode == EDebugVizMode::DenoiserClean ||
+                ActiveVizMode == EDebugVizMode::DenoiserSplit)
             {
                 ActiveVizMode = EDebugVizMode::Shaded;
             }
@@ -1352,6 +1373,7 @@ void FApplication::ReleaseSceneResources()
 
     HiZDebugPipeline.reset();
     PostProcess.Release();
+    SpatioTemporalDenoiser.Release();
     SkyAtmosphere.Release();
     HybridResolvePipeline.reset();
     SwRasterizePipeline.reset();
@@ -1502,6 +1524,7 @@ int FApplication::Run()
             CreateOrResizeVisBufferTexture(NewExtent.Width, NewExtent.Height);
             CreateOrResizeSwVisBuffer(NewExtent.Width, NewExtent.Height);
             CreateOrResizeHdrColorTexture(NewExtent.Width, NewExtent.Height);
+            SpatioTemporalDenoiser.Resize(*RHIDevice, NewExtent.Width, NewExtent.Height);
             PostProcess.Resize(*RHIDevice, NewExtent.Width, NewExtent.Height);
             DebugHud.OnSwapchainResized(RHIDevice->GetSwapchain()->GetImageCount());
 
@@ -1531,6 +1554,7 @@ int FApplication::Run()
                     CreateOrResizeVisBufferTexture(ActualExtent.Width, ActualExtent.Height);
                     CreateOrResizeSwVisBuffer(ActualExtent.Width, ActualExtent.Height);
                     CreateOrResizeHdrColorTexture(ActualExtent.Width, ActualExtent.Height);
+                    SpatioTemporalDenoiser.Resize(*RHIDevice, ActualExtent.Width, ActualExtent.Height);
                     PostProcess.Resize(*RHIDevice, ActualExtent.Width, ActualExtent.Height);
                     DebugHud.OnSwapchainResized(RHIDevice->GetSwapchain()->GetImageCount());
                 }
@@ -1628,6 +1652,7 @@ int FApplication::Run()
                 HdrColorTexture->GetDesc().Height != Extent.Height)
             {
                 CreateOrResizeHdrColorTexture(Extent.Width, Extent.Height);
+                SpatioTemporalDenoiser.Resize(*RHIDevice, Extent.Width, Extent.Height);
                 PostProcess.Resize(*RHIDevice, Extent.Width, Extent.Height);
             }
 
@@ -1678,6 +1703,7 @@ int FApplication::Run()
                 HudState.ShadowMode = static_cast<int>(ActiveShadowMode);
                 HudState.bGiEnabled = bGiEnabled;
                 HudState.GiIntensity = GiIntensity;
+                HudState.bDenoiserEnabled = bDenoiserEnabled;
                 HudState.RadianceCacheProbeKb = RadianceCache.GetProbeBufferMemoryKb();
                 HudState.AlbedoVolumeKb = GlobalSdfClipmap.GetAlbedoVolumeMemoryKb();
 
@@ -1746,7 +1772,10 @@ int FApplication::Run()
                     {
                         ActivePipelineMode = ERenderPipelineMode::MeshShader;
                     }
-                    else if (ActiveVizMode == EDebugVizMode::VisBuffer)
+                    else if (ActiveVizMode == EDebugVizMode::VisBuffer ||
+                             ActiveVizMode == EDebugVizMode::DenoiserRaw ||
+                             ActiveVizMode == EDebugVizMode::DenoiserClean ||
+                             ActiveVizMode == EDebugVizMode::DenoiserSplit)
                     {
                         ActiveRenderPath = ERenderPath::VisBuffer;
                     }
@@ -1755,7 +1784,11 @@ int FApplication::Run()
                 {
                     ActiveRenderPath = RequestedRenderPath;
                     if (ActiveRenderPath == ERenderPath::Forward &&
-                        (ActiveVizMode == EDebugVizMode::VisBuffer || ActiveVizMode == EDebugVizMode::Hybrid))
+                        (ActiveVizMode == EDebugVizMode::VisBuffer ||
+                         ActiveVizMode == EDebugVizMode::Hybrid ||
+                         ActiveVizMode == EDebugVizMode::DenoiserRaw ||
+                         ActiveVizMode == EDebugVizMode::DenoiserClean ||
+                         ActiveVizMode == EDebugVizMode::DenoiserSplit))
                     {
                         ActiveVizMode = EDebugVizMode::Shaded;
                     }
@@ -1786,6 +1819,7 @@ int FApplication::Run()
                 ActiveShadowMode = static_cast<EShadowMode>(std::clamp(HudState.ShadowMode, 0, 2));
                 bGiEnabled = HudState.bGiEnabled;
                 GiIntensity = std::clamp(HudState.GiIntensity, 0.0f, 3.0f);
+                bDenoiserEnabled = HudState.bDenoiserEnabled;
 
                 if (HudState.bFreezeFrustum != bCullFrozen)
                 {
@@ -1847,12 +1881,15 @@ int FApplication::Run()
             const glm::mat4 ViewMat = Camera.GetViewMatrix();
             const glm::mat4 ProjMat = Camera.GetProjMatrix();
             const glm::mat4 ViewProjMat = ProjMat * ViewMat;
+            const glm::mat4 InvViewProjMat = glm::inverse(ViewProjMat);
+            const glm::vec3 CurCameraPos = Camera.GetPosition();
 
             if (!bHasPrevCamera)
             {
                 PrevViewMatrix = ViewMat;
                 PrevProjMatrix = ProjMat;
                 PrevViewProjMatrix = ViewProjMat;
+                PrevCameraPos = CurCameraPos;
                 bHasPrevCamera = true;
             }
 
@@ -1971,10 +2008,25 @@ int FApplication::Run()
             FrameData.GiFlags = bGiEnabled ? GI_FLAG_ENABLE_GI : 0U;
             FrameDataBuffers[FrameSlot].Update(FrameData);
 
-            // 保存本帧相机矩阵供下一帧 Phase 1 时序重投影使用
+            // 更新 SVGF 时空降噪子系统本帧 BDA 参数（须在覆盖 PrevViewProjMatrix / PrevCameraPos 前调用）
+            SpatioTemporalDenoiser.UpdateFrameData(
+                FrameSlot,
+                InvViewProjMat,
+                PrevViewProjMatrix,
+                CurCameraPos,
+                PrevCameraPos,
+                Camera.GetNearZ(),
+                Camera.GetFarZ(),
+                static_cast<uint32_t>(ActiveVizMode),
+                bDenoiserEnabled,
+                HiZPyramid.GetDepthSampledSlot(),
+                HdrColorUavSlot);
+
+            // 保存本帧相机矩阵与位置供下一帧 Phase 1 重投影及 SVGF 运动向量使用
             PrevViewMatrix = ViewMat;
             PrevProjMatrix = ProjMat;
             PrevViewProjMatrix = ViewProjMat;
+            PrevCameraPos = CurCameraPos;
 
             FRHIBuffer* Phase1MeshCmdBuf = GpuScene.GetPhase1MeshCmdBuffer(FrameSlot);
             FRHIBuffer* Phase2MeshCmdBuf = GpuScene.GetPhase2MeshCmdBuffer(FrameSlot);
@@ -2787,31 +2839,35 @@ int FApplication::Run()
             }
 
             // =================================================================
-            // 5. 64-Bit Visibility Buffer 全屏延迟材质重建与解析梯度 PBR 着色 Pass (写入 16-bit HdrColorTexture)
+            // 5. 64-Bit Visibility Buffer 全屏延迟材质重建与 4-MRT SVGF 解调输出 Pass
+            //    + Stage 17 SVGF 时空降噪 (Temporal + 3-Level À-Trous + Composite -> HdrColorTexture)
             // =================================================================
             if (bUseVisBuffer && ActiveVizMode != EDebugVizMode::HiZ && ActiveVizMode != EDebugVizMode::Sdf)
             {
                 CmdList->BeginGpuTimestamp("VisBufferShade");
                 CmdList->ResourceBarrier({
-                    { VisBufferTexture.get(), VisBufferTextureState, ERHIResourceState::ShaderResource },
-                    { HdrColorTexture.get(), HdrColorTextureState, ERHIResourceState::ColorAttachment }
+                    { VisBufferTexture.get(), VisBufferTextureState, ERHIResourceState::ShaderResource }
                 });
                 VisBufferTextureState = ERHIResourceState::ShaderResource;
-                HdrColorTextureState = ERHIResourceState::ColorAttachment;
+                SpatioTemporalDenoiser.TransitionMrtForWrite(CmdList);
 
-                FRHIColorAttachment ColorAttachment{};
-                ColorAttachment.TextureView = HdrColorTexture->GetDefaultView();
-                ColorAttachment.LoadOp = ERHILoadOp::DontCare;
-                ColorAttachment.StoreOp = ERHIStoreOp::Store;
+                const auto MrtViews = SpatioTemporalDenoiser.GetMrtViews();
+                std::array<FRHIColorAttachment, FSpatioTemporalDenoiser::MRT_ATTACHMENT_COUNT> ColorAttachments{};
+                for (uint32_t i = 0; i < FSpatioTemporalDenoiser::MRT_ATTACHMENT_COUNT; ++i)
+                {
+                    ColorAttachments[i].TextureView = MrtViews[i];
+                    ColorAttachments[i].LoadOp = ERHILoadOp::DontCare;
+                    ColorAttachments[i].StoreOp = ERHIStoreOp::Store;
+                }
 
                 FRHIRenderingInfo RenderingInfo{};
                 RenderingInfo.RenderArea = { 0, 0, Extent.Width, Extent.Height };
                 RenderingInfo.LayerCount = 1;
-                RenderingInfo.ColorAttachments = &ColorAttachment;
-                RenderingInfo.ColorAttachmentCount = 1;
+                RenderingInfo.ColorAttachments = ColorAttachments.data();
+                RenderingInfo.ColorAttachmentCount = static_cast<uint32_t>(ColorAttachments.size());
                 RenderingInfo.DepthAttachment = nullptr;
 
-                CmdList->BeginDebugLabel("VisBufferFullscreenMaterialPass");
+                CmdList->BeginDebugLabel("VisBufferFullscreenMaterialMrtPass");
                 CmdList->BeginRendering(RenderingInfo);
                 CmdList->SetViewport(Viewport);
                 CmdList->SetScissor(Scissor);
@@ -2840,6 +2896,21 @@ int FApplication::Run()
                 CmdList->EndRendering();
                 CmdList->EndDebugLabel();
                 CmdList->EndGpuTimestamp("VisBufferShade");
+
+                // 5b. SVGF 时空降噪 + 解调反照率重调制合成至 HdrColorTexture UAV
+                SpatioTemporalDenoiser.RecordDenoiseAndCompositePass(
+                    CmdList,
+                    FrameSlot,
+                    DepthTexture.get(),
+                    DepthTextureState,
+                    HdrColorTexture.get(),
+                    HdrColorTextureState,
+                    static_cast<uint32_t>(ActiveVizMode),
+                    bDenoiserEnabled);
+            }
+            else
+            {
+                SpatioTemporalDenoiser.InvalidateHistory();
             }
 
             // =================================================================

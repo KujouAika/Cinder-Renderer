@@ -104,3 +104,14 @@ All measurements were recorded on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×7
 | 10k high-poly (`overview`) | **0.160** | 0.109 | 0.386 | **1.581** | 0.557 ms / 0.000 ms |
 | 50k high-poly (`street`) | **0.165** | 0.634 | 0.205 | **1.548** | 1.521 ms / 0.000 ms |
 | 50k high-poly (`overview`) | **0.178** | 0.633 | 0.352 | **1.746** | 1.348 ms / 0.000 ms |
+
+---
+
+## 7. Stage 17 — SVGF Spatio-Temporal Denoiser (`1280×720`, Hybrid High-Poly, 58 Steady Frames)
+
+> **Quality Gate (`street` flat floor ROI `[260..540, 500..680]`)**: Mean Luma `0.2851 → 0.2891`, Laplacian Variance **`2042.90×` reduction**, High-Freq Variance **`694.81×` reduction**.
+
+| Workload | `Denoiser` (ms) | `VisBufferShade` (ms) | `RadianceCache` (ms) | `ShadowCSM` (ms) | `FrameTotal` (ms) |
+|---|---:|---:|---:|---:|---:|
+| 10k high-poly (`street`) | **0.754** | 0.255 | 0.153 | 0.135 | **1.915** |
+| 50k high-poly (`street`) | **0.840** | 0.269 | 0.163 | 0.651 | **2.208** |

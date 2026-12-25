@@ -17,13 +17,14 @@ static const uint64_t MATERIAL_STRIDE_BYTES  = 64ULL;
 static const uint64_t MESH_INFO_STRIDE_BYTES = 64ULL;
 static const uint64_t MESHLET_STRIDE_BYTES   = 64ULL;
 
-// FGpuFrameData 字节偏移 (严格 656 字节)
+// FGpuFrameData 字节偏移 (严格 672 字节)
 static const uint64_t FRAME_VIEWPROJ_OFFSET = 128ULL;
 static const uint64_t FRAME_CAMPOS_OFFSET   = 384ULL;
 static const uint64_t FRAME_SUNDIR_OFFSET   = 400ULL;
 static const uint64_t FRAME_SUNCOLOR_OFFSET = 416ULL;
 static const uint64_t FRAME_SKYCOLOR_OFFSET = 432ULL;
 static const uint64_t FRAME_GNDCOLOR_OFFSET = 448ULL;
+static const uint64_t FRAME_META0_OFFSET    = 576ULL; // uint4(InstanceCount, CullFlags, VizMode, FrameIndex)
 static const uint64_t FRAME_SKYFLAGS_OFFSET = 648ULL;
 
 // FGpuInstanceData 字节偏移 (严格 176 字节)
@@ -186,23 +187,130 @@ float3 HashVividColor(uint KeyA, uint KeyB, float SaturationMix)
     return lerp(float3(0.22, 0.22, 0.22), Vivid, SaturationMix);
 }
 
+struct FVisBufferShadeOutput
+{
+    float4 DirectSpec    : SV_TARGET0; // 直接光 + 高光 + 自发光 (以及调试视图直通色)
+    float4 RawIndirect   : SV_TARGET1; // 解调间接漫反射辐照度 * 1-spp 随机 SDF AO (a = StochasticSdfAo)
+    float4 NormalDepth   : SV_TARGET2; // xyz = 几何世界法线 GeoN, w = 线性相机平面深度 ViewZ (天空 = 0.0)
+    float4 DiffuseAlbedo : SV_TARGET3; // rgb = 漫反射反照率 * (1-M) * MaterialAO, a = 1.0 (天空/直通 = 0.0)
+};
+
+FVisBufferShadeOutput MakeBypassOutput(float4 InColor, float3 InGeoN, float InViewZ)
+{
+    FVisBufferShadeOutput Out;
+    Out.DirectSpec    = InColor;
+    Out.RawIndirect   = float4(0.0, 0.0, 0.0, 0.0);
+    Out.NormalDepth   = float4(InGeoN, InViewZ);
+    Out.DiffuseAlbedo = float4(0.0, 0.0, 0.0, 0.0);
+    return Out;
+}
+
 // =============================================================================
-// Pixel Shader: 读取 64-Bit VisBuffer -> 重建三角形 -> 解析重心与导数 -> SampleGrad Bindless PBR
+// Stage 17: 真实 1-spp 时空旋转随机半球 SDF 短距射线 AO (4 步, 最远 3.2m) + 探针采样抖动
+//   - 使用 IGN + 黄金比例/塑胶常数帧旋转，产生真实蒙特卡洛接触阴影与 GI 采样方差
+//   - 交由 FSpatioTemporalDenoiser (Temporal + 3-Level À-Trous) 重建细腻平滑的接触 AO 与 GI
 // =============================================================================
-float4 PSMain(FVSOutput Input) : SV_TARGET
+float EvaluateStochasticSdfAo1Spp(
+    uint64_t InSdfDataAddr,
+    float3 InWorldPos,
+    float3 InGeoN,
+    float2 InPixelPos,
+    uint InFrameIdx,
+    out float3 OutProbeJitter,
+    out float3 OutDirJitter)
+{
+    const float FrameF = float(InFrameIdx & 255u);
+    const float Ign0 = frac(52.9829189 * frac(0.06711056 * InPixelPos.x + 0.00583715 * InPixelPos.y));
+    const float Ign1 = frac(52.9829189 * frac(0.06711056 * (InPixelPos.x + 17.0) + 0.00583715 * (InPixelPos.y + 31.0)));
+    const float Ign2 = frac(52.9829189 * frac(0.06711056 * (InPixelPos.x + 43.0) + 0.00583715 * (InPixelPos.y + 11.0)));
+
+    const float R1 = frac(Ign0 + FrameF * 0.61803398875);
+    const float R2 = frac(Ign1 + FrameF * 0.75487766625);
+    const float R3 = frac(Ign2 + FrameF * 0.56984029099);
+
+    const float3 UpRef = (abs(InGeoN.y) < 0.99) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    const float3 Tangent = normalize(cross(UpRef, InGeoN));
+    const float3 Bitangent = cross(InGeoN, Tangent);
+
+    // RadianceCache 探针采样位置 ±0.28 * Spacing (Spacing = 3.0m) 轻度切向随机抖动
+    const float ProbeSpacing = 3.0;
+    OutProbeJitter = (Tangent * (R1 * 2.0 - 1.0) + Bitangent * (R2 * 2.0 - 1.0)) * (0.28 * ProbeSpacing)
+                   + InGeoN * ((R3 - 0.5) * 0.14 * ProbeSpacing);
+
+    // 对称方位角余弦方向微扰（期望无偏，赋予平坦地面与墙面真实的 1-spp 方向辐射方差）
+    const float Phi = 2.0 * PI * R1;
+    const float CosPhi = cos(Phi);
+    const float SinPhi = sin(Phi);
+    OutDirJitter = (Tangent * CosPhi + Bitangent * SinPhi) * 0.34;
+
+    if (InSdfDataAddr == 0ULL)
+    {
+        return 1.0;
+    }
+
+    // 余弦加权半球短距 SDF 射线 (仰角保持 >= 16° 避免 0.5m 体素平地自相交，最大追踪距离 3.2m)
+    const float CosTheta = sqrt(max(1.0 - R2 * 0.92, 0.08));
+    const float SinTheta = sqrt(max(1.0 - CosTheta * CosTheta, 0.0));
+    const float3 RayDir = normalize(
+        Tangent * (CosPhi * SinTheta) +
+        Bitangent * (SinPhi * SinTheta) +
+        InGeoN * CosTheta);
+
+    const float3 RayOrigin = InWorldPos + InGeoN * 0.36;
+    const float MaxDist = 3.2;
+
+    float T = 0.22 + 0.16 * R3;
+    float MinVis = 1.0;
+
+    [unroll]
+    for (uint Step = 0u; Step < 4u; ++Step)
+    {
+        const float3 SampleP = RayOrigin + RayDir * T;
+        uint ClipIdx = SDF_CLIPMAP_COUNT;
+        const float Dist = SampleGlobalSdf(InSdfDataAddr, SampleP, ClipIdx);
+
+        if (Dist < 0.08)
+        {
+            // 命中邻近墙体/柱基/拐角：真实 1-spp 接触阴影蒙特卡洛估计
+            const float HitFade = saturate(T / MaxDist);
+            return lerp(0.10, 0.68, HitFade * HitFade);
+        }
+
+        // 仅当距表面明显小于自由平地预期距离时施加柔和近场遮蔽，平地零虚假变暗
+        const float ExpectedFlatDist = 0.36 + T * CosTheta;
+        if (Dist < ExpectedFlatDist * 0.72)
+        {
+            const float ConeRef = max(0.36 * T + 0.14, 0.20);
+            const float ConeRatio = saturate(Dist / ConeRef);
+            MinVis = min(MinVis, lerp(0.28, 1.0, ConeRatio));
+        }
+
+        T += clamp(Dist * 0.88, 0.38, 1.15);
+        if (T >= MaxDist)
+        {
+            break;
+        }
+    }
+
+    return saturate(MinVis);
+}
+
+// =============================================================================
+// Pixel Shader: 读取 64-Bit VisBuffer -> 重建三角形 -> 解析重心与导数 -> 4-MRT SVGF 解调输出
+// =============================================================================
+FVisBufferShadeOutput PSMain(FVSOutput Input)
 {
     const int2 PixelCoord = int2(Input.Position.xy);
     const uint2 VisSample = gUintTextures[NonUniformResourceIndex(PC.VisBufferTexBindlessId)].Load(int3(PixelCoord, 0));
 
-    // 1. 天空/远平面背景（开启物理大气时输出 0 等待 SkyAtmosphere 合成，关闭时输出回退线性天蓝）
+    // 1. 天空/远平面背景（NormalDepth.w = 0.0 标识天空，开启物理大气时 DirectSpec 输出 0 等待 SkyAtmosphere 合成）
     const uint SkyFlags = vk::RawBufferLoad<uint>(PC.FrameDataAddr + FRAME_SKYFLAGS_OFFSET, 4);
     if (VisSample.x == 0u)
     {
-        if ((SkyFlags & 1u) != 0u)
-        {
-            return float4(0.0, 0.0, 0.0, 1.0);
-        }
-        return float4(0.08, 0.14, 0.26, 1.0);
+        const float4 SkyFallback = ((SkyFlags & 1u) != 0u)
+            ? float4(0.0, 0.0, 0.0, 1.0)
+            : float4(0.08, 0.14, 0.26, 1.0);
+        return MakeBypassOutput(SkyFallback, float3(0.0, 0.0, 0.0), 0.0);
     }
 
     // 2. 解包 Phase 位、LodLevel (bits 29..30)、bIsSwRaster (bit 28)、InstanceId (bits 0..27) 与三角形引用
@@ -338,6 +446,8 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
     const float3 WorldNorm2 = normalize(MulMat3(NormCol0, NormCol1, NormCol2, NormV2.xyz));
 
     const float3 InterpWorldNorm = WorldNorm0 * Lambda.x + WorldNorm1 * Lambda.y + WorldNorm2 * Lambda.z;
+    // 线性相机平面深度 ViewZ = -ViewPos.z = Clip.w（透视校正重心线性插值严格精确）
+    const float ViewZ = max(C0.w * Lambda.x + C1.w * Lambda.y + C2.w * Lambda.z, 0.001);
 
     // 5a. Meshlet 聚类可视化 (--viz meshlets)
     if (PC.VizMode == 3u)
@@ -352,7 +462,7 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         const float Hemi = GeoN.y * 0.5 + 0.5;
         const float Shade = 0.30 + 0.20 * Hemi + 0.70 * NdotL;
 
-        return float4(ClusterColor * Shade * 1.35, 1.0);
+        return MakeBypassOutput(float4(ClusterColor * Shade * 1.35, 1.0), GeoN, ViewZ);
     }
 
     // 5b. 64-Bit Visibility Buffer 逐三角形 ID 可视化 (--viz visbuffer 或按 5 键)
@@ -368,7 +478,7 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         const float Hemi = GeoN.y * 0.5 + 0.5;
         const float Shade = 0.28 + 0.22 * Hemi + 0.72 * NdotL;
 
-        return float4(TriColor * Shade * 1.35, 1.0);
+        return MakeBypassOutput(float4(TriColor * Shade * 1.35, 1.0), GeoN, ViewZ);
     }
 
     // 5c. GPU-Driven Multi-LOD 分级可视化 (--viz lod 或按 7 键)
@@ -377,7 +487,7 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         const float3 GeoN = normalize(InterpWorldNorm);
         const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET, 16);
         const float3 SunL = normalize(SunDirIntensity.xyz);
-        return float4(EvaluateLodVizColor(LodLevel, GeoN, SunL), 1.0);
+        return MakeBypassOutput(float4(EvaluateLodVizColor(LodLevel, GeoN, SunL), 1.0), GeoN, ViewZ);
     }
 
     // 5d. HW/SW 混合光栅化路由可视化 (--viz hybrid 或按 8 键)
@@ -393,7 +503,7 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         const float3 RasterColor = bIsSwRaster
             ? float3(0.98, 0.14, 0.78)
             : float3(0.08, 0.86, 0.96);
-        return float4(RasterColor * Shade * 1.25, 1.0);
+        return MakeBypassOutput(float4(RasterColor * Shade * 1.25, 1.0), GeoN, ViewZ);
     }
 
     // 6. 重建世界坐标、切线与 UV，并解析求得屏幕空间 UV 梯度 (dUV_dx, dUV_dy)
@@ -482,36 +592,54 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
     // 调试可视化: --viz shadows (纯灰度阴影可见度因子 [0..1])
     if (PC.VizMode == 10u)
     {
-        return float4(ShadowFactor, ShadowFactor, ShadowFactor, 1.0);
+        return MakeBypassOutput(float4(ShadowFactor, ShadowFactor, ShadowFactor, 1.0), GeoN, ViewZ);
     }
 
     float3 DirectLight = EvaluateDirectionalLight(N, V, SunL, SunRadiance, Albedo, Metallic, Roughness, F0) * ShadowFactor;
 
-    // Stage 16 Lumen 风格 3D Radiance Cache (L1 SH 间接漫反射 + 真多弹射 Color Bleeding)
-    const float HemiFactor = N.y * 0.5 + 0.5;
-    const float3 FallbackHemi = lerp(GroundColor.rgb, SkyColor.rgb, HemiFactor) * SunColorAmbient.a;
-
+    // Stage 16/17 Lumen 风格 3D Radiance Cache + 真实 1-spp 时空旋转随机半球 SDF 短距射线 AO
+    const uint FrameIdx = vk::RawBufferLoad<uint4>(PC.FrameDataAddr + FRAME_META0_OFFSET, 16).w;
     const uint64_t RadCacheAddr = vk::RawBufferLoad<uint64_t>(PC.FrameDataAddr + FRAME_RADCACHE_OFFSET, 8);
     const uint GiFlags = vk::RawBufferLoad<uint>(PC.FrameDataAddr + FRAME_GIFLAGS_OFFSET, 4);
+    const uint64_t SdfDataAddr = (RadCacheAddr != 0ULL)
+        ? vk::RawBufferLoad<uint64_t>(RadCacheAddr + RADCACHE_SDF_ADDR_OFF, 8)
+        : 0ULL;
+
+    float3 ProbeJitter = float3(0.0, 0.0, 0.0);
+    float3 DirJitter = float3(0.0, 0.0, 0.0);
+    const float StochasticSdfAo = EvaluateStochasticSdfAo1Spp(
+        SdfDataAddr,
+        InterpWorldPos,
+        GeoN,
+        Input.Position.xy,
+        FrameIdx,
+        ProbeJitter,
+        DirJitter);
+
+    const float3 JitteredShadeN = normalize(N + DirJitter);
+    const float HemiFactor = JitteredShadeN.y * 0.5 + 0.5;
+    const float3 FallbackHemi = lerp(GroundColor.rgb, SkyColor.rgb, HemiFactor) * SunColorAmbient.a;
+
     float GiCoverage = 0.0;
     float3 IndirectIrradiance = FallbackHemi;
     if ((GiFlags & 1u) != 0u && RadCacheAddr != 0ULL)
     {
-        const float3 GiIrradiance = EvaluateRadianceCacheGI(RadCacheAddr, InterpWorldPos, GeoN, N, GiCoverage);
+        const float3 GiIrradiance = EvaluateRadianceCacheGI(
+            RadCacheAddr,
+            InterpWorldPos + ProbeJitter,
+            GeoN,
+            JitteredShadeN,
+            GiCoverage);
         IndirectIrradiance = lerp(FallbackHemi, GiIrradiance, GiCoverage);
     }
 
-    // 调试可视化: --viz gi (纯间接漫反射辐照度 * AO，无 Bloom，直显 Color Bleeding)
-    if (PC.VizMode == 9u)
-    {
-        return float4(max(IndirectIrradiance * AO, 0.0), 1.0);
-    }
+    const float3 RawIndirectIrrad = max(IndirectIrradiance * StochasticSdfAo, 0.0);
 
     const float3 FillL = normalize(float3(-SunL.x, 0.38, -SunL.z));
     const float3 FillRadiance = SkyColor.rgb * lerp(0.70, 0.12, GiCoverage);
     DirectLight += EvaluateDirectionalLight(N, V, FillL, FillRadiance, Albedo, Metallic, Roughness, F0);
 
-    const float3 AmbientDiff = IndirectIrradiance * Albedo * (1.0 - Metallic) * AO;
+    const float3 DiffuseAlbedoMod = Albedo * (1.0 - Metallic) * AO;
 
     const float3 R = reflect(-V, N);
     const float ReflHemi = saturate(R.y * 0.5 + 0.5);
@@ -524,33 +652,49 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
     const float SpecAO = saturate(pow(NdotV + AO, exp2(-16.0 * Roughness - 1.0)) - 1.0 + AO);
     const float3 AmbientSpec = EnvReflect * EnvFresnel * (1.0 - Roughness * 0.52) * SunColorAmbient.a * SpecAO;
 
-    float3 LinearColor = DirectLight + AmbientDiff + AmbientSpec + Emissive;
+    float3 DirectSpecColor = DirectLight + AmbientSpec + Emissive;
+    float3 OutDiffuseAlbedo = DiffuseAlbedoMod;
 
+    // 未开启物理大气时，保持与原线性回退距离雾完全等价的代数拆分
     if ((SkyFlags & 1u) == 0u)
     {
         const float FogFactor = 1.0 - exp(-pow(max(ViewDist - 42.0, 0.0) * 0.0085, 2.0));
+        const float FogW = saturate(FogFactor * 0.65);
         const float3 FogColor = SkyColor.rgb * 0.58;
-        LinearColor = lerp(LinearColor, FogColor, saturate(FogFactor * 0.65));
+        DirectSpecColor = DirectSpecColor * (1.0 - FogW) + FogColor * FogW;
+        OutDiffuseAlbedo *= (1.0 - FogW);
     }
 
-    if (PC.VizMode == 1u)
+    // Phase / Cascades 调试染色模式：直接在 DirectSpec 输出完整染色结果并置 DiffuseAlbedo.a = 0 直通
+    if (PC.VizMode == 1u || PC.VizMode == 5u)
     {
-        const float Luma = saturate(dot(LinearColor, float3(0.2126, 0.7152, 0.0722)));
-        if (bIsPhase2)
+        float3 LinearColor = DirectSpecColor + OutDiffuseAlbedo * RawIndirectIrrad;
+        if (PC.VizMode == 1u)
         {
-            const float3 Phase2Tint = float3(1.15, 0.16, 0.68) * (0.45 + 0.85 * Luma);
-            LinearColor = lerp(LinearColor, Phase2Tint, 0.80);
+            const float Luma = saturate(dot(LinearColor, float3(0.2126, 0.7152, 0.0722)));
+            if (bIsPhase2)
+            {
+                const float3 Phase2Tint = float3(1.15, 0.16, 0.68) * (0.45 + 0.85 * Luma);
+                LinearColor = lerp(LinearColor, Phase2Tint, 0.80);
+            }
+            else
+            {
+                const float3 Phase1Tint = float3(0.16, 0.50, 0.92) * (0.35 + 0.75 * Luma);
+                LinearColor = lerp(LinearColor, Phase1Tint, 0.40);
+            }
         }
         else
         {
-            const float3 Phase1Tint = float3(0.16, 0.50, 0.92) * (0.35 + 0.75 * Luma);
-            LinearColor = lerp(LinearColor, Phase1Tint, 0.40);
+            LinearColor = ApplyCascadeVizTint(LinearColor, CascadeIdx);
         }
-    }
-    else if (PC.VizMode == 5u)
-    {
-        LinearColor = ApplyCascadeVizTint(LinearColor, CascadeIdx);
+        return MakeBypassOutput(float4(max(LinearColor, 0.0), 1.0), GeoN, ViewZ);
     }
 
-    return float4(max(LinearColor, 0.0), 1.0);
+    // 4-MRT SVGF 解调输出：DirectSpec / RawIndirect / NormalDepth / DiffuseAlbedo
+    FVisBufferShadeOutput Out;
+    Out.DirectSpec    = float4(max(DirectSpecColor, 0.0), 1.0);
+    Out.RawIndirect   = float4(RawIndirectIrrad, StochasticSdfAo);
+    Out.NormalDepth   = float4(GeoN, ViewZ);
+    Out.DiffuseAlbedo = float4(max(OutDiffuseAlbedo, 0.0), 1.0);
+    return Out;
 }

@@ -457,7 +457,7 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             float G;
             float B;
         };
-        static constexpr std::array<FPassVisualSpec, 17> PassSpecs =
+        static constexpr std::array<FPassVisualSpec, 18> PassSpecs =
         {{
             { "FrameTotal",     0.32f, 0.78f, 0.96f },
             { "GlobalSdf",      0.24f, 0.92f, 0.84f },
@@ -472,6 +472,7 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             { "Phase2Draw",     0.42f, 0.86f, 0.44f },
             { "PostFrameHiZ",   0.22f, 0.58f, 0.78f },
             { "VisBufferShade", 0.94f, 0.46f, 0.52f },
+            { "Denoiser",       0.20f, 0.88f, 0.68f },
             { "SkyAtmosphere",  0.34f, 0.64f, 0.98f },
             { "PostProcess",    0.98f, 0.54f, 0.30f },
             { "SdfDebug",       0.32f, 0.88f, 0.92f },
@@ -622,6 +623,7 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
         ImGui::Combo("##ShadowModeCombo", &InOutState.ShadowMode, ShadowModeLabels, 3);
 
         ImGui::Checkbox("Enable 3D Radiance Cache GI", &InOutState.bGiEnabled);
+        ImGui::Checkbox("Enable SVGF Denoiser", &InOutState.bDenoiserEnabled);
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("GI Intensity:");
         ImGui::SameLine(98.0f);
@@ -816,13 +818,16 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             "Hybrid (HW/SW)",
             "Global SDF",
             "Indirect GI",
-            "Shadow Factor"
+            "Shadow Factor",
+            "Denoiser Raw",
+            "Denoiser Clean",
+            "Denoiser Split"
         };
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Debug Viz:");
         ImGui::SameLine(86.0f);
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 11);
+        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 14);
 
         if (InOutState.VizMode == 2)
         {

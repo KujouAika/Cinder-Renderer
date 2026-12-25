@@ -131,6 +131,9 @@ compile_shader("shaders/GlobalSdf.hlsl"              "cs_6_6" "CSSplatClipmapIns
 compile_shader("shaders/SdfDebug.hlsl"               "vs_6_6" "VSMain"                  "SdfDebug.vert.spv")
 compile_shader("shaders/SdfDebug.hlsl"               "ps_6_6" "PSMain"                  "SdfDebug.frag.spv"       -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 compile_shader("shaders/RadianceCache.hlsl"          "cs_6_6" "CSUpdateRadianceCache"   "RadianceCacheUpdate.comp.spv" -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/Denoiser.hlsl"               "cs_6_6" "CSTemporalAccumulate"    "DenoiserTemporal.comp.spv"    -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/Denoiser.hlsl"               "cs_6_6" "CSATrousFilter"          "DenoiserATrous.comp.spv"      -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/Denoiser.hlsl"               "cs_6_6" "CSDenoiserComposite"     "DenoiserComposite.comp.spv"   -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 
 # Target 管理 Shader 任务
 add_custom_target(CompileShaders ALL DEPENDS ${ALL_GENERATED_SPV_FILES})
@@ -241,6 +244,8 @@ add_library(CinderScene STATIC
     src/Scene/SceneBuilder.h
     src/Scene/SkyAtmosphere.cpp
     src/Scene/SkyAtmosphere.h
+    src/Scene/SpatioTemporalDenoiser.cpp
+    src/Scene/SpatioTemporalDenoiser.h
     src/Scene/TextureGenerator.cpp
     src/Scene/TextureGenerator.h
 )
