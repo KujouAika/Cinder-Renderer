@@ -3,6 +3,7 @@
 #include "RHI/GpuPtr.h"
 #include "RHI/RHIDevice.h"
 #include "Scene/Mesh.h"
+#include "Scene/MeshletBuilder.h"
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -30,12 +31,17 @@ public:
     void ReleaseGpuBuffers();
 
     TGpuPtr<FVertex> GetVertexBufferPtr() const;
-    FRHIBuffer* GetIndexBuffer() const { return MegaIndexBuffer.get(); }
+    FRHIBuffer* GetIndexBuffer() const { return MegaIndexBuffer.GetBuffer(); }
+    TGpuPtr<uint32_t> GetIndexBufferPtr() const { return MegaIndexBuffer.GetGpuPtr(); }
+    TGpuPtr<FGpuMeshlet> GetMeshletBufferPtr() const { return MeshletBuffer.GetGpuPtr(); }
+    TGpuPtr<uint32_t> GetMeshletVertexBufferPtr() const { return MeshletVertexBuffer.GetGpuPtr(); }
+    TGpuPtr<uint32_t> GetMeshletTriangleBufferPtr() const { return MeshletTriangleBuffer.GetGpuPtr(); }
     const FMeshEntry& GetMesh(uint32_t InMeshId) const;
 
     uint32_t GetMeshCount() const { return static_cast<uint32_t>(Meshes.size()); }
     uint32_t GetTotalVertexCount() const { return TotalVertexCount; }
     uint32_t GetTotalIndexCount() const { return TotalIndexCount; }
+    uint32_t GetTotalMeshletCount() const { return TotalMeshletCount; }
 
 private:
     std::vector<FVertex> StagingVertices;
@@ -43,8 +49,12 @@ private:
     std::vector<FMeshEntry> Meshes;
 
     TGpuBuffer<FVertex> MegaVertexBuffer;
-    std::unique_ptr<FRHIBuffer> MegaIndexBuffer;
+    TGpuBuffer<uint32_t> MegaIndexBuffer;
+    TGpuBuffer<FGpuMeshlet> MeshletBuffer;
+    TGpuBuffer<uint32_t> MeshletVertexBuffer;
+    TGpuBuffer<uint32_t> MeshletTriangleBuffer;
 
     uint32_t TotalVertexCount = 0;
     uint32_t TotalIndexCount = 0;
+    uint32_t TotalMeshletCount = 0;
 };

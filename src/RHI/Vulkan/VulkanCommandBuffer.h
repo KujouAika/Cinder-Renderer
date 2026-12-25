@@ -13,7 +13,8 @@ public:
         VkInstance InInstance = VK_NULL_HANDLE,
         VkCommandBuffer InCmdBuffer = VK_NULL_HANDLE,
         FVulkanBindlessManager* InBindlessManager = nullptr,
-        FVulkanProfiler* InProfiler = nullptr);
+        FVulkanProfiler* InProfiler = nullptr,
+        bool bInSupportsMeshShader = false);
     virtual ~FVulkanCommandBuffer() override;
 
     void SetHandle(VkCommandBuffer InCmdBuffer) { CmdBuffer = InCmdBuffer; }
@@ -38,6 +39,8 @@ public:
     virtual void DrawIndexed(uint32_t InIndexCount, uint32_t InInstanceCount, uint32_t InFirstIndex, int32_t InVertexOffset, uint32_t InFirstInstance) override;
     virtual void DrawIndexedIndirect(FRHIBuffer* InIndirectBuffer, uint64_t InOffset, uint32_t InDrawCount, uint32_t InStride) override;
     virtual void DrawIndexedIndirectCount(FRHIBuffer* InIndirectBuffer, uint64_t InOffset, FRHIBuffer* InCountBuffer, uint64_t InCountOffset, uint32_t InMaxDrawCount, uint32_t InStride) override;
+    virtual void DrawMeshTasks(uint32_t InGroupCountX, uint32_t InGroupCountY, uint32_t InGroupCountZ) override;
+    virtual void DrawMeshTasksIndirect(FRHIBuffer* InIndirectBuffer, uint64_t InOffset, uint32_t InDrawCount, uint32_t InStride) override;
     virtual void Dispatch(uint32_t InGroupCountX, uint32_t InGroupCountY, uint32_t InGroupCountZ) override;
     virtual void DispatchIndirect(FRHIBuffer* InIndirectBuffer, uint64_t InOffset = 0) override;
 
@@ -62,8 +65,14 @@ private:
     VkPipelineBindPoint CurrentBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     VkShaderStageFlags CurrentPushConstantStages = VK_SHADER_STAGE_ALL_GRAPHICS;
 
+    bool bSupportsMeshShader = false;
     PFN_vkCmdBeginDebugUtilsLabelEXT CmdBeginDebugUtilsLabelFn = nullptr;
     PFN_vkCmdEndDebugUtilsLabelEXT CmdEndDebugUtilsLabelFn = nullptr;
+#ifdef VK_EXT_mesh_shader
+    PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXTFn = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectEXT CmdDrawMeshTasksIndirectEXTFn = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectCountEXT CmdDrawMeshTasksIndirectCountEXTFn = nullptr;
+#endif
 };
 
 class FVulkanCommandBufferPool

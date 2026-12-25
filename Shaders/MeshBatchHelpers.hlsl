@@ -7,13 +7,13 @@
 //   - 兼容 VK_EXT_descriptor_buffer 与 descriptorIndexing UpdateAfterBind 双模式
 // =============================================================================
 
-static const uint64_t MESH_INFO_STRIDE_BYTES     = 48ULL;
+static const uint64_t MESH_INFO_STRIDE_BYTES     = 64ULL;
 static const uint64_t MESH_BASE_SLOT_OFFSET      = 32ULL;
 static const uint64_t INDIRECT_CMD_STRIDE_BYTES  = 20ULL;
 static const uint64_t DISPATCH_CMD_STRIDE_BYTES  = 12ULL;
 static const uint     MAX_POST_HIZ_ENTRIES       = 16u;
 
-// FGpuCullStats 字节偏移 (严格 48 字节)
+// FGpuCullStats 字节偏移 (严格 64 字节)
 static const uint STATS_PHASE1_DRAW_CALLS_OFFSET = 0u;
 static const uint STATS_PHASE2_DRAW_CALLS_OFFSET = 4u;
 static const uint STATS_TOTAL_INSTANCES_OFFSET   = 8u;
@@ -40,6 +40,8 @@ struct FMeshBatchHelperPushConstants
     uint HiZMipCount;
     uint HiZEvenMipSteps;
     uint ForcePostHiZ;
+    uint64_t Phase1TaskCmdAddr;
+    uint64_t Phase2TaskCmdAddr;
 };
 
 [[vk::push_constant]] FMeshBatchHelperPushConstants PC;
@@ -52,16 +54,29 @@ void CSPrepareFrame(uint3 DispatchThreadID : SV_DispatchThreadID)
 {
     const uint MeshIdx = DispatchThreadID.x;
 
-    // 线程 0 清零全部 48 字节 CullStatsBuf 并填入场景总实例数 TotalInstances
+    // 线程 0 清零全部 64 字节 CullStatsBuf，填入 TotalInstances，并重置 Mesh Shader 间接任务命令
     if (MeshIdx == 0u)
     {
         RWByteAddressBuffer StatsBuf = gStorageBuffers[NonUniformResourceIndex(PC.StatsBufferBindlessId)];
         [unroll]
-        for (uint Offset = 0u; Offset < 48u; Offset += 4u)
+        for (uint Offset = 0u; Offset < 64u; Offset += 4u)
         {
             StatsBuf.Store(Offset, 0u);
         }
         StatsBuf.Store(STATS_TOTAL_INSTANCES_OFFSET, PC.InstanceCount);
+
+        if (PC.Phase1TaskCmdAddr != 0ULL)
+        {
+            vk::RawBufferStore<uint>(PC.Phase1TaskCmdAddr + 0ULL, 0u, 4);
+            vk::RawBufferStore<uint>(PC.Phase1TaskCmdAddr + 4ULL, 1u, 4);
+            vk::RawBufferStore<uint>(PC.Phase1TaskCmdAddr + 8ULL, 1u, 4);
+        }
+        if (PC.Phase2TaskCmdAddr != 0ULL)
+        {
+            vk::RawBufferStore<uint>(PC.Phase2TaskCmdAddr + 0ULL, 0u, 4);
+            vk::RawBufferStore<uint>(PC.Phase2TaskCmdAddr + 4ULL, 1u, 4);
+            vk::RawBufferStore<uint>(PC.Phase2TaskCmdAddr + 8ULL, 1u, 4);
+        }
     }
 
     if (MeshIdx >= PC.MeshCount)
@@ -74,12 +89,15 @@ void CSPrepareFrame(uint3 DispatchThreadID : SV_DispatchThreadID)
     const uint BaseInstanceSlot = vk::RawBufferLoad<uint>(MeshAddr + MESH_BASE_SLOT_OFFSET, 4);
 
     // 初始化 Phase 1 按 MeshId 索引的多实例命令条目 (InstanceCount = 0, FirstInstance = BaseInstanceSlot)
-    const uint64_t P1Addr = PC.Phase1MeshCmdAddr + uint64_t(MeshIdx) * INDIRECT_CMD_STRIDE_BYTES;
-    vk::RawBufferStore<uint>(P1Addr + 0ULL,  MeshHeader.x,     4); // IndexCount
-    vk::RawBufferStore<uint>(P1Addr + 4ULL,  0u,               4); // InstanceCount
-    vk::RawBufferStore<uint>(P1Addr + 8ULL,  MeshHeader.y,     4); // FirstIndex
-    vk::RawBufferStore<uint>(P1Addr + 12ULL, MeshHeader.z,     4); // VertexOffset
-    vk::RawBufferStore<uint>(P1Addr + 16ULL, BaseInstanceSlot, 4); // FirstInstance
+    if (PC.Phase1MeshCmdAddr != 0ULL)
+    {
+        const uint64_t P1Addr = PC.Phase1MeshCmdAddr + uint64_t(MeshIdx) * INDIRECT_CMD_STRIDE_BYTES;
+        vk::RawBufferStore<uint>(P1Addr + 0ULL,  MeshHeader.x,     4); // IndexCount
+        vk::RawBufferStore<uint>(P1Addr + 4ULL,  0u,               4); // InstanceCount
+        vk::RawBufferStore<uint>(P1Addr + 8ULL,  MeshHeader.y,     4); // FirstIndex
+        vk::RawBufferStore<uint>(P1Addr + 12ULL, MeshHeader.z,     4); // VertexOffset
+        vk::RawBufferStore<uint>(P1Addr + 16ULL, BaseInstanceSlot, 4); // FirstInstance
+    }
 
     // 开启 Two-Phase 遮挡剔除时同步初始化 Phase 2 命令条目
     if (PC.Phase2MeshCmdAddr != 0ULL)

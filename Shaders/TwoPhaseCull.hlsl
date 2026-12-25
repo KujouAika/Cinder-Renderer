@@ -19,9 +19,12 @@ static const uint VIS_STATE_DRAWN_PHASE1     = 1u;
 static const uint VIS_STATE_TEST_IN_PHASE2   = 2u;
 
 // 结构体字节步长 (与 C++ static_assert 严格一致)
-static const uint64_t MESH_INFO_STRIDE_BYTES    = 48ULL;
+static const uint64_t MESH_INFO_STRIDE_BYTES    = 64ULL;
 static const uint64_t MESH_BASE_SLOT_OFFSET     = 32ULL;
+static const uint64_t MESH_MESHLET_OFFSET       = 40ULL;
+static const uint64_t MESH_MESHLET_COUNT        = 44ULL;
 static const uint64_t INSTANCE_STRIDE_BYTES     = 176ULL;
+static const uint64_t TASK_WORK_STRIDE_BYTES    = 16ULL;
 static const uint     INDIRECT_CMD_STRIDE_BYTES = 20u;
 
 // FGpuFrameData 字节偏移 (严格 608 字节)
@@ -65,6 +68,9 @@ struct FTwoPhaseCullPushConstants
     uint HiZSamplerBindlessId;
     uint InstanceCount;
     uint CullFlags;
+    uint64_t TaskWorkBufferAddr;
+    uint TaskCmdBufBindlessId;
+    uint bEmitTaskWork;
 };
 
 [[vk::push_constant]] FTwoPhaseCullPushConstants PC;
@@ -213,6 +219,54 @@ void WaveCompactMeshBatched(bool bDraw, uint InstanceId, uint MeshId)
 }
 
 // =============================================================================
+// Wave 级 Task Work 发射器（用于 VK_EXT_mesh_shader 硬件管线）
+//   - 每个存活实例按 ceil(MeshletCount / 32) 发射 1..N 个 16B FTaskWorkItem
+//   - 每 Wave 仅执行 1 次全局原子加 TaskCmdBuf.GroupCountX
+// =============================================================================
+void WaveEmitTaskWork(bool bDraw, uint InstanceId, uint MeshId)
+{
+    uint MeshletOffset = 0u;
+    uint MeshletCount  = 0u;
+    uint GroupCount    = 0u;
+
+    if (bDraw)
+    {
+        const uint64_t MeshAddr = PC.MeshInfoBufferAddr + uint64_t(MeshId) * MESH_INFO_STRIDE_BYTES;
+        MeshletOffset = vk::RawBufferLoad<uint>(MeshAddr + MESH_MESHLET_OFFSET, 4);
+        MeshletCount  = vk::RawBufferLoad<uint>(MeshAddr + MESH_MESHLET_COUNT, 4);
+        GroupCount    = (MeshletCount + 31u) >> 5;
+    }
+
+    const uint WaveTotalGroups = WaveActiveSum(GroupCount);
+    if (WaveTotalGroups == 0u)
+    {
+        return;
+    }
+
+    const uint LaneGroupOffset = WavePrefixSum(GroupCount);
+    uint WaveBaseSlot = 0u;
+    if (WaveIsFirstLane())
+    {
+        gStorageBuffers[NonUniformResourceIndex(PC.TaskCmdBufBindlessId)].InterlockedAdd(
+            0u,
+            WaveTotalGroups,
+            WaveBaseSlot);
+    }
+    WaveBaseSlot = WaveReadLaneFirst(WaveBaseSlot);
+
+    if (bDraw)
+    {
+        for (uint GroupIdx = 0u; GroupIdx < GroupCount; ++GroupIdx)
+        {
+            const uint LocalBase = GroupIdx * 32u;
+            const uint Count = min(32u, MeshletCount - LocalBase);
+            const uint64_t DstAddr = PC.TaskWorkBufferAddr + uint64_t(WaveBaseSlot + LaneGroupOffset + GroupIdx) * TASK_WORK_STRIDE_BYTES;
+            vk::RawBufferStore<uint4>(DstAddr, uint4(InstanceId, MeshletOffset + LocalBase, Count, 0u), 16);
+        }
+    }
+}
+
+// =============================================================================
 // Phase 1 Compute Entry: 当前帧视锥剔除 + 上一帧 Hi-Z 时序重投影预测 + Mesh 合批压缩
 // =============================================================================
 [numthreads(64, 1, 1)]
@@ -342,8 +396,15 @@ void CSMainPhase1(uint3 DispatchThreadID : SV_DispatchThreadID)
             PrevVal);
     }
 
-    // Wave 标量化按 MeshId 合批流压缩
-    WaveCompactMeshBatched(bDrawPhase1, InstanceId, MeshId);
+    // 按当前渲染模式分派：Mesh Shader 发射 TaskWorkItem 或 Indirect 按 MeshId 合批压缩
+    if (PC.bEmitTaskWork != 0u)
+    {
+        WaveEmitTaskWork(bDrawPhase1, InstanceId, MeshId);
+    }
+    else
+    {
+        WaveCompactMeshBatched(bDrawPhase1, InstanceId, MeshId);
+    }
 }
 
 // =============================================================================
@@ -416,6 +477,13 @@ void CSMainPhase2(uint3 DispatchThreadID : SV_DispatchThreadID)
             PrevVal);
     }
 
-    // Wave 标量化按 MeshId 合批流压缩
-    WaveCompactMeshBatched(bDrawPhase2, InstanceId, MeshId);
+    // 按当前渲染模式分派：Mesh Shader 发射 TaskWorkItem 或 Indirect 按 MeshId 合批压缩
+    if (PC.bEmitTaskWork != 0u)
+    {
+        WaveEmitTaskWork(bDrawPhase2, InstanceId, MeshId);
+    }
+    else
+    {
+        WaveCompactMeshBatched(bDrawPhase2, InstanceId, MeshId);
+    }
 }

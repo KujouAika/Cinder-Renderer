@@ -1,13 +1,19 @@
 ﻿#include "Application/Window.h"
 #include <stdexcept>
 
-FWindow::FWindow(const std::string& InTitle, int InWidth, int InHeight)
+FWindow::FWindow(const std::string& InTitle, int InWidth, int InHeight, bool bInHidden)
     : Width(InWidth)
     , Height(InHeight)
     , bIsRunning(true)
+    , bIsHidden(bInHidden)
     , bFramebufferResized(false)
 {
     uint32_t Flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
+    if (bInHidden)
+    {
+        // 无头/定帧自动化模式使用隐藏窗口，避免测试与基准期间窗口闪烁和抢占桌面焦点
+        Flags |= SDL_WINDOW_HIDDEN;
+    }
 
     AppWindow = SDL_CreateWindow(
         InTitle.c_str(),
@@ -90,6 +96,11 @@ void FWindow::PollEvents()
     SDL_Event Event;
     while (SDL_PollEvent(&Event))
     {
+        if (EventCallback)
+        {
+            EventCallback(Event);
+        }
+
         if (Event.type == SDL_QUIT)
         {
             bIsRunning = false;

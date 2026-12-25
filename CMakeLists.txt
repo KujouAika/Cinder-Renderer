@@ -59,12 +59,14 @@ file(MAKE_DIRECTORY ${SHADER_OUTPUT_DIR})
 function(compile_shader SHADER_SOURCE PROFILE ENTRY_POINT OUTPUT_FILENAME)
     # 拼接完整输出路径
     set(FULL_OUTPUT_PATH "${SHADER_OUTPUT_DIR}/${OUTPUT_FILENAME}")
+    set(EXTRA_DXC_ARGS ${ARGN})
 
     add_custom_command(
         OUTPUT ${FULL_OUTPUT_PATH}
-        COMMAND ${DXC_EXECUTABLE} -T ${PROFILE} -E ${ENTRY_POINT} -spirv -fspv-target-env=vulkan1.3 -Fo ${FULL_OUTPUT_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE}
+        COMMAND ${DXC_EXECUTABLE} -T ${PROFILE} -E ${ENTRY_POINT} -spirv -fspv-target-env=vulkan1.3 ${EXTRA_DXC_ARGS} -Fo ${FULL_OUTPUT_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE}
         COMMAND ${SPIRV_VAL_EXECUTABLE} --target-env vulkan1.3 ${FULL_OUTPUT_PATH}
         MAIN_DEPENDENCY ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ShadowCommon.hlsli
         COMMENT "Compiling & Validating HLSL: ${SHADER_SOURCE} -> ${OUTPUT_FILENAME}"
     )
 
@@ -92,6 +94,19 @@ compile_shader("shaders/TwoPhaseCull.hlsl"      "cs_6_6" "CSMainPhase1"    "TwoP
 compile_shader("shaders/TwoPhaseCull.hlsl"      "cs_6_6" "CSMainPhase2"    "TwoPhaseCullPhase2.comp.spv")
 compile_shader("shaders/HiZDebug.hlsl"     "vs_6_6" "VSMain"       "HiZDebug.vert.spv")
 compile_shader("shaders/HiZDebug.hlsl"     "ps_6_6" "PSMain"       "HiZDebug.frag.spv")
+compile_shader("shaders/MeshletPbr.hlsl"   "as_6_6" "ASMain"       "MeshletPbr.task.spv" -fspv-extension=SPV_EXT_mesh_shader -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/MeshletPbr.hlsl"   "ms_6_6" "MSMain"       "MeshletPbr.mesh.spv" -fspv-extension=SPV_EXT_mesh_shader -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/MeshletPbr.hlsl"   "ps_6_6" "PSMain"       "MeshletPbr.frag.spv" -fspv-extension=SPV_EXT_mesh_shader -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/VisBufferWriteIndirect.hlsl" "vs_6_6" "VSMain" "VisBufferWriteIndirect.vert.spv")
+compile_shader("shaders/VisBufferWriteIndirect.hlsl" "ps_6_6" "PSMain" "VisBufferWriteIndirect.frag.spv")
+compile_shader("shaders/VisBufferWriteMeshlet.hlsl"  "ms_6_6" "MSMain" "VisBufferWriteMeshlet.mesh.spv" -fspv-extension=SPV_EXT_mesh_shader -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/VisBufferWriteMeshlet.hlsl"  "ps_6_6" "PSMain" "VisBufferWriteMeshlet.frag.spv" -fspv-extension=SPV_EXT_mesh_shader -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/VisBufferShade.hlsl"         "vs_6_6" "VSMain" "VisBufferShade.vert.spv")
+compile_shader("shaders/VisBufferShade.hlsl"         "ps_6_6" "PSMain" "VisBufferShade.frag.spv")
+compile_shader("shaders/ShadowCull.hlsl"             "cs_6_6" "CSPrepareShadow" "ShadowPrepare.comp.spv")
+compile_shader("shaders/ShadowCull.hlsl"             "cs_6_6" "CSCullShadow"    "ShadowCull.comp.spv")
+compile_shader("shaders/ShadowCull.hlsl"             "cs_6_6" "CSCompactShadow" "ShadowCompact.comp.spv")
+compile_shader("shaders/ShadowDepth.hlsl"            "vs_6_6" "VSMain"          "ShadowDepth.vert.spv")
 
 # Target 管理 Shader 任务
 add_custom_target(CompileShaders ALL DEPENDS ${ALL_GENERATED_SPV_FILES})
@@ -176,6 +191,8 @@ endif()
 add_library(CinderScene STATIC
     src/Scene/Camera.cpp
     src/Scene/Camera.h
+    src/Scene/CascadedShadowMap.cpp
+    src/Scene/CascadedShadowMap.h
     src/Scene/GeometryPool.cpp
     src/Scene/GeometryPool.h
     src/Scene/GpuScene.cpp
@@ -186,6 +203,8 @@ add_library(CinderScene STATIC
     src/Scene/Material.h
     src/Scene/Mesh.cpp
     src/Scene/Mesh.h
+    src/Scene/MeshletBuilder.cpp
+    src/Scene/MeshletBuilder.h
     src/Scene/SceneBuilder.cpp
     src/Scene/SceneBuilder.h
     src/Scene/TextureGenerator.cpp
@@ -198,12 +217,40 @@ if(NOT MSVC)
 endif()
 
 # ==============================================================================
-# 11. 主程序
+# 11. 第三方 Dear ImGui (v1.91.9b 离线内置 STATIC 库)
+# ==============================================================================
+add_library(CinderImGui STATIC
+    src/ThirdParty/ImGui/imgui.cpp
+    src/ThirdParty/ImGui/imgui_draw.cpp
+    src/ThirdParty/ImGui/imgui_tables.cpp
+    src/ThirdParty/ImGui/imgui_widgets.cpp
+    src/ThirdParty/ImGui/backends/imgui_impl_sdl2.cpp
+    src/ThirdParty/ImGui/backends/imgui_impl_vulkan.cpp
+)
+target_include_directories(CinderImGui SYSTEM PUBLIC
+    src/ThirdParty/ImGui
+    src/ThirdParty/ImGui/backends
+    "${VULKAN_SDK_PATH}/Include"
+)
+target_include_directories(CinderImGui SYSTEM PRIVATE
+    "${VULKAN_SDK_PATH}/Include/SDL2"
+)
+target_link_libraries(CinderImGui PRIVATE Vulkan::Vulkan)
+target_compile_definitions(CinderImGui PRIVATE NOMINMAX)
+if(MSVC)
+    target_compile_options(CinderImGui PRIVATE /W0)
+else()
+    target_compile_options(CinderImGui PRIVATE -w)
+endif()
+
+# ==============================================================================
+# 12. 主程序
 # ==============================================================================
 add_executable(${PROJECT_NAME}
     src/main.cpp
     src/Application/Application.cpp
     src/Application/Window.cpp
+    src/UI/DebugHud.cpp
 )
 add_dependencies(${PROJECT_NAME} CompileShaders)
 target_include_directories(${PROJECT_NAME} PRIVATE src)
@@ -211,6 +258,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     CinderScene
     CinderVulkanRHI
     CinderRHI
+    CinderImGui
     "${VULKAN_SDK_PATH}/Lib/SDL2.lib"
 )
 if(MSVC)

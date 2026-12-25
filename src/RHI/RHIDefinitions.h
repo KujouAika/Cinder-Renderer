@@ -34,6 +34,7 @@ enum class ERHIFormat : uint8_t
     B8G8R8A8_SRGB,
     R16G16B16A16_SFLOAT,
     R32_SFLOAT,
+    R32G32_UINT,
     D32_SFLOAT,
 };
 
@@ -122,6 +123,7 @@ enum class ERHIResourceState : uint8_t
     Present,
     IndirectArgument,
     IndirectAndTransferSrc,
+    TaskShaderUnorderedAccess,
     VertexBuffer,
     IndexBuffer,
 };
@@ -133,6 +135,8 @@ enum class ERHIShaderStage : uint32_t
     Vertex = 1 << 0,
     Fragment = 1 << 1,
     Compute = 1 << 2,
+    Task = 1 << 3,
+    Mesh = 1 << 4,
     AllGraphics = Vertex | Fragment,
     All = Vertex | Fragment | Compute,
 };
@@ -271,8 +275,13 @@ struct FRHIGraphicsPipelineDesc
 {
     std::string VertexShaderPath;
     std::string VertexEntryPoint = "VSMain";
+    std::string TaskShaderPath;
+    std::string TaskEntryPoint = "ASMain";
+    std::string MeshShaderPath;
+    std::string MeshEntryPoint = "MSMain";
     std::string FragmentShaderPath;
     std::string FragmentEntryPoint = "PSMain";
+    bool bUseMeshShader = false;
 
     std::vector<ERHIFormat> ColorAttachmentFormats;
     ERHIFormat DepthAttachmentFormat = ERHIFormat::Undefined;
@@ -283,6 +292,9 @@ struct FRHIGraphicsPipelineDesc
     bool bDepthTest = true;
     bool bDepthWrite = true;
     ERHICompareOp DepthCompareOp = ERHICompareOp::Less;
+    bool bDepthBiasEnable = false;
+    float DepthBiasConstantFactor = 0.0f;
+    float DepthBiasSlopeFactor = 0.0f;
     bool bBlendEnable = false;
 
     uint32_t PushConstantSize = 0;
@@ -339,6 +351,8 @@ struct FRHIColorAttachment
     ERHILoadOp LoadOp = ERHILoadOp::Clear;
     ERHIStoreOp StoreOp = ERHIStoreOp::Store;
     float ClearValue[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    uint32_t ClearUint[4] = { 0, 0, 0, 0 };
+    bool bUseUintClear = false;
 };
 
 struct FRHIDepthAttachment

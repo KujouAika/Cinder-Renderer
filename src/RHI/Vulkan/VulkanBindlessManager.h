@@ -27,8 +27,6 @@ public:
     static constexpr uint32_t MAX_BINDLESS_STORAGE_TEXTURES = 128;
     static constexpr uint32_t MAX_BINDLESS_STORAGE_BUFFERS = 128;
     static constexpr uint32_t BINDLESS_PUSH_CONSTANT_SIZE = 128;
-    static constexpr VkShaderStageFlags BINDLESS_PUSH_CONSTANT_STAGES =
-        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 
     FVulkanBindlessManager(
         FVulkanDevice& InDevice,
@@ -54,7 +52,7 @@ public:
 
     ERHIDescriptorMode GetMode() const { return Mode; }
     VkPipelineLayout GetPipelineLayout() const { return BindlessPipelineLayout; }
-    VkShaderStageFlags GetPushConstantStages() const { return BINDLESS_PUSH_CONSTANT_STAGES; }
+    VkShaderStageFlags GetPushConstantStages() const { return BindlessStageFlags; }
 
 private:
     static VkDeviceSize AlignUp(VkDeviceSize InValue, VkDeviceSize InAlignment);
@@ -74,6 +72,8 @@ private:
     VkDevice LogicalDevice = VK_NULL_HANDLE;
     ERHIDescriptorMode Mode = ERHIDescriptorMode::DescriptorSet;
     VkPhysicalDeviceDescriptorBufferPropertiesEXT DescBufferProps{};
+    VkShaderStageFlags BindlessStageFlags =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
     bool bIsInitialized = false;
 
     // 共享布局：Set 0 (Sampler), Set 1 (SampledImage), Set 2 (StorageImage), Set 3 (StorageBuffer)

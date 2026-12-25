@@ -64,9 +64,10 @@ public:
     virtual void UploadTextureData(FRHITexture* InTexture, const void* InData, uint64_t InDataSize, uint32_t InMipLevel = 0) override;
     virtual void UploadTextureWithMipmaps(FRHITexture* InTexture, const void* InMip0Data, uint64_t InMip0Size) override;
 
-    // Bindless 描述符管理接口
+    // Bindless 描述符与硬件特性查询接口
     virtual ERHIDescriptorMode GetDescriptorMode() const override { return ActiveDescriptorMode; }
     virtual bool SupportsDescriptorBuffer() const override { return bSupportsDescriptorBuffer; }
+    virtual bool SupportsMeshShader() const override { return bSupportsMeshShader; }
     virtual uint32_t RegisterBindlessSampler(FRHISampler* InSampler) override;
     virtual uint32_t RegisterBindlessTexture(FRHITextureView* InView) override;
     virtual void UpdateBindlessTexture(uint32_t InSlot, FRHITextureView* InView) override;
@@ -104,6 +105,9 @@ public:
     FVulkanSwapchain& GetVulkanSwapchain() const { check(Swapchain); return *Swapchain; }
     FVulkanQueue* GetGraphicsQueue() const { return GraphicsQueue.get(); }
     FVulkanQueue* GetComputeQueue() const { return ComputeQueue.get(); }
+    VkQueue GetGraphicsQueueHandle() const;
+    uint32_t GetGraphicsQueueFamilyIndex() const { return QueueIndices.GraphicsFamily.value(); }
+    const std::string& GetDeviceName() const { return DeviceName; }
 
     // Imageless Framebuffer 支持查询
     bool SupportsImagelessFramebuffer() const { return bSupportsImagelessFramebuffer; }
@@ -138,6 +142,13 @@ private:
     ERHIDescriptorMode ActiveDescriptorMode = ERHIDescriptorMode::DescriptorSet;
     bool bSupportsDescriptorBuffer = false;
     VkPhysicalDeviceDescriptorBufferPropertiesEXT DescriptorBufferProps{};
+    bool bSupportsMeshShader = false;
+#ifdef VK_EXT_mesh_shader
+    VkPhysicalDeviceMeshShaderPropertiesEXT MeshShaderProps{};
+    PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXTFn = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectEXT CmdDrawMeshTasksIndirectEXTFn = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectCountEXT CmdDrawMeshTasksIndirectCountEXTFn = nullptr;
+#endif
 
     VkInstance Instance = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT DebugMessenger = VK_NULL_HANDLE;
@@ -145,6 +156,7 @@ private:
     VkPhysicalDevice PhysicalDevice = VK_NULL_HANDLE;
     VkDevice LogicalDevice = VK_NULL_HANDLE;
     FQueueFamilyIndices QueueIndices;
+    std::string DeviceName;
     VmaAllocator Allocator = VK_NULL_HANDLE;
 
     std::unique_ptr<FVulkanBindlessManager> BindlessManager;

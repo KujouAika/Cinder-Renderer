@@ -62,24 +62,81 @@ void FGeometryPool::BuildGpuBuffers(FRHIDevice& InDevice)
         StagingVertices.data());
     InDevice.SetResourceName(MegaVertexBuffer.GetBuffer(), "MegaVertexBuffer");
 
-    // 2. 构建统一 Mega-Index Buffer
-    FRHIBufferDesc IndexDesc{};
-    IndexDesc.Size = static_cast<uint64_t>(StagingIndices.size()) * sizeof(uint32_t);
-    IndexDesc.Usage = ERHIBufferUsage::IndexBuffer | ERHIBufferUsage::TransferDst;
-    IndexDesc.MemoryUsage = ERHIMemoryUsage::GPUOnly;
-    MegaIndexBuffer = InDevice.CreateBuffer(IndexDesc, StagingIndices.data());
-    InDevice.SetResourceName(MegaIndexBuffer.get(), "MegaIndexBuffer");
+    // 2. 构建统一 Mega-Index Buffer（同时启用 StorageBuffer 与 BDA，供 VisBuffer 全屏材质重建直接拉取索引）
+    MegaIndexBuffer.Create(
+        InDevice,
+        StagingIndices.size(),
+        ERHIBufferUsage::IndexBuffer | ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress | ERHIBufferUsage::TransferDst,
+        ERHIMemoryUsage::GPUOnly,
+        StagingIndices.data());
+    InDevice.SetResourceName(MegaIndexBuffer.GetBuffer(), "MegaIndexBuffer");
+
+    // 3. 自动为每个网格构建硬件 Meshlet 聚类、包围球与背面法线圆锥，并上传 GPUOnly BDA 缓冲
+    std::vector<FGpuMeshlet> StagingMeshlets;
+    std::vector<uint32_t> StagingMeshletVertices;
+    std::vector<uint32_t> StagingMeshletTriangles;
+
+    for (size_t MeshIdx = 0; MeshIdx < Meshes.size(); ++MeshIdx)
+    {
+        FMeshEntry& Entry = Meshes[MeshIdx];
+        const uint32_t GlobalVertOffset = static_cast<uint32_t>(Entry.VertexOffset);
+        const FMeshletBuildResult BuildRes = FMeshletBuilder::BuildMeshlets(
+            StagingVertices.data() + GlobalVertOffset,
+            Entry.VertexCount,
+            StagingIndices.data() + Entry.FirstIndex,
+            Entry.IndexCount,
+            GlobalVertOffset,
+            StagingMeshlets,
+            StagingMeshletVertices,
+            StagingMeshletTriangles);
+        Entry.MeshletOffset = BuildRes.MeshletOffset;
+        Entry.MeshletCount = BuildRes.MeshletCount;
+    }
+
+    MeshletBuffer.Create(
+        InDevice,
+        StagingMeshlets.size(),
+        ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress | ERHIBufferUsage::TransferDst,
+        ERHIMemoryUsage::GPUOnly,
+        StagingMeshlets.data());
+    InDevice.SetResourceName(MeshletBuffer.GetBuffer(), "MeshletBuffer");
+
+    MeshletVertexBuffer.Create(
+        InDevice,
+        StagingMeshletVertices.size(),
+        ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress | ERHIBufferUsage::TransferDst,
+        ERHIMemoryUsage::GPUOnly,
+        StagingMeshletVertices.data());
+    InDevice.SetResourceName(MeshletVertexBuffer.GetBuffer(), "MeshletVertexBuffer");
+
+    MeshletTriangleBuffer.Create(
+        InDevice,
+        StagingMeshletTriangles.size(),
+        ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress | ERHIBufferUsage::TransferDst,
+        ERHIMemoryUsage::GPUOnly,
+        StagingMeshletTriangles.data());
+    InDevice.SetResourceName(MeshletTriangleBuffer.GetBuffer(), "MeshletTriangleBuffer");
 
     TotalVertexCount = static_cast<uint32_t>(StagingVertices.size());
     TotalIndexCount = static_cast<uint32_t>(StagingIndices.size());
+    TotalMeshletCount = static_cast<uint32_t>(StagingMeshlets.size());
 
-    std::cout << "Mega-Buffer 构建完成: 网格数=" << Meshes.size()
+    std::cout << "Mega-Buffer & Meshlet 构建完成: 网格数=" << Meshes.size()
               << ", 总顶点数=" << TotalVertexCount
               << " (" << (MegaVertexBuffer.GetByteSize() / 1024.0) << " KB)"
               << ", 总索引数=" << TotalIndexCount
-              << " (" << (IndexDesc.Size / 1024.0) << " KB)"
-              << ", VertexBDA=0x" << std::hex << MegaVertexBuffer.GetGpuPtr().GetRawAddress() << std::dec
+              << " (" << (MegaIndexBuffer.GetByteSize() / 1024.0) << " KB)"
+              << ", 总 Meshlet 数=" << TotalMeshletCount
+              << " (MeshletVerts=" << StagingMeshletVertices.size()
+              << ", MeshletTris=" << StagingMeshletTriangles.size() << ")"
               << std::endl;
+    for (size_t MeshIdx = 0; MeshIdx < Meshes.size(); ++MeshIdx)
+    {
+        std::cout << "  - Mesh[" << MeshIdx << "]: Verts=" << Meshes[MeshIdx].VertexCount
+                  << ", Tris=" << (Meshes[MeshIdx].IndexCount / 3U)
+                  << ", Meshlets=" << Meshes[MeshIdx].MeshletCount
+                  << " (Offset=" << Meshes[MeshIdx].MeshletOffset << ")" << std::endl;
+    }
 
     // 上传完成后释放 CPU 暂存副本
     StagingVertices.clear();
@@ -90,8 +147,12 @@ void FGeometryPool::BuildGpuBuffers(FRHIDevice& InDevice)
 
 void FGeometryPool::ReleaseGpuBuffers()
 {
+    MeshletTriangleBuffer.Reset();
+    MeshletVertexBuffer.Reset();
+    MeshletBuffer.Reset();
     MegaVertexBuffer.Reset();
-    MegaIndexBuffer.reset();
+    MegaIndexBuffer.Reset();
+    TotalMeshletCount = 0;
 }
 
 TGpuPtr<FVertex> FGeometryPool::GetVertexBufferPtr() const

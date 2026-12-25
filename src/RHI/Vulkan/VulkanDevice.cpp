@@ -232,7 +232,8 @@ void FVulkanDevice::Init()
         Instance,
         VK_NULL_HANDLE,
         BindlessManager.get(),
-        Profiler.get());
+        Profiler.get(),
+        bSupportsMeshShader);
 }
 
 void FVulkanDevice::Destroy()
@@ -464,7 +465,8 @@ void FVulkanDevice::PickPhysicalDevice()
 
     VkPhysicalDeviceProperties Props{};
     vkGetPhysicalDeviceProperties(PhysicalDevice, &Props);
-    std::cout << "已选择 GPU: " << Props.deviceName << std::endl;
+    DeviceName = Props.deviceName;
+    std::cout << "已选择 GPU: " << DeviceName << std::endl;
     std::cout << "  - Graphics Family: " << QueueIndices.GraphicsFamily.value() << std::endl;
     std::cout << "  - Present Family:  " << QueueIndices.PresentFamily.value() << std::endl;
     std::cout << "  - Compute Family:  " << QueueIndices.ComputeFamily.value() << std::endl;
@@ -481,32 +483,54 @@ void FVulkanDevice::PickPhysicalDevice()
 
 void FVulkanDevice::CreateLogicalDevice()
 {
-    // 0. 查询物理设备扩展列表，检测 VK_EXT_descriptor_buffer 支持情况
+    // 0. 查询物理设备扩展列表，检测 VK_EXT_descriptor_buffer 与 VK_EXT_mesh_shader 支持情况
     uint32_t ExtensionCount = 0;
     vkEnumerateDeviceExtensionProperties(PhysicalDevice, nullptr, &ExtensionCount, nullptr);
     std::vector<VkExtensionProperties> AvailableExtensions(ExtensionCount);
     vkEnumerateDeviceExtensionProperties(PhysicalDevice, nullptr, &ExtensionCount, AvailableExtensions.data());
 
     bool bHasDescriptorBufferExt = false;
+    bool bHasMeshShaderExt = false;
     for (const auto& Ext : AvailableExtensions)
     {
         if (std::strcmp(Ext.extensionName, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME) == 0)
         {
             bHasDescriptorBufferExt = true;
-            break;
         }
+#ifdef VK_EXT_mesh_shader
+        if (std::strcmp(Ext.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME) == 0)
+        {
+            bHasMeshShaderExt = true;
+        }
+#endif
     }
 
-    // 1. 先查询物理设备支持的全部 1.0 / 1.2 / 1.3 及 Descriptor Buffer 特性
+    // 1. 先查询物理设备支持的全部 1.0 / 1.2 / 1.3 及扩展特性
     VkPhysicalDeviceDescriptorBufferFeaturesEXT SupportedDescBufferFeatures{};
     ZeroVulkanStruct(SupportedDescBufferFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT);
 
-    VkPhysicalDeviceVulkan13Features SupportedVulkan13{};
-    ZeroVulkanStruct(SupportedVulkan13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+#ifdef VK_EXT_mesh_shader
+    VkPhysicalDeviceMeshShaderFeaturesEXT SupportedMeshShaderFeatures{};
+    ZeroVulkanStruct(SupportedMeshShaderFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT);
+#endif
+
+    void* SupportedFeatureTail = nullptr;
     if (bHasDescriptorBufferExt)
     {
-        SupportedVulkan13.pNext = &SupportedDescBufferFeatures;
+        SupportedDescBufferFeatures.pNext = SupportedFeatureTail;
+        SupportedFeatureTail = &SupportedDescBufferFeatures;
     }
+#ifdef VK_EXT_mesh_shader
+    if (bHasMeshShaderExt)
+    {
+        SupportedMeshShaderFeatures.pNext = SupportedFeatureTail;
+        SupportedFeatureTail = &SupportedMeshShaderFeatures;
+    }
+#endif
+
+    VkPhysicalDeviceVulkan13Features SupportedVulkan13{};
+    ZeroVulkanStruct(SupportedVulkan13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    SupportedVulkan13.pNext = SupportedFeatureTail;
 
     VkPhysicalDeviceVulkan12Features SupportedVulkan12{};
     ZeroVulkanStruct(SupportedVulkan12, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
@@ -518,13 +542,29 @@ void FVulkanDevice::CreateLogicalDevice()
 
     vkGetPhysicalDeviceFeatures2(PhysicalDevice, &SupportedFeatures2);
 
-    // 查询 Descriptor Buffer 属性
+    // 查询 Descriptor Buffer 与 Mesh Shader 物理设备属性
     ZeroVulkanStruct(DescriptorBufferProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT);
-    if (bHasDescriptorBufferExt)
+#ifdef VK_EXT_mesh_shader
+    ZeroVulkanStruct(MeshShaderProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT);
+#endif
+    if (bHasDescriptorBufferExt || bHasMeshShaderExt)
     {
+        void* SupportedPropsTail = nullptr;
+        if (bHasDescriptorBufferExt)
+        {
+            DescriptorBufferProps.pNext = SupportedPropsTail;
+            SupportedPropsTail = &DescriptorBufferProps;
+        }
+#ifdef VK_EXT_mesh_shader
+        if (bHasMeshShaderExt)
+        {
+            MeshShaderProps.pNext = SupportedPropsTail;
+            SupportedPropsTail = &MeshShaderProps;
+        }
+#endif
         VkPhysicalDeviceProperties2 SupportedProps2{};
         ZeroVulkanStruct(SupportedProps2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
-        SupportedProps2.pNext = &DescriptorBufferProps;
+        SupportedProps2.pNext = SupportedPropsTail;
         vkGetPhysicalDeviceProperties2(PhysicalDevice, &SupportedProps2);
     }
 
@@ -534,6 +574,15 @@ void FVulkanDevice::CreateLogicalDevice()
         (DescriptorBufferProps.maxSamplerDescriptorBufferBindings >= 1) &&
         (DescriptorBufferProps.maxResourceDescriptorBufferBindings >= 1) &&
         (DescriptorBufferProps.maxDescriptorBufferBindings >= 2);
+
+#ifdef VK_EXT_mesh_shader
+    bSupportsMeshShader =
+        bHasMeshShaderExt &&
+        (SupportedMeshShaderFeatures.taskShader == VK_TRUE) &&
+        (SupportedMeshShaderFeatures.meshShader == VK_TRUE);
+#else
+    bSupportsMeshShader = false;
+#endif
 
     if (RequestedDescriptorMode == ERHIDescriptorMode::DescriptorBuffer && bSupportsDescriptorBuffer)
     {
@@ -606,17 +655,37 @@ void FVulkanDevice::CreateLogicalDevice()
     VkPhysicalDeviceDescriptorBufferFeaturesEXT EnabledDescBufferFeatures{};
     ZeroVulkanStruct(EnabledDescBufferFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT);
 
-    VkPhysicalDeviceVulkan13Features EnabledVulkan13{};
-    ZeroVulkanStruct(EnabledVulkan13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
-    EnabledVulkan13.dynamicRendering = VK_TRUE;
-    EnabledVulkan13.synchronization2 = VK_TRUE;
+#ifdef VK_EXT_mesh_shader
+    VkPhysicalDeviceMeshShaderFeaturesEXT EnabledMeshShaderFeatures{};
+    ZeroVulkanStruct(EnabledMeshShaderFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT);
+#endif
 
+    void* EnabledExtraFeatureTail = nullptr;
     if (ActiveDescriptorMode == ERHIDescriptorMode::DescriptorBuffer)
     {
         EnabledExtensions.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
         EnabledDescBufferFeatures.descriptorBuffer = VK_TRUE;
-        EnabledVulkan13.pNext = &EnabledDescBufferFeatures;
+        EnabledDescBufferFeatures.pNext = EnabledExtraFeatureTail;
+        EnabledExtraFeatureTail = &EnabledDescBufferFeatures;
     }
+
+#ifdef VK_EXT_mesh_shader
+    if (bSupportsMeshShader)
+    {
+        EnabledExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        EnabledMeshShaderFeatures.taskShader = VK_TRUE;
+        EnabledMeshShaderFeatures.meshShader = VK_TRUE;
+        EnabledMeshShaderFeatures.pNext = EnabledExtraFeatureTail;
+        EnabledExtraFeatureTail = &EnabledMeshShaderFeatures;
+    }
+#endif
+
+    VkPhysicalDeviceVulkan13Features EnabledVulkan13{};
+    ZeroVulkanStruct(EnabledVulkan13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    EnabledVulkan13.dynamicRendering = VK_TRUE;
+    EnabledVulkan13.synchronization2 = VK_TRUE;
+    EnabledVulkan13.maintenance4 = SupportedVulkan13.maintenance4;
+    EnabledVulkan13.pNext = EnabledExtraFeatureTail;
 
     VkPhysicalDeviceVulkan12Features EnabledVulkan12{};
     ZeroVulkanStruct(EnabledVulkan12, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
@@ -665,8 +734,37 @@ void FVulkanDevice::CreateLogicalDevice()
             vkGetInstanceProcAddr(Instance, "vkSetDebugUtilsObjectNameEXT"));
     }
 
+#ifdef VK_EXT_mesh_shader
+    if (bSupportsMeshShader)
+    {
+        CmdDrawMeshTasksEXTFn = reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
+            vkGetDeviceProcAddr(LogicalDevice, "vkCmdDrawMeshTasksEXT"));
+        CmdDrawMeshTasksIndirectEXTFn = reinterpret_cast<PFN_vkCmdDrawMeshTasksIndirectEXT>(
+            vkGetDeviceProcAddr(LogicalDevice, "vkCmdDrawMeshTasksIndirectEXT"));
+        CmdDrawMeshTasksIndirectCountEXTFn = reinterpret_cast<PFN_vkCmdDrawMeshTasksIndirectCountEXT>(
+            vkGetDeviceProcAddr(LogicalDevice, "vkCmdDrawMeshTasksIndirectCountEXT"));
+
+        if (!CmdDrawMeshTasksEXTFn || !CmdDrawMeshTasksIndirectEXTFn)
+        {
+            std::cerr << "警告：无法加载 VK_EXT_mesh_shader 设备函数指针，将关闭硬件 Mesh Shader 支持！" << std::endl;
+            bSupportsMeshShader = false;
+        }
+        else
+        {
+            std::cout << "硬件 Mesh Shader (VK_EXT_mesh_shader) 已启用: "
+                      << "maxTaskWorkGroupTotalCount=" << MeshShaderProps.maxTaskWorkGroupTotalCount
+                      << ", maxTaskWorkGroupCountX=" << MeshShaderProps.maxTaskWorkGroupCount[0]
+                      << ", maxTaskInvocations=" << MeshShaderProps.maxTaskWorkGroupInvocations
+                      << ", maxMeshOutVerts=" << MeshShaderProps.maxMeshOutputVertices
+                      << ", maxMeshOutPrims=" << MeshShaderProps.maxMeshOutputPrimitives
+                      << std::endl;
+        }
+    }
+#endif
+
     std::cout << "逻辑设备创建成功 (Vulkan 1.3 Dynamic Rendering + Sync2 + BDA + Bindless"
               << (ActiveDescriptorMode == ERHIDescriptorMode::DescriptorBuffer ? " [VK_EXT_descriptor_buffer]" : " [DescriptorSet]")
+              << (bSupportsMeshShader ? " + [VK_EXT_mesh_shader]" : "")
               << ")" << std::endl;
 
     GraphicsQueue = std::make_unique<FVulkanQueue>(*this, QueueIndices.GraphicsFamily.value(), EVulkanQueueType::Graphics);
@@ -1127,6 +1225,11 @@ void FVulkanDevice::WaitUntilIdle()
 uint32_t FVulkanDevice::GetCurrentImageIndex() const
 {
     return CurrentImageIndex;
+}
+
+VkQueue FVulkanDevice::GetGraphicsQueueHandle() const
+{
+    return GraphicsQueue ? GraphicsQueue->GetHandle() : VK_NULL_HANDLE;
 }
 
 FSelectionResult FVulkanDevice::Select(VkInstance InInstance, VkSurfaceKHR InSurface)
@@ -1606,9 +1709,68 @@ std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateGraphicsPipeline(const FRHIGr
 {
     std::vector<VkPipelineShaderStageCreateInfo> ShaderStages;
     VkShaderModule VertexShaderModule = VK_NULL_HANDLE;
+    VkShaderModule TaskShaderModule = VK_NULL_HANDLE;
+    VkShaderModule MeshShaderModule = VK_NULL_HANDLE;
     VkShaderModule FragmentShaderModule = VK_NULL_HANDLE;
 
-    if (!InDesc.VertexShaderPath.empty())
+    auto DestroyTempShaderModules = [&]()
+    {
+        if (VertexShaderModule != VK_NULL_HANDLE)
+        {
+            vkDestroyShaderModule(LogicalDevice, VertexShaderModule, nullptr);
+            VertexShaderModule = VK_NULL_HANDLE;
+        }
+        if (TaskShaderModule != VK_NULL_HANDLE)
+        {
+            vkDestroyShaderModule(LogicalDevice, TaskShaderModule, nullptr);
+            TaskShaderModule = VK_NULL_HANDLE;
+        }
+        if (MeshShaderModule != VK_NULL_HANDLE)
+        {
+            vkDestroyShaderModule(LogicalDevice, MeshShaderModule, nullptr);
+            MeshShaderModule = VK_NULL_HANDLE;
+        }
+        if (FragmentShaderModule != VK_NULL_HANDLE)
+        {
+            vkDestroyShaderModule(LogicalDevice, FragmentShaderModule, nullptr);
+            FragmentShaderModule = VK_NULL_HANDLE;
+        }
+    };
+
+    if (InDesc.bUseMeshShader)
+    {
+#ifdef VK_EXT_mesh_shader
+        if (!bSupportsMeshShader)
+        {
+            throw std::runtime_error("错误：当前设备不支持 VK_EXT_mesh_shader，无法创建 Mesh Shader 管线: " + InDesc.DebugName);
+        }
+
+        if (!InDesc.TaskShaderPath.empty())
+        {
+            TaskShaderModule = CreateShaderModule(Utils::ReadSPV(InDesc.TaskShaderPath));
+            VkPipelineShaderStageCreateInfo TaskStage{};
+            ZeroVulkanStruct(TaskStage, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+            TaskStage.stage = VK_SHADER_STAGE_TASK_BIT_EXT;
+            TaskStage.module = TaskShaderModule;
+            TaskStage.pName = InDesc.TaskEntryPoint.c_str();
+            ShaderStages.push_back(TaskStage);
+        }
+
+        if (!InDesc.MeshShaderPath.empty())
+        {
+            MeshShaderModule = CreateShaderModule(Utils::ReadSPV(InDesc.MeshShaderPath));
+            VkPipelineShaderStageCreateInfo MeshStage{};
+            ZeroVulkanStruct(MeshStage, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+            MeshStage.stage = VK_SHADER_STAGE_MESH_BIT_EXT;
+            MeshStage.module = MeshShaderModule;
+            MeshStage.pName = InDesc.MeshEntryPoint.c_str();
+            ShaderStages.push_back(MeshStage);
+        }
+#else
+        throw std::runtime_error("错误：当前 SDK 未包含 VK_EXT_mesh_shader 定义！");
+#endif
+    }
+    else if (!InDesc.VertexShaderPath.empty())
     {
         VertexShaderModule = CreateShaderModule(Utils::ReadSPV(InDesc.VertexShaderPath));
         VkPipelineShaderStageCreateInfo VertexStage{};
@@ -1663,8 +1825,7 @@ std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateGraphicsPipeline(const FRHIGr
 
         if (vkCreatePipelineLayout(LogicalDevice, &LayoutInfo, nullptr, &Layout) != VK_SUCCESS)
         {
-            if (VertexShaderModule != VK_NULL_HANDLE) vkDestroyShaderModule(LogicalDevice, VertexShaderModule, nullptr);
-            if (FragmentShaderModule != VK_NULL_HANDLE) vkDestroyShaderModule(LogicalDevice, FragmentShaderModule, nullptr);
+            DestroyTempShaderModules();
             throw std::runtime_error("错误：创建图形管线布局失败！");
         }
         bOwnsLayout = true;
@@ -1691,7 +1852,10 @@ std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateGraphicsPipeline(const FRHIGr
     Rasterizer.lineWidth = 1.0f;
     Rasterizer.cullMode = ToVkCullMode(InDesc.CullMode);
     Rasterizer.frontFace = ToVkFrontFace(InDesc.FrontFace);
-    Rasterizer.depthBiasEnable = VK_FALSE;
+    Rasterizer.depthBiasEnable = InDesc.bDepthBiasEnable ? VK_TRUE : VK_FALSE;
+    Rasterizer.depthBiasConstantFactor = InDesc.DepthBiasConstantFactor;
+    Rasterizer.depthBiasClamp = 0.0f;
+    Rasterizer.depthBiasSlopeFactor = InDesc.DepthBiasSlopeFactor;
 
     VkPipelineMultisampleStateCreateInfo Multisampling{};
     ZeroVulkanStruct(Multisampling, VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
@@ -1764,8 +1928,9 @@ std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateGraphicsPipeline(const FRHIGr
     }
     PipelineInfo.stageCount = static_cast<uint32_t>(ShaderStages.size());
     PipelineInfo.pStages = ShaderStages.data();
-    PipelineInfo.pVertexInputState = &VertexInputInfo;
-    PipelineInfo.pInputAssemblyState = &InputAssembly;
+    // Vulkan VK_EXT_mesh_shader 规范要求：Mesh Shader 管线必须将顶点输入与图元装配状态设为 nullptr
+    PipelineInfo.pVertexInputState = InDesc.bUseMeshShader ? nullptr : &VertexInputInfo;
+    PipelineInfo.pInputAssemblyState = InDesc.bUseMeshShader ? nullptr : &InputAssembly;
     PipelineInfo.pViewportState = &ViewportState;
     PipelineInfo.pRasterizationState = &Rasterizer;
     PipelineInfo.pMultisampleState = &Multisampling;
@@ -1780,14 +1945,7 @@ std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateGraphicsPipeline(const FRHIGr
     VkPipeline PipelineHandle = VK_NULL_HANDLE;
     VkResult Result = vkCreateGraphicsPipelines(LogicalDevice, VK_NULL_HANDLE, 1, &PipelineInfo, nullptr, &PipelineHandle);
 
-    if (VertexShaderModule != VK_NULL_HANDLE)
-    {
-        vkDestroyShaderModule(LogicalDevice, VertexShaderModule, nullptr);
-    }
-    if (FragmentShaderModule != VK_NULL_HANDLE)
-    {
-        vkDestroyShaderModule(LogicalDevice, FragmentShaderModule, nullptr);
-    }
+    DestroyTempShaderModules();
 
     if (Result != VK_SUCCESS)
     {

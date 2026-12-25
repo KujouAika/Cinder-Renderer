@@ -5,7 +5,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows-lightgrey?style=flat&logo=windows)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-Modern **Vulkan 1.3+ GPU-Driven Renderer** built with C++20, featuring **Buffer Device Address (BDA)**, **Dual-Mode Bindless Descriptors (`VK_EXT_descriptor_buffer` + `descriptorIndexing`)**, **Reverse-Z Two-Phase Hi-Z Occlusion Culling**, **Synchronization2**, **Dynamic Rendering**, and **Zero-Stall GPU Timestamp Profiling**.
+Modern **Vulkan 1.3+ GPU-Driven Renderer** built with C++20, featuring **Buffer Device Address (BDA)**, **Dual-Mode Bindless Descriptors (`VK_EXT_descriptor_buffer` + `descriptorIndexing`)**, **Reverse-Z Two-Phase Hi-Z Occlusion Culling**, **Hardware `VK_EXT_mesh_shader` Task+Mesh Pipeline**, **64-Bit Visibility Buffer (`R32G32_UINT`) with Analytical Barycentric `SampleGrad` Shading**, **GPU-Driven 3-Cascade `2048²` CSM Soft Shadows**, **Dear ImGui (`v1.91.9b`) Vulkan 1.3 Dynamic Rendering HUD**, **Synchronization2**, and **Zero-Stall GPU Timestamp Profiling**.
 
 ---
 
@@ -22,8 +22,13 @@ Modern **Vulkan 1.3+ GPU-Driven Renderer** built with C++20, featuring **Buffer 
   - **GPU-Side Mesh-Batched Multi-Instance Compaction (`TwoPhaseCull.hlsl` + `MeshBatchHelpers.hlsl`)**: Wave-scalarized per-`MeshId` atomic batching compacts 10k–100k+ visible instances into **≤ 5 hardware-instanced draw calls** (`vkCmdDrawIndexedIndirectCount`, 100 B command buffer) with zero extra `VisibleInstanceIdBuffer` memory via prefix-sum `BaseInstanceSlot` partitioning.
   - **Fused Multi-Mip LDS Mid-Frame Hi-Z (`HiZBuild.hlsl::CSMainFused`)**: Dynamically detects `EvenMipSteps` (`0..4`) per resolution (`1280×720 → EvenMipSteps=4`, writing Mips `0..4` = 99.92% of pixels in 1 ping-pong LDS dispatch + 1 Sync2 barrier) with exact odd-dimension 3×3 conservative Reverse-Z `min` fallback for remaining coarse mips & odd resolutions (`801×601`).
   - **Phase 2 Disocclusion & GPU-Driven `vkCmdDispatchIndirect` Post-HiZ Skip**: Exact current-frame Hi-Z re-test + `LoadOp::Load` disocclusion draw (zero-frame popping); `CSCompactPhase2` autonomously writes `{0, 0, 0}` into `PostHiZDispatchBuffer` when `Phase2DrawnInstances == 0`, skipping Post-Frame Hi-Z with **0 GPU warps and 0 CPU readback**.
-- **Diagnostics & Profiling**:
+- **Next-Gen Phase X Pipeline (`VK_EXT_mesh_shader` + 64-Bit VisBuffer + 3-Cascade CSM)**:
+  - **Hardware Mesh Shaders (`MeshletBuilder` + `MeshletPbr.hlsl`)**: Greedy spatial-coherent meshlet clustering (`<= 64` verts / `<= 124` tris, 64 B `FGpuMeshlet` with conservative sphere + backface normal cone), GPU-driven `vkCmdDrawMeshTasksIndirectEXT` Task+Mesh execution with per-meshlet frustum, backface cone, and Phase 2 Hi-Z culling.
+  - **64-Bit Visibility Buffer (`VisBufferWriteIndirect.hlsl` / `VisBufferWriteMeshlet.hlsl` + `VisBufferShade.hlsl`)**: Compact `R32G32_UINT` visibility ID target supporting both Indirect and Mesh Shader geometry streams, paired with a single-pass fullscreen deferred material reconstruction shader using homogeneous clip-space analytical barycentrics and chain-rule screen-space derivatives (`SampleGrad`) for zero overdraw shading.
+  - **GPU-Driven 3-Cascade CSM (`CascadedShadowMap` + `ShadowCull.hlsl` / `ShadowDepth.hlsl` / `ShadowCommon.hlsli`)**: Three texel-snapped `2048×2048` `D32_SFLOAT` cascades with rotation-invariant bounding spheres, GPU-side Wave-scalarized mesh-batched culling (`<= 5` draws/cascade), normal-offset bias, and 9-tap IGN-rotated Vogel-Disk PCF soft shadows.
+- **Diagnostics, Profiling & Real-Time HUD**:
   - Zero-stall `FVulkanProfiler` (`vkCmdWriteTimestamp2`, per-pass steady-state ms telemetry).
+  - Vendored **Dear ImGui (`v1.91.9b`)** Vulkan 1.3 Dynamic Rendering Profiling & Control HUD (`FDebugHud`, `--hud` / `H`) with 90-frame plot, per-pass GPU bars, live culling/meshlet/CSM telemetry, and runtime feature toggles.
   - Full `vkSetDebugUtilsObjectNameEXT` resource labeling & `vkCmdBeginDebugUtilsLabelEXT` pass markers.
   - Self-contained RenderDoc In-Application API 1.x integration (`FRenderDocCapture`, `--renderdoc-capture` & `F12`).
 
@@ -66,6 +71,16 @@ Measured on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×720`, Release build, `V
 > **Key Stage 7 Optimization Wins**:
 > - Combined Hi-Z pyramid cost (`MidHiZ + PostHiZ`) dropped from `0.074–0.108 ms` (Stage 6, 22 dispatches) down to **`0.028–0.031 ms`** (**2.6×–3.8× faster**), flipping even 10k `overview` from `0.92×` overhead into a **`1.18×` net speedup**.
 > - At **100,000 instances**, Two-Phase Hi-Z renders `occluder` in **0.114 ms** (**14.95× faster**) and `street` in **0.139 ms** (**12.99× faster**) using only **3–5 hardware-instanced draw calls**.
+
+### Phase X Stack Highlights (10,000 Instances, `overview`, `1280×720`, Release, `VK_EXT_descriptor_buffer`)
+| Configuration | ShadowCSM (ms) | Phase1Draw (ms) | VisBufferShade (ms) | UiOverlay (ms) | FrameTotal (ms) | Meshlet Culled |
+|---|---:|---:|---:|---:|---:|---:|
+| `Indirect + Forward PBR` (CSM OFF) | — | 0.126 | — | — | **0.184** | — |
+| `MeshShader + Forward PBR` (CSM OFF) | — | 0.123 | — | — | **0.181** | 14.9% (3,252 / 21,792) |
+| `MeshShader + 64-Bit VisBuffer` (CSM OFF) | — | **0.075** | 0.065 | — | **0.198** | 14.9% (3,252 / 21,792) |
+| `MeshShader + 64-Bit VisBuffer + 3-Cascade CSM` | 0.286 | 0.077 | 0.094 | — | **0.820** | 14.9% (15 shadow draws) |
+| `Full Phase X Stack + ImGui HUD` (`--hud`) | 0.287 | 0.092 | 0.094 | **0.019** | **0.829–0.903** | 14.9% (`UiOverlay = 19 µs`) |
+| `High-Poly` (`--high-poly`) `MeshShader + VisBuffer + CSM` | 0.997 | **0.506** (vs 0.597 Indirect) | 0.096 | — | **1.662** | **27.6%** (12,820 / 46,501) |
 
 ---
 
@@ -113,13 +128,14 @@ Measured on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×720`, Release build, `V
 - [x] **Performance Polish**: Vulkan 1.3 `vkCmdWriteTimestamp2` GPU Profiler, `VK_EXT_debug_utils` object naming, Synchronization Validation verification, and real-GPU 10k/50k/100k benchmarks.
 
 ### Phase X: Next-Gen Others
-- [ ] **VisBuffer**: ID Buffer rendering & Material reconstruction.
+- [x] **VisBuffer**: 64-Bit Visibility Buffer (`R32G32_UINT`) & Analytical Barycentric `SampleGrad` Material Reconstruction.
 - [ ] **Optimization**: TaskGraph load balancing & LRU streaming.
-- [ ] **Mesh Shaders**: Hardware pipeline implementation.
+- [x] **Mesh Shaders**: Hardware `VK_EXT_mesh_shader` Task+Mesh Pipeline (64v/124t Meshlets, Backface Cone + Hi-Z Culling).
 - [ ] **DLSS 4**: Streamline SDK integration (SR + FG).
-- [ ] **Hybrid Shadows**: Blending CSM + SDF Shadows.
+- [x] **Cascaded Shadow Maps (CSM)**: GPU-Driven 3-Cascade `2048²` CSM + 9-Tap Rotated Vogel-Disk PCF.
+- [ ] **Hybrid Shadows**: SDF Shadows blending.
 - [x] **RenderDoc In-App API**: Self-contained RenderDoc 1.x integration (`--renderdoc-capture` & `F12`) with full resource labeling.
-- [ ] **Profiling UI**: **ImGui** real-time overlay & runtime feature toggles.
+- [x] **Profiling UI**: Real-Time Dear ImGui (`v1.91.9b`) Vulkan 1.3 Dynamic Rendering HUD & Runtime Toggles.
 - [ ] ~~**HDR**: 10-bit Output & Tone Mapping.~~
 - [ ] ~~**Asset Pipeline**: Custom binary mesh loader.~~
 - [ ] ~~**Visuals**: Disney PBR lighting & CSM with PCF & LUT based **Sky Atmosphere**.~~
@@ -157,27 +173,38 @@ cmake --build build-clang-release -j
 | Flag | Description |
 |---|---|
 | `--width <W>` / `--height <H>` | Initial window resolution (default `1280×720`) |
-| `--frames <N>` | Run `N` deterministic frames and exit (`0` = interactive mode) |
+| `--frames <N>` | Run `N` deterministic frames and exit (`0` = interactive mode; `> 0` runs hidden by default) |
 | `--instances <N>` | Scene instance count (default `10000`, benchmarked up to `100000`) |
 | `--camera <preset>` | Camera preset: `overview` \| `street` \| `occluder` \| `closeup` \| `side` |
+| `--pipeline <mode>` | Geometry pipeline: `indirect` (Mesh-Batched Indirect) \| `meshshader` (`VK_EXT_mesh_shader`) |
+| `--render-path <path>` | Shading path: `forward` (Bindless PBR) \| `visbuffer` (64-Bit Visibility Buffer) |
+| `--high-poly` | Use high-subdivision procedural meshes (Cube 4×4/face, Sphere 48×32, Torus 48×24, Cylinder 48) |
 | `--descriptor-mode=<mode>` | Bindless backend: `buffer` (`VK_EXT_descriptor_buffer`) \| `set` (`descriptorIndexing`) |
-| `--viz <mode>` | Debug visualization: `shaded` \| `phase` (Phase 1 vs Phase 2) \| `hiz` (Hi-Z depth heatmap) |
+| `--viz <mode>` | Debug visualization: `shaded` \| `phase` \| `hiz` \| `meshlets` \| `visbuffer` \| `cascades` |
 | `--hiz-mip <N>` | Hi-Z mip level to inspect in `--viz hiz` mode (default `0`) |
+| `--disable-shadows` | Disable GPU-driven 3-Cascade CSM soft shadows |
 | `--disable-frustum-cull` | Disable GPU frustum culling |
 | `--disable-occlusion-cull` | Disable Two-Phase Hi-Z occlusion culling (baseline comparison) |
 | `--disable-post-hiz-skip` | Force Post-Frame Hi-Z execution even when `Phase2Drawn == 0` |
+| `--disable-cone-cull` | Disable per-meshlet backface normal cone culling in Task Shader |
 | `--freeze-cull` | Freeze frustum culling planes at initial camera |
+| `--hud` / `--no-hud` | Explicitly enable/disable Dear ImGui HUD (default: ON in interactive mode, OFF in `--frames > 0`) |
+| `--headless` / `--show-window` | Control `SDL_WINDOW_HIDDEN` mode (`--frames > 0` defaults to hidden; `--show-window` forces visible) |
 | `--verify-frustum` | Cross-check GPU frustum culling counts against CPU reference |
 | `--test-disocclusion` | Stress-test Phase 2 zero-delay disocclusion (`occluder` -> `overview` snap) |
-| `--test-resize` | Stress-test dynamic `1280×720` -> `960×540` swapchain/depth/Hi-Z resize after frame 2 |
+| `--test-resize` | Stress-test dynamic `1280×720` -> `960×540` swapchain/depth/VisBuffer/Hi-Z/HUD resize after frame 2 |
 | `--validation-sync` | Enable Vulkan Synchronization Validation layer |
 | `--screenshot <path.png>` | Capture final swapchain frame to PNG |
 | `--renderdoc-capture` | Capture final frame via RenderDoc In-App API when launched under RenderDoc |
 
 ### Interactive Controls (`--frames 0`)
 * **`W / A / S / D` + `Q / E` + `LShift`**: Free-fly camera movement (hold `LShift` for fast speed)
-* **Right Mouse Drag**: Look around
-* **`1` / `2` / `3`**: Switch visualization mode (`Shaded` / `Phase 1 vs 2` / `Hi-Z Depth Pyramid`)
+* **Right Mouse Drag**: Look around (automatically suppressed while hovering/interacting with HUD)
+* **`1` / `2` / `3` / `4` / `5` / `6`**: Switch debug visualization (`Shaded` / `Phase 1 vs 2` / `Hi-Z` / `Meshlets` / `VisBuffer IDs` / `CSM Cascades`)
+* **`M`**: Toggle geometry pipeline (`Indirect` vs `VK_EXT_mesh_shader`)
+* **`V`**: Toggle shading path (`Forward PBR` vs `64-Bit VisBuffer`)
+* **`L`**: Toggle 3-Cascade CSM soft shadows
+* **`H`**: Toggle Dear ImGui Profiling & Control HUD
 * **`[` / `]`**: Step Hi-Z debug mip level down / up
 * **`F`**: Toggle frustum culling freeze
 * **`F12`**: Trigger RenderDoc frame capture (when attached)

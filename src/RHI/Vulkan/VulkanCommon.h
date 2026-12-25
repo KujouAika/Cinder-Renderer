@@ -39,6 +39,7 @@ namespace VulkanUtils
         case ERHIFormat::B8G8R8A8_SRGB:       return VK_FORMAT_B8G8R8A8_SRGB;
         case ERHIFormat::R16G16B16A16_SFLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
         case ERHIFormat::R32_SFLOAT:          return VK_FORMAT_R32_SFLOAT;
+        case ERHIFormat::R32G32_UINT:         return VK_FORMAT_R32G32_UINT;
         case ERHIFormat::D32_SFLOAT:          return VK_FORMAT_D32_SFLOAT;
         default:                              return VK_FORMAT_UNDEFINED;
         }
@@ -54,6 +55,7 @@ namespace VulkanUtils
         case VK_FORMAT_B8G8R8A8_SRGB:       return ERHIFormat::B8G8R8A8_SRGB;
         case VK_FORMAT_R16G16B16A16_SFLOAT: return ERHIFormat::R16G16B16A16_SFLOAT;
         case VK_FORMAT_R32_SFLOAT:          return ERHIFormat::R32_SFLOAT;
+        case VK_FORMAT_R32G32_UINT:         return ERHIFormat::R32G32_UINT;
         case VK_FORMAT_D32_SFLOAT:          return ERHIFormat::D32_SFLOAT;
         default:                            return ERHIFormat::Undefined;
         }
@@ -84,6 +86,16 @@ namespace VulkanUtils
         {
             Flags |= VK_SHADER_STAGE_COMPUTE_BIT;
         }
+#ifdef VK_EXT_mesh_shader
+        if (InStages & ERHIShaderStage::Task)
+        {
+            Flags |= VK_SHADER_STAGE_TASK_BIT_EXT;
+        }
+        if (InStages & ERHIShaderStage::Mesh)
+        {
+            Flags |= VK_SHADER_STAGE_MESH_BIT_EXT;
+        }
+#endif
         return Flags;
     }
 }

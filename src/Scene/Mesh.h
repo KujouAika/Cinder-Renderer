@@ -28,13 +28,15 @@ struct FMeshData
     std::vector<uint32_t> Indices;
 };
 
-// Mega-Buffer 中的单个网格索引与包围盒元数据
+// Mega-Buffer 中的单个网格索引、包围盒与 Meshlet 元数据
 struct FMeshEntry
 {
     uint32_t IndexCount = 0;
     uint32_t FirstIndex = 0;
     int32_t VertexOffset = 0;
     uint32_t VertexCount = 0;
+    uint32_t MeshletOffset = 0;
+    uint32_t MeshletCount = 0;
     glm::vec4 LocalBoundingSphere = glm::vec4(0.0f); // xyz = 局部球心, w = 半径
     glm::vec3 BoundsMin = glm::vec3(0.0f);
     glm::vec3 BoundsMax = glm::vec3(0.0f);
@@ -48,6 +50,7 @@ class FMeshGenerator
 {
 public:
     static FMeshData CreateCube(float InSize = 1.0f);
+    static FMeshData CreateSubdividedCube(float InSize = 1.0f, uint32_t InSubdiv = 4);
     static FMeshData CreateSphere(float InRadius = 0.5f, uint32_t InSlices = 24, uint32_t InStacks = 16);
     static FMeshData CreateTorus(float InMajorRadius = 0.45f, float InMinorRadius = 0.18f, uint32_t InMajorSegs = 28, uint32_t InMinorSegs = 16);
     static FMeshData CreateCylinder(float InRadius = 0.4f, float InHeight = 1.0f, uint32_t InSegs = 24);

@@ -1,0 +1,503 @@
+// =============================================================================
+// VisBufferShade.hlsl - Stage 9 (Phase X-B) 全屏延迟材质重建与精确解析重心梯度着色器
+//   - 全屏单三角形绘制 (SV_VertexID = 0..2)，严格保证每屏幕像素仅执行 1 次 PBR 求值（零 Overdraw 着色）
+//   - 统一支持 Indirect (bit 31 = 0, MegaIndexBuffer) 与 Mesh Shader (bit 31 = 1, MeshletTriangle/VertexBuffer)
+//   - 采用像素中心对齐齐次裁剪空间解析重心坐标 + 解析链式法则屏幕空间偏导 (dLambda/dx, dLambda/dy)
+//     驱动各向异性 Bindless SampleGrad 纹理采样，同时对跨近平面大三角形 (w <= 0) 与远距微三角形完全无奇点
+//   - 支持全部可视化模式: 0=Shaded, 1=Phase, 3=Meshlets, 4=VisBuffer (逐三角形 ID 彩色调试)
+// =============================================================================
+
+static const float PI = 3.14159265359;
+
+// 结构体字节步长（与 C++ static_assert 严格一致）
+static const uint64_t VERTEX_STRIDE_BYTES    = 48ULL;
+static const uint64_t INSTANCE_STRIDE_BYTES  = 176ULL;
+static const uint64_t MATERIAL_STRIDE_BYTES  = 64ULL;
+static const uint64_t MESH_INFO_STRIDE_BYTES = 64ULL;
+static const uint64_t MESHLET_STRIDE_BYTES   = 64ULL;
+
+// FGpuFrameData 字节偏移 (严格 608 字节)
+static const uint64_t FRAME_VIEWPROJ_OFFSET = 128ULL;
+static const uint64_t FRAME_CAMPOS_OFFSET   = 384ULL;
+static const uint64_t FRAME_SUNDIR_OFFSET   = 400ULL;
+static const uint64_t FRAME_SUNCOLOR_OFFSET = 416ULL;
+static const uint64_t FRAME_SKYCOLOR_OFFSET = 432ULL;
+static const uint64_t FRAME_GNDCOLOR_OFFSET = 448ULL;
+
+// FGpuInstanceData 字节偏移 (严格 176 字节)
+static const uint64_t INST_MODEL_OFFSET     = 0ULL;
+static const uint64_t INST_NORMAL_OFFSET    = 64ULL;
+static const uint64_t INST_TINT_OFFSET      = 144ULL;
+static const uint64_t INST_META_OFFSET      = 160ULL; // x=MeshId, y=MaterialId, z=Flags, w=Padding
+
+// FGpuMaterialData 字节偏移 (严格 64 字节)
+static const uint64_t MAT_BASECOLOR_OFFSET  = 0ULL;
+static const uint64_t MAT_EMISSIVE_OFFSET   = 16ULL;
+static const uint64_t MAT_TEXIDS_OFFSET     = 32ULL;
+static const uint64_t MAT_FACTORS_OFFSET    = 48ULL;
+
+// FGpuMeshlet 字节偏移 (严格 64 字节)
+static const uint64_t MESHLET_META_OFFSET   = 48ULL; // x=VertexOffset, y=TriangleOffset, z=VertexCount, w=TriangleCount
+
+// 全局 Bindless 描述符数组（Set 1 别名同时支持 float4 PBR 纹理与 R32G32_UINT VisBuffer 纹理）
+[[vk::binding(0, 0)]] SamplerState gSamplers[];
+[[vk::binding(0, 1)]] Texture2D<float4> gTextures[];
+[[vk::binding(0, 1)]] Texture2D<uint2> gUintTextures[];
+
+#include "ShadowCommon.hlsli"
+
+struct FVisBufferShadePushConstants
+{
+    uint64_t VertexBufferAddr;
+    uint64_t IndexBufferAddr;
+    uint64_t FrameDataAddr;
+    uint64_t InstanceBufferAddr;
+    uint64_t MaterialBufferAddr;
+    uint64_t MeshInfoBufferAddr;
+    uint64_t MeshletBufferAddr;
+    uint64_t MeshletVertexBufferAddr;
+    uint64_t MeshletTriangleBufferAddr;
+    uint VisBufferTexBindlessId;
+    uint VizMode;
+    uint ScreenWidth;
+    uint ScreenHeight;
+};
+
+[[vk::push_constant]] FVisBufferShadePushConstants PC;
+
+struct FVSOutput
+{
+    float4 Position : SV_POSITION;
+};
+
+FVSOutput VSMain(uint VertexID : SV_VertexID)
+{
+    FVSOutput Out;
+    const float2 UV = float2((VertexID << 1u) & 2u, VertexID & 2u);
+    Out.Position = float4(UV * 2.0 - 1.0, 0.0, 1.0);
+    return Out;
+}
+
+struct FMat4Cols
+{
+    float4 C0;
+    float4 C1;
+    float4 C2;
+    float4 C3;
+};
+
+FMat4Cols LoadMat4Cols(uint64_t MatrixAddr)
+{
+    FMat4Cols M;
+    M.C0 = vk::RawBufferLoad<float4>(MatrixAddr + 0ULL,  16);
+    M.C1 = vk::RawBufferLoad<float4>(MatrixAddr + 16ULL, 16);
+    M.C2 = vk::RawBufferLoad<float4>(MatrixAddr + 32ULL, 16);
+    M.C3 = vk::RawBufferLoad<float4>(MatrixAddr + 48ULL, 16);
+    return M;
+}
+
+float4 MulMat4(FMat4Cols M, float4 Vec)
+{
+    return M.C0 * Vec.x + M.C1 * Vec.y + M.C2 * Vec.z + M.C3 * Vec.w;
+}
+
+float3 MulMat3(float3 C0, float3 C1, float3 C2, float3 Vec)
+{
+    return C0 * Vec.x + C1 * Vec.y + C2 * Vec.z;
+}
+
+// =============================================================================
+// Cook-Torrance GGX PBR 辅助函数（与 BindlessPbr.hlsl / MeshletPbr.hlsl 严格一致）
+// =============================================================================
+float DistributionGGX(float NdotH, float Roughness)
+{
+    float A = Roughness * Roughness;
+    float A2 = A * A;
+    float Denom = (NdotH * NdotH) * (A2 - 1.0) + 1.0;
+    return A2 / max(PI * Denom * Denom, 1e-6);
+}
+
+float GeometrySchlickGGX(float NdotX, float Roughness)
+{
+    float R = Roughness + 1.0;
+    float K = (R * R) / 8.0;
+    return NdotX / max(NdotX * (1.0 - K) + K, 1e-6);
+}
+
+float GeometrySmith(float NdotV, float NdotL, float Roughness)
+{
+    return GeometrySchlickGGX(NdotV, Roughness) * GeometrySchlickGGX(NdotL, Roughness);
+}
+
+float3 FresnelSchlick(float CosTheta, float3 F0)
+{
+    return F0 + (1.0 - F0) * pow(saturate(1.0 - CosTheta), 5.0);
+}
+
+float3 EvaluateDirectionalLight(
+    float3 N,
+    float3 V,
+    float3 L,
+    float3 LightRadiance,
+    float3 Albedo,
+    float Metallic,
+    float Roughness,
+    float3 F0)
+{
+    float NdotL = saturate(dot(N, L));
+    if (NdotL <= 0.0)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float3 H = normalize(V + L);
+    float NdotV = max(dot(N, V), 1e-4);
+    float NdotH = saturate(dot(N, H));
+    float HdotV = saturate(dot(H, V));
+
+    float D = DistributionGGX(NdotH, Roughness);
+    float G = GeometrySmith(NdotV, NdotL, Roughness);
+    float3 F = FresnelSchlick(HdotV, F0);
+
+    float3 Specular = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    float3 Kd = (1.0 - F) * (1.0 - Metallic);
+    float3 Diffuse = Kd * Albedo / PI;
+
+    return (Diffuse + Specular) * LightRadiance * NdotL;
+}
+
+float3 ACESFilm(float3 X)
+{
+    const float A = 2.51;
+    const float B = 0.03;
+    const float C = 2.43;
+    const float D = 0.59;
+    const float E = 0.14;
+    return saturate((X * (A * X + B)) / (X * (C * X + D) + E));
+}
+
+float3 HashVividColor(uint KeyA, uint KeyB, float SaturationMix)
+{
+    uint Hash = (KeyA + 1u) * 747796405u + (KeyB + 1u) * 1664525u + 2891336453u;
+    Hash = ((Hash >> ((Hash >> 28u) + 4u)) ^ Hash) * 277803737u;
+    Hash = (Hash >> 22u) ^ Hash;
+
+    float3 BaseHue = float3(
+        float(Hash & 0xFFu) / 255.0,
+        float((Hash >> 8u) & 0xFFu) / 255.0,
+        float((Hash >> 16u) & 0xFFu) / 255.0);
+    float MaxComp = max(max(BaseHue.r, BaseHue.g), BaseHue.b);
+    float MinComp = min(min(BaseHue.r, BaseHue.g), BaseHue.b);
+    float3 Vivid = (MaxComp - MinComp > 0.05) ? ((BaseHue - MinComp) / (MaxComp - MinComp)) : float3(0.95, 0.55, 0.25);
+    return lerp(float3(0.22, 0.22, 0.22), Vivid, SaturationMix);
+}
+
+// =============================================================================
+// Pixel Shader: 读取 64-Bit VisBuffer -> 重建三角形 -> 解析重心与导数 -> SampleGrad Bindless PBR
+// =============================================================================
+float4 PSMain(FVSOutput Input) : SV_TARGET
+{
+    const int2 PixelCoord = int2(Input.Position.xy);
+    const uint2 VisSample = gUintTextures[NonUniformResourceIndex(PC.VisBufferTexBindlessId)].Load(int3(PixelCoord, 0));
+
+    // 1. 天空/远平面背景（与 Forward PBR 清屏颜色严格一致）
+    if (VisSample.x == 0u)
+    {
+        return float4(0.08, 0.14, 0.26, 1.0);
+    }
+
+    // 2. 解包 Phase 位、InstanceId 与三角形引用（统一支持 Indirect 与 Mesh Shader）
+    const bool bIsPhase2  = (VisSample.x & 0x80000000u) != 0u;
+    const uint InstanceId = (VisSample.x & 0x7FFFFFFFu) - 1u;
+    const bool bIsMeshlet = (VisSample.y & 0x80000000u) != 0u;
+
+    const uint64_t InstAddr = PC.InstanceBufferAddr + uint64_t(InstanceId) * INSTANCE_STRIDE_BYTES;
+    const uint4 InstMeta    = vk::RawBufferLoad<uint4>(InstAddr + INST_META_OFFSET, 16);
+    const uint MeshId       = InstMeta.x;
+    const uint MaterialId   = InstMeta.y;
+
+    uint VIdx0 = 0u;
+    uint VIdx1 = 0u;
+    uint VIdx2 = 0u;
+    uint MeshletId   = 0u;
+    uint LocalTriIdx = 0u;
+    uint PrimId      = 0u;
+
+    if (bIsMeshlet)
+    {
+        MeshletId   = (VisSample.y >> 8u) & 0x7FFFFFu;
+        LocalTriIdx = VisSample.y & 0xFFu;
+
+        const uint64_t MeshletAddr = PC.MeshletBufferAddr + uint64_t(MeshletId) * MESHLET_STRIDE_BYTES;
+        const uint4 MeshletMeta = vk::RawBufferLoad<uint4>(MeshletAddr + MESHLET_META_OFFSET, 16);
+        const uint VertexOffset   = MeshletMeta.x;
+        const uint TriangleOffset = MeshletMeta.y;
+
+        const uint PackedTri = vk::RawBufferLoad<uint>(
+            PC.MeshletTriangleBufferAddr + uint64_t(TriangleOffset + LocalTriIdx) * 4ULL,
+            4);
+        const uint Local0 = PackedTri & 0xFFu;
+        const uint Local1 = (PackedTri >> 8u) & 0xFFu;
+        const uint Local2 = (PackedTri >> 16u) & 0xFFu;
+
+        VIdx0 = vk::RawBufferLoad<uint>(PC.MeshletVertexBufferAddr + uint64_t(VertexOffset + Local0) * 4ULL, 4);
+        VIdx1 = vk::RawBufferLoad<uint>(PC.MeshletVertexBufferAddr + uint64_t(VertexOffset + Local1) * 4ULL, 4);
+        VIdx2 = vk::RawBufferLoad<uint>(PC.MeshletVertexBufferAddr + uint64_t(VertexOffset + Local2) * 4ULL, 4);
+    }
+    else
+    {
+        PrimId = VisSample.y & 0x7FFFFFFFu;
+
+        const uint64_t MeshInfoAddr = PC.MeshInfoBufferAddr + uint64_t(MeshId) * MESH_INFO_STRIDE_BYTES;
+        const uint4 MeshHeader = vk::RawBufferLoad<uint4>(MeshInfoAddr + 0ULL, 16);
+        const uint FirstIndex  = MeshHeader.y;
+        const int VertexOffset = asint(MeshHeader.z);
+
+        const uint BaseIndex = FirstIndex + PrimId * 3u;
+        const uint RawIdx0 = vk::RawBufferLoad<uint>(PC.IndexBufferAddr + uint64_t(BaseIndex + 0u) * 4ULL, 4);
+        const uint RawIdx1 = vk::RawBufferLoad<uint>(PC.IndexBufferAddr + uint64_t(BaseIndex + 1u) * 4ULL, 4);
+        const uint RawIdx2 = vk::RawBufferLoad<uint>(PC.IndexBufferAddr + uint64_t(BaseIndex + 2u) * 4ULL, 4);
+
+        VIdx0 = uint(int(RawIdx0) + VertexOffset);
+        VIdx1 = uint(int(RawIdx1) + VertexOffset);
+        VIdx2 = uint(int(RawIdx2) + VertexOffset);
+    }
+
+    // 3. 通过 BDA 加载三角形全部 3 个顶点及变换矩阵
+    const uint64_t VAddr0 = PC.VertexBufferAddr + uint64_t(VIdx0) * VERTEX_STRIDE_BYTES;
+    const uint64_t VAddr1 = PC.VertexBufferAddr + uint64_t(VIdx1) * VERTEX_STRIDE_BYTES;
+    const uint64_t VAddr2 = PC.VertexBufferAddr + uint64_t(VIdx2) * VERTEX_STRIDE_BYTES;
+
+    const float4 PosU0    = vk::RawBufferLoad<float4>(VAddr0 + 0ULL,  16);
+    const float4 NormV0   = vk::RawBufferLoad<float4>(VAddr0 + 16ULL, 16);
+    const float4 Tangent0 = vk::RawBufferLoad<float4>(VAddr0 + 32ULL, 16);
+
+    const float4 PosU1    = vk::RawBufferLoad<float4>(VAddr1 + 0ULL,  16);
+    const float4 NormV1   = vk::RawBufferLoad<float4>(VAddr1 + 16ULL, 16);
+    const float4 Tangent1 = vk::RawBufferLoad<float4>(VAddr1 + 32ULL, 16);
+
+    const float4 PosU2    = vk::RawBufferLoad<float4>(VAddr2 + 0ULL,  16);
+    const float4 NormV2   = vk::RawBufferLoad<float4>(VAddr2 + 16ULL, 16);
+    const float4 Tangent2 = vk::RawBufferLoad<float4>(VAddr2 + 32ULL, 16);
+
+    const FMat4Cols ModelMat    = LoadMat4Cols(InstAddr + INST_MODEL_OFFSET);
+    const FMat4Cols ViewProjMat = LoadMat4Cols(PC.FrameDataAddr + FRAME_VIEWPROJ_OFFSET);
+    const float3 NormCol0 = vk::RawBufferLoad<float4>(InstAddr + INST_NORMAL_OFFSET + 0ULL,  16).xyz;
+    const float3 NormCol1 = vk::RawBufferLoad<float4>(InstAddr + INST_NORMAL_OFFSET + 16ULL, 16).xyz;
+    const float3 NormCol2 = vk::RawBufferLoad<float4>(InstAddr + INST_NORMAL_OFFSET + 32ULL, 16).xyz;
+
+    const float4 WorldPos0 = MulMat4(ModelMat, float4(PosU0.xyz, 1.0));
+    const float4 WorldPos1 = MulMat4(ModelMat, float4(PosU1.xyz, 1.0));
+    const float4 WorldPos2 = MulMat4(ModelMat, float4(PosU2.xyz, 1.0));
+
+    const float4 C0 = MulMat4(ViewProjMat, WorldPos0);
+    const float4 C1 = MulMat4(ViewProjMat, WorldPos1);
+    const float4 C2 = MulMat4(ViewProjMat, WorldPos2);
+
+    // 4. 精确解析透视校正重心坐标 (Lambda) 与屏幕空间偏导数 (dLambda/dx, dLambda/dy)
+    //    像素中心对齐齐次坐标 (E_i = C_i.xy - pNDC * C_i.w)：
+    //      - 消除远距离微小三角形的大数相减精度损失
+    //      - 全程无 1/C.w 奇点，对跨越相机近平面的超大三角形 (如 180m 地面) 依然 100% 精确
+    const float2 InvScreen = float2(1.0 / float(max(PC.ScreenWidth, 1u)), 1.0 / float(max(PC.ScreenHeight, 1u)));
+    const float2 pNDC = Input.Position.xy * InvScreen * 2.0 - 1.0;
+
+    const float2 E0 = C0.xy - pNDC * C0.w;
+    const float2 E1 = C1.xy - pNDC * C1.w;
+    const float2 E2 = C2.xy - pNDC * C2.w;
+
+    const float3 u = float3(
+        E1.x * E2.y - E1.y * E2.x,
+        E2.x * E0.y - E2.y * E0.x,
+        E0.x * E1.y - E0.y * E1.x);
+
+    const float3 du_dNdcX = float3(
+        E1.y * C2.w - C1.w * E2.y,
+        E2.y * C0.w - C2.w * E0.y,
+        E0.y * C1.w - C0.w * E1.y);
+
+    const float3 du_dNdcY = float3(
+        C1.w * E2.x - E1.x * C2.w,
+        C2.w * E0.x - E2.x * C0.w,
+        C0.w * E1.x - E0.x * C1.w);
+
+    const float SumU = u.x + u.y + u.z;
+    const float InvSumU = (abs(SumU) > 1e-20) ? (1.0 / SumU) : 0.0;
+    const float3 Lambda = u * InvSumU;
+
+    const float3 du_dx = du_dNdcX * (2.0 * InvScreen.x);
+    const float3 du_dy = du_dNdcY * (2.0 * InvScreen.y);
+
+    const float3 dLambda_dx = (du_dx - Lambda * (du_dx.x + du_dx.y + du_dx.z)) * InvSumU;
+    const float3 dLambda_dy = (du_dy - Lambda * (du_dy.x + du_dy.y + du_dy.z)) * InvSumU;
+
+    // 5. 逐顶点归一化后再重心插值（与光栅化管线 VSMain -> 插值器严格一致）
+    const float3 WorldNorm0 = normalize(MulMat3(NormCol0, NormCol1, NormCol2, NormV0.xyz));
+    const float3 WorldNorm1 = normalize(MulMat3(NormCol0, NormCol1, NormCol2, NormV1.xyz));
+    const float3 WorldNorm2 = normalize(MulMat3(NormCol0, NormCol1, NormCol2, NormV2.xyz));
+
+    const float3 InterpWorldNorm = WorldNorm0 * Lambda.x + WorldNorm1 * Lambda.y + WorldNorm2 * Lambda.z;
+
+    // 5a. Meshlet 聚类可视化 (--viz meshlets)
+    if (PC.VizMode == 3u)
+    {
+        const uint ClusterKey = bIsMeshlet ? MeshletId : InstanceId;
+        const float3 ClusterColor = HashVividColor(ClusterKey, InstanceId, 0.80);
+
+        const float3 GeoN = normalize(InterpWorldNorm);
+        const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET, 16);
+        const float3 SunL = normalize(SunDirIntensity.xyz);
+        const float NdotL = saturate(dot(GeoN, SunL));
+        const float Hemi = GeoN.y * 0.5 + 0.5;
+        const float Shade = 0.30 + 0.20 * Hemi + 0.70 * NdotL;
+
+        return float4(ACESFilm(ClusterColor * Shade * 1.35), 1.0);
+    }
+
+    // 5b. 64-Bit Visibility Buffer 逐三角形 ID 可视化 (--viz visbuffer 或按 5 键)
+    if (PC.VizMode == 4u)
+    {
+        const uint TriKey = bIsMeshlet ? ((MeshletId << 8u) | LocalTriIdx) : PrimId;
+        const float3 TriColor = HashVividColor(TriKey, InstanceId * 37u + MeshId, 0.86);
+
+        const float3 GeoN = normalize(InterpWorldNorm);
+        const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET, 16);
+        const float3 SunL = normalize(SunDirIntensity.xyz);
+        const float NdotL = saturate(dot(GeoN, SunL));
+        const float Hemi = GeoN.y * 0.5 + 0.5;
+        const float Shade = 0.28 + 0.22 * Hemi + 0.72 * NdotL;
+
+        return float4(ACESFilm(TriColor * Shade * 1.35), 1.0);
+    }
+
+    // 6. 重建世界坐标、切线与 UV，并解析求得屏幕空间 UV 梯度 (dUV_dx, dUV_dy)
+    const float3 InterpWorldPos = WorldPos0.xyz * Lambda.x + WorldPos1.xyz * Lambda.y + WorldPos2.xyz * Lambda.z;
+
+    const float3 WorldTan0 = normalize(MulMat3(ModelMat.C0.xyz, ModelMat.C1.xyz, ModelMat.C2.xyz, Tangent0.xyz));
+    const float3 WorldTan1 = normalize(MulMat3(ModelMat.C0.xyz, ModelMat.C1.xyz, ModelMat.C2.xyz, Tangent1.xyz));
+    const float3 WorldTan2 = normalize(MulMat3(ModelMat.C0.xyz, ModelMat.C1.xyz, ModelMat.C2.xyz, Tangent2.xyz));
+    const float3 InterpWorldTan = WorldTan0 * Lambda.x + WorldTan1 * Lambda.y + WorldTan2 * Lambda.z;
+    const float  InterpTanSign  = Tangent0.w * Lambda.x + Tangent1.w * Lambda.y + Tangent2.w * Lambda.z;
+
+    const float2 UV0 = float2(PosU0.w, NormV0.w);
+    const float2 UV1 = float2(PosU1.w, NormV1.w);
+    const float2 UV2 = float2(PosU2.w, NormV2.w);
+
+    const float2 InterpUV = UV0 * Lambda.x + UV1 * Lambda.y + UV2 * Lambda.z;
+    const float2 dUV_dx   = UV0 * dLambda_dx.x + UV1 * dLambda_dx.y + UV2 * dLambda_dx.z;
+    const float2 dUV_dy   = UV0 * dLambda_dy.x + UV1 * dLambda_dy.y + UV2 * dLambda_dy.z;
+
+    // 7. 加载材质与帧光照参数，使用解析梯度 SampleGrad 采样 Bindless Albedo / Normal / ORM
+    const float4 ColorTint = vk::RawBufferLoad<float4>(InstAddr + INST_TINT_OFFSET, 16);
+
+    const uint64_t MatAddr = PC.MaterialBufferAddr + uint64_t(MaterialId) * MATERIAL_STRIDE_BYTES;
+    const float4 BaseColorFactor    = vk::RawBufferLoad<float4>(MatAddr + MAT_BASECOLOR_OFFSET, 16);
+    const float4 EmissiveAndUvScale = vk::RawBufferLoad<float4>(MatAddr + MAT_EMISSIVE_OFFSET,  16);
+    const uint4 TexAndSamplerIds    = vk::RawBufferLoad<uint4>(MatAddr + MAT_TEXIDS_OFFSET,     16);
+    const float4 MatFactors         = vk::RawBufferLoad<float4>(MatAddr + MAT_FACTORS_OFFSET,   16);
+
+    const float4 CamPosTime      = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_CAMPOS_OFFSET,   16);
+    const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET,   16);
+    const float4 SunColorAmbient = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNCOLOR_OFFSET, 16);
+    const float4 SkyColor        = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SKYCOLOR_OFFSET, 16);
+    const float4 GroundColor     = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_GNDCOLOR_OFFSET, 16);
+
+    const uint AlbedoTexId = TexAndSamplerIds.x;
+    const uint NormalTexId = TexAndSamplerIds.y;
+    const uint OrmTexId    = TexAndSamplerIds.z;
+    const uint SamplerId   = TexAndSamplerIds.w;
+
+    const float UvScaleFactor = EmissiveAndUvScale.w * max(ColorTint.a, 0.001);
+    const float2 SampleUV     = InterpUV * UvScaleFactor;
+    const float2 dSampleUV_dx = dUV_dx * UvScaleFactor;
+    const float2 dSampleUV_dy = dUV_dy * UvScaleFactor;
+
+    SamplerState BindlessSampler = gSamplers[NonUniformResourceIndex(SamplerId)];
+    const float4 AlbedoSample = gTextures[NonUniformResourceIndex(AlbedoTexId)].SampleGrad(BindlessSampler, SampleUV, dSampleUV_dx, dSampleUV_dy);
+    const float3 NormalSample = gTextures[NonUniformResourceIndex(NormalTexId)].SampleGrad(BindlessSampler, SampleUV, dSampleUV_dx, dSampleUV_dy).xyz;
+    const float3 OrmSample    = gTextures[NonUniformResourceIndex(OrmTexId)].SampleGrad(BindlessSampler, SampleUV, dSampleUV_dx, dSampleUV_dy).rgb;
+
+    // 8. 重建正交 TBN 基底并解码切线空间法线
+    const float3 GeoN = normalize(InterpWorldNorm);
+    float3 T = InterpWorldTan - dot(InterpWorldTan, GeoN) * GeoN;
+    const float TLen = length(T);
+    T = (TLen > 1e-5) ? (T / TLen) : normalize(abs(GeoN.y) < 0.99 ? cross(float3(0.0, 1.0, 0.0), GeoN) : cross(float3(1.0, 0.0, 0.0), GeoN));
+    const float3 B = cross(GeoN, T) * InterpTanSign;
+
+    float3 NormalTS = NormalSample * 2.0 - 1.0;
+    NormalTS.xy *= MatFactors.z;
+    NormalTS = normalize(NormalTS);
+    const float3 N = normalize(T * NormalTS.x + B * NormalTS.y + GeoN * NormalTS.z);
+
+    // 9. Cook-Torrance GGX PBR + 大气雾化 + ACES（与 BindlessPbr.hlsl 完全一致）
+    const float3 Albedo = AlbedoSample.rgb * BaseColorFactor.rgb * ColorTint.rgb;
+    const float AO = saturate(OrmSample.r);
+    const float Roughness = clamp(OrmSample.g * MatFactors.y, 0.06, 1.0);
+    const float Metallic = saturate(OrmSample.b * MatFactors.x);
+    const float3 Emissive = EmissiveAndUvScale.xyz;
+
+    const float3 ViewVec = CamPosTime.xyz - InterpWorldPos;
+    const float ViewDist = length(ViewVec);
+    const float3 V = ViewVec / max(ViewDist, 1e-4);
+
+    const float3 F0 = lerp(float3(0.04, 0.04, 0.04), Albedo, Metallic);
+
+    const float3 SunL = normalize(SunDirIntensity.xyz);
+    const float3 SunRadiance = SunColorAmbient.rgb * SunDirIntensity.w;
+    uint CascadeIdx = 3u;
+    const float ShadowFactor = EvaluateCascadedShadow(
+        PC.FrameDataAddr,
+        InterpWorldPos,
+        GeoN,
+        SunL,
+        Input.Position.xy,
+        CascadeIdx);
+    float3 DirectLight = EvaluateDirectionalLight(N, V, SunL, SunRadiance, Albedo, Metallic, Roughness, F0) * ShadowFactor;
+
+    const float3 FillL = normalize(float3(-SunL.x, 0.38, -SunL.z));
+    const float3 FillRadiance = SkyColor.rgb * 0.70;
+    DirectLight += EvaluateDirectionalLight(N, V, FillL, FillRadiance, Albedo, Metallic, Roughness, F0);
+
+    const float HemiFactor = N.y * 0.5 + 0.5;
+    const float3 AmbientDiff = lerp(GroundColor.rgb, SkyColor.rgb, HemiFactor) * Albedo * (1.0 - Metallic) * SunColorAmbient.a * AO;
+
+    const float3 R = reflect(-V, N);
+    const float ReflHemi = saturate(R.y * 0.5 + 0.5);
+    float3 EnvReflect = lerp(GroundColor.rgb * 0.7, SkyColor.rgb * 1.45, ReflHemi);
+    const float SunReflect = pow(saturate(dot(R, SunL)), lerp(72.0, 5.0, Roughness));
+    EnvReflect += SunColorAmbient.rgb * SunReflect * (1.0 - Roughness) * 1.35;
+
+    const float NdotV = saturate(dot(N, V));
+    const float3 EnvFresnel = F0 + (max(float3(1.0 - Roughness, 1.0 - Roughness, 1.0 - Roughness), F0) - F0) * pow(1.0 - NdotV, 5.0);
+    const float SpecAO = saturate(pow(NdotV + AO, exp2(-16.0 * Roughness - 1.0)) - 1.0 + AO);
+    const float3 AmbientSpec = EnvReflect * EnvFresnel * (1.0 - Roughness * 0.52) * SunColorAmbient.a * SpecAO;
+
+    float3 LinearColor = DirectLight + AmbientDiff + AmbientSpec + Emissive;
+
+    const float FogFactor = 1.0 - exp(-pow(max(ViewDist - 42.0, 0.0) * 0.0085, 2.0));
+    const float3 FogColor = SkyColor.rgb * 0.58;
+    LinearColor = lerp(LinearColor, FogColor, saturate(FogFactor * 0.65));
+
+    float3 MappedColor = ACESFilm(LinearColor);
+
+    if (PC.VizMode == 1u)
+    {
+        if (bIsPhase2)
+        {
+            const float Luma = dot(MappedColor, float3(0.299, 0.587, 0.114));
+            const float3 Phase2Tint = float3(1.0, 0.24, 0.72) * (0.55 + 0.75 * Luma);
+            MappedColor = saturate(lerp(MappedColor, Phase2Tint, 0.78));
+        }
+        else
+        {
+            const float Luma = dot(MappedColor, float3(0.299, 0.587, 0.114));
+            const float3 Phase1Tint = float3(0.22, 0.58, 0.90) * (0.40 + 0.70 * Luma);
+            MappedColor = saturate(lerp(MappedColor, Phase1Tint, 0.35));
+        }
+    }
+    else if (PC.VizMode == 5u)
+    {
+        MappedColor = ApplyCascadeVizTint(MappedColor, CascadeIdx);
+    }
+
+    return float4(MappedColor, 1.0);
+}

@@ -41,6 +41,8 @@ static const uint64_t MAT_FACTORS_OFFSET    = 48ULL;
 [[vk::binding(0, 0)]] SamplerState gSamplers[];
 [[vk::binding(0, 1)]] Texture2D<float4> gTextures[];
 
+#include "ShadowCommon.hlsli"
+
 struct FBindlessPbrPushConstants
 {
     uint64_t VertexBufferAddr;
@@ -244,10 +246,18 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
 
     const float3 F0 = lerp(float3(0.04, 0.04, 0.04), Albedo, Metallic);
 
-    // 4. 直接光（主太阳光 + 冷色补光）
+    // 4. 直接光（主太阳光 * 3-Cascade CSM 软阴影 + 冷色补光）
     const float3 SunL = normalize(SunDirIntensity.xyz);
     const float3 SunRadiance = SunColorAmbient.rgb * SunDirIntensity.w;
-    float3 DirectLight = EvaluateDirectionalLight(N, V, SunL, SunRadiance, Albedo, Metallic, Roughness, F0);
+    uint CascadeIdx = 3u;
+    const float ShadowFactor = EvaluateCascadedShadow(
+        PC.FrameDataAddr,
+        Input.WorldPos,
+        GeoN,
+        SunL,
+        Input.ClipPos.xy,
+        CascadeIdx);
+    float3 DirectLight = EvaluateDirectionalLight(N, V, SunL, SunRadiance, Albedo, Metallic, Roughness, F0) * ShadowFactor;
 
     const float3 FillL = normalize(float3(-SunL.x, 0.38, -SunL.z));
     const float3 FillRadiance = SkyColor.rgb * 0.70;
@@ -293,6 +303,10 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
             const float3 Phase1Tint = float3(0.22, 0.58, 0.90) * (0.40 + 0.70 * Luma);
             MappedColor = saturate(lerp(MappedColor, Phase1Tint, 0.35));
         }
+    }
+    else if (PC.VizMode == 5u)
+    {
+        MappedColor = ApplyCascadeVizTint(MappedColor, CascadeIdx);
     }
 
     return float4(MappedColor, 1.0);

@@ -11,7 +11,15 @@
 
 FApplication::FApplication(const FAppConfig& InConfig)
     : Config(InConfig)
+    , bShowHud(InConfig.ShowHudOverride.value_or(InConfig.MaxFrames == 0U))
+    , bFrustumCullEnabled(!InConfig.bDisableFrustumCull)
+    , bOcclusionCullEnabled(!InConfig.bDisableOcclusionCull)
+    , bPostHiZSkipEnabled(!InConfig.bDisablePostHiZSkip)
+    , bConeCullEnabled(!InConfig.bDisableConeCull)
     , bCullFrozen(InConfig.bFreezeCull)
+    , bShadowsEnabled(!InConfig.bDisableShadows)
+    , ActivePipelineMode(InConfig.PipelineMode)
+    , ActiveRenderPath(InConfig.RenderPath)
     , ActiveVizMode(InConfig.VizMode)
     , HiZDebugMipLevel(InConfig.HiZMipLevel)
 {
@@ -46,10 +54,17 @@ void FApplication::Init()
         std::cout << "[RenderDoc] 提示：已传入 --renderdoc-capture，但当前进程未通过 RenderDoc 启动，将跳过 .rdc 截帧" << std::endl;
     }
 
+    // 定帧自动化或 --headless 默认采用隐藏窗口（零闪烁、不抢占焦点）；显式传入 --show-window 时强制显示
+    const bool bHiddenWindow = !Config.bShowWindow && (Config.bHeadless || (Config.MaxFrames > 0U));
     AppWindow = std::make_unique<FWindow>(
         APP_NAME,
         static_cast<int>(Config.Width),
-        static_cast<int>(Config.Height));
+        static_cast<int>(Config.Height),
+        bHiddenWindow);
+    if (bHiddenWindow)
+    {
+        std::cout << "已启用隐藏窗口无焦点模式 (SDL_WINDOW_HIDDEN, " << Config.Width << "x" << Config.Height << ")" << std::endl;
+    }
     RHIDevice = std::make_unique<FVulkanDevice>(
         *AppWindow,
         Config.bEnableSyncValidation,
@@ -72,10 +87,36 @@ void FApplication::Init()
     }
 
     CreateOrResizeDepthTexture(Extent.Width, Extent.Height);
+    CreateOrResizeVisBufferTexture(Extent.Width, Extent.Height);
     CreateBindlessPbrPipeline();
+    CreateMeshletPbrPipeline();
+    CreateVisBufferPipelines();
     CreateTwoPhaseCullPipelines();
     CreateHiZDebugPipeline();
     BuildScene();
+
+    if (ActivePipelineMode == ERenderPipelineMode::MeshShader && !MeshletPbrPipeline)
+    {
+        std::cerr << "警告：当前 GPU 不支持 VK_EXT_mesh_shader，自动回退至 Indirect 管线！" << std::endl;
+        ActivePipelineMode = ERenderPipelineMode::Indirect;
+    }
+
+    if (ActiveVizMode == EDebugVizMode::VisBuffer && ActiveRenderPath != ERenderPath::VisBuffer)
+    {
+        std::cout << "提示：已指定 --viz visbuffer，自动启用 Visibility Buffer 渲染路径！" << std::endl;
+        ActiveRenderPath = ERenderPath::VisBuffer;
+    }
+
+    // 交互模式或显式传入 --hud 时初始化 Dear ImGui Vulkan 1.3 Dynamic Rendering 实时分析面板
+    if (bShowHud || Config.MaxFrames == 0U)
+    {
+        auto* VulkanDevice = static_cast<FVulkanDevice*>(RHIDevice.get());
+        DebugHud.Init(*VulkanDevice, *AppWindow);
+        AppWindow->SetEventCallback([this](const SDL_Event& InEvent)
+        {
+            DebugHud.ProcessEvent(InEvent);
+        });
+    }
 }
 
 void FApplication::CreateOrResizeDepthTexture(uint32_t InWidth, uint32_t InHeight)
@@ -120,6 +161,52 @@ void FApplication::CreateOrResizeDepthTexture(uint32_t InWidth, uint32_t InHeigh
     bHasPrevCamera = false;
 }
 
+void FApplication::CreateOrResizeVisBufferTexture(uint32_t InWidth, uint32_t InHeight)
+{
+    if (InWidth == 0 || InHeight == 0)
+    {
+        return;
+    }
+
+    if (VisBufferTexture &&
+        VisBufferTexture->GetDesc().Width == InWidth &&
+        VisBufferTexture->GetDesc().Height == InHeight)
+    {
+        return;
+    }
+
+    if (VisBufferTexture)
+    {
+        RHIDevice->WaitUntilIdle();
+        VisBufferTexture.reset();
+    }
+
+    FRHITextureDesc VisDesc{};
+    VisDesc.Width = InWidth;
+    VisDesc.Height = InHeight;
+    VisDesc.MipLevels = 1;
+    VisDesc.Format = ERHIFormat::R32G32_UINT;
+    VisDesc.Usage = ERHITextureUsage::RenderTarget | ERHITextureUsage::ShaderResource;
+    VisDesc.bTransient = false;
+
+    VisBufferTexture = RHIDevice->CreateTexture(VisDesc);
+    RHIDevice->SetResourceName(VisBufferTexture.get(), "VisBufferTexture");
+    VisBufferTextureState = ERHIResourceState::Undefined;
+
+    if (!bHasVisBufferBindlessSlot)
+    {
+        VisBufferBindlessSlot = RHIDevice->RegisterBindlessTexture(VisBufferTexture->GetDefaultView());
+        bHasVisBufferBindlessSlot = true;
+    }
+    else
+    {
+        RHIDevice->UpdateBindlessTexture(VisBufferBindlessSlot, VisBufferTexture->GetDefaultView());
+    }
+
+    std::cout << "64-Bit Visibility Buffer 创建成功: " << InWidth << "x" << InHeight
+              << " (R32G32_UINT, BindlessSlot=" << VisBufferBindlessSlot << ")" << std::endl;
+}
+
 void FApplication::CreateBindlessPbrPipeline()
 {
     FRHIGraphicsPipelineDesc Desc{};
@@ -142,6 +229,113 @@ void FApplication::CreateBindlessPbrPipeline()
     Desc.DebugName = "BindlessPbrReverseZPipeline";
 
     BindlessPbrPipeline = RHIDevice->CreateGraphicsPipeline(Desc);
+}
+
+void FApplication::CreateMeshletPbrPipeline()
+{
+    if (!RHIDevice->SupportsMeshShader())
+    {
+        return;
+    }
+
+    FRHIGraphicsPipelineDesc Desc{};
+    Desc.TaskShaderPath = "MeshletPbr.task.spv";
+    Desc.TaskEntryPoint = "ASMain";
+    Desc.MeshShaderPath = "MeshletPbr.mesh.spv";
+    Desc.MeshEntryPoint = "MSMain";
+    Desc.FragmentShaderPath = "MeshletPbr.frag.spv";
+    Desc.FragmentEntryPoint = "PSMain";
+    Desc.bUseMeshShader = true;
+    Desc.ColorAttachmentFormats = { RHIDevice->GetSwapchain()->GetFormat() };
+    Desc.DepthAttachmentFormat = ERHIFormat::D32_SFLOAT;
+    Desc.CullMode = ERHICullMode::Back;
+    Desc.FrontFace = ERHIFrontFace::CounterClockwise;
+    Desc.bDepthTest = true;
+    Desc.bDepthWrite = true;
+    // Reverse-Z: Near=1.0, Far=0.0
+    Desc.DepthCompareOp = ERHICompareOp::GreaterOrEqual;
+    Desc.bBlendEnable = false;
+    Desc.bUseBindlessLayout = true;
+    Desc.PushConstantSize = sizeof(FMeshletPbrPushConstants);
+    Desc.PushConstantStages = ERHIShaderStage::All;
+    Desc.DebugName = "MeshletPbrReverseZPipeline";
+
+    MeshletPbrPipeline = RHIDevice->CreateGraphicsPipeline(Desc);
+}
+
+void FApplication::CreateVisBufferPipelines()
+{
+    // 1. Indirect 几何写入管线 (R32G32_UINT + Reverse-Z D32_SFLOAT)
+    {
+        FRHIGraphicsPipelineDesc Desc{};
+        Desc.VertexShaderPath = "VisBufferWriteIndirect.vert.spv";
+        Desc.VertexEntryPoint = "VSMain";
+        Desc.FragmentShaderPath = "VisBufferWriteIndirect.frag.spv";
+        Desc.FragmentEntryPoint = "PSMain";
+        Desc.ColorAttachmentFormats = { ERHIFormat::R32G32_UINT };
+        Desc.DepthAttachmentFormat = ERHIFormat::D32_SFLOAT;
+        Desc.CullMode = ERHICullMode::Back;
+        Desc.FrontFace = ERHIFrontFace::CounterClockwise;
+        Desc.bDepthTest = true;
+        Desc.bDepthWrite = true;
+        Desc.DepthCompareOp = ERHICompareOp::GreaterOrEqual;
+        Desc.bBlendEnable = false;
+        Desc.bUseBindlessLayout = true;
+        Desc.PushConstantSize = sizeof(FBindlessPbrPushConstants);
+        Desc.PushConstantStages = ERHIShaderStage::All;
+        Desc.DebugName = "VisBufferWriteIndirectPipeline";
+
+        VisBufferWriteIndirectPipeline = RHIDevice->CreateGraphicsPipeline(Desc);
+    }
+
+    // 2. Mesh Shader 几何写入管线（复用 MeshletPbr.task.spv + 轻量级 VisBufferWriteMeshlet.mesh/frag）
+    if (RHIDevice->SupportsMeshShader())
+    {
+        FRHIGraphicsPipelineDesc Desc{};
+        Desc.TaskShaderPath = "MeshletPbr.task.spv";
+        Desc.TaskEntryPoint = "ASMain";
+        Desc.MeshShaderPath = "VisBufferWriteMeshlet.mesh.spv";
+        Desc.MeshEntryPoint = "MSMain";
+        Desc.FragmentShaderPath = "VisBufferWriteMeshlet.frag.spv";
+        Desc.FragmentEntryPoint = "PSMain";
+        Desc.bUseMeshShader = true;
+        Desc.ColorAttachmentFormats = { ERHIFormat::R32G32_UINT };
+        Desc.DepthAttachmentFormat = ERHIFormat::D32_SFLOAT;
+        Desc.CullMode = ERHICullMode::Back;
+        Desc.FrontFace = ERHIFrontFace::CounterClockwise;
+        Desc.bDepthTest = true;
+        Desc.bDepthWrite = true;
+        Desc.DepthCompareOp = ERHICompareOp::GreaterOrEqual;
+        Desc.bBlendEnable = false;
+        Desc.bUseBindlessLayout = true;
+        Desc.PushConstantSize = sizeof(FMeshletPbrPushConstants);
+        Desc.PushConstantStages = ERHIShaderStage::All;
+        Desc.DebugName = "VisBufferWriteMeshletPipeline";
+
+        VisBufferWriteMeshletPipeline = RHIDevice->CreateGraphicsPipeline(Desc);
+    }
+
+    // 3. 全屏延迟材质重建与解析重心梯度着色管线 (输出至 Swapchain 颜色附件)
+    {
+        FRHIGraphicsPipelineDesc Desc{};
+        Desc.VertexShaderPath = "VisBufferShade.vert.spv";
+        Desc.VertexEntryPoint = "VSMain";
+        Desc.FragmentShaderPath = "VisBufferShade.frag.spv";
+        Desc.FragmentEntryPoint = "PSMain";
+        Desc.ColorAttachmentFormats = { RHIDevice->GetSwapchain()->GetFormat() };
+        Desc.DepthAttachmentFormat = ERHIFormat::Undefined;
+        Desc.CullMode = ERHICullMode::None;
+        Desc.FrontFace = ERHIFrontFace::CounterClockwise;
+        Desc.bDepthTest = false;
+        Desc.bDepthWrite = false;
+        Desc.bBlendEnable = false;
+        Desc.bUseBindlessLayout = true;
+        Desc.PushConstantSize = sizeof(FVisBufferShadePushConstants);
+        Desc.PushConstantStages = ERHIShaderStage::All;
+        Desc.DebugName = "VisBufferShadeFullscreenPipeline";
+
+        VisBufferShadePipeline = RHIDevice->CreateGraphicsPipeline(Desc);
+    }
 }
 
 void FApplication::CreateTwoPhaseCullPipelines()
@@ -357,11 +551,22 @@ void FApplication::BuildScene()
 
     // 5. 注册 5 种程序化 3D 基础网格到统一 Mega-Buffer 池（地面 180m x 180m 大广场）
     FSceneMeshPalette MeshPalette{};
-    MeshPalette.PlaneMeshId    = GeometryPool.AddMesh(FMeshGenerator::CreatePlane(180.0f, 180.0f, 90.0f));
-    MeshPalette.CubeMeshId     = GeometryPool.AddMesh(FMeshGenerator::CreateCube(1.0f));
-    MeshPalette.SphereMeshId   = GeometryPool.AddMesh(FMeshGenerator::CreateSphere(0.5f, 28, 18));
-    MeshPalette.TorusMeshId    = GeometryPool.AddMesh(FMeshGenerator::CreateTorus(0.45f, 0.17f, 32, 18));
-    MeshPalette.CylinderMeshId = GeometryPool.AddMesh(FMeshGenerator::CreateCylinder(0.4f, 1.0f, 24));
+    MeshPalette.PlaneMeshId = GeometryPool.AddMesh(FMeshGenerator::CreatePlane(180.0f, 180.0f, 90.0f));
+    if (Config.bHighPoly)
+    {
+        MeshPalette.CubeMeshId     = GeometryPool.AddMesh(FMeshGenerator::CreateSubdividedCube(1.0f, 4));
+        MeshPalette.SphereMeshId   = GeometryPool.AddMesh(FMeshGenerator::CreateSphere(0.5f, 48, 32));
+        MeshPalette.TorusMeshId    = GeometryPool.AddMesh(FMeshGenerator::CreateTorus(0.45f, 0.17f, 48, 24));
+        MeshPalette.CylinderMeshId = GeometryPool.AddMesh(FMeshGenerator::CreateCylinder(0.4f, 1.0f, 48));
+        std::cout << "已启用高面数模式 (--high-poly): Cube 4x4/face, Sphere 48x32, Torus 48x24, Cylinder 48" << std::endl;
+    }
+    else
+    {
+        MeshPalette.CubeMeshId     = GeometryPool.AddMesh(FMeshGenerator::CreateCube(1.0f));
+        MeshPalette.SphereMeshId   = GeometryPool.AddMesh(FMeshGenerator::CreateSphere(0.5f, 28, 18));
+        MeshPalette.TorusMeshId    = GeometryPool.AddMesh(FMeshGenerator::CreateTorus(0.45f, 0.17f, 32, 18));
+        MeshPalette.CylinderMeshId = GeometryPool.AddMesh(FMeshGenerator::CreateCylinder(0.4f, 1.0f, 24));
+    }
 
     GeometryPool.BuildGpuBuffers(*RHIDevice);
 
@@ -374,7 +579,10 @@ void FApplication::BuildScene()
 
     GpuScene.BuildGpuBuffers(*RHIDevice, GeometryPool, std::move(Instances));
 
-    // 7. 创建每帧独立的 CPUToGPU FrameData BDA Buffer
+    // 7. 初始化 GPU-Driven 3-Cascade CSM 阴影子系统
+    CascadedShadowMap.Init(*RHIDevice, GpuScene.GetMeshCount(), GpuScene.GetInstanceCount());
+
+    // 8. 创建每帧独立的 CPUToGPU FrameData BDA Buffer
     for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i)
     {
         FrameDataBuffers[i].Create(
@@ -388,22 +596,43 @@ void FApplication::BuildScene()
 
     std::cout << "GPU-Driven 高密度场景初始化完成: 实例数=" << GpuScene.GetInstanceCount()
               << ", 材质数=" << MaterialManager.GetMaterialCount()
+              << ", 渲染管线=" << (ActivePipelineMode == ERenderPipelineMode::MeshShader ? "MeshShader (VK_EXT_mesh_shader)" : "Indirect (Mesh-Batched)")
+              << ", 渲染路径=" << (ActiveRenderPath == ERenderPath::VisBuffer ? "VisBuffer (64-Bit Deferred Material)" : "Forward (Bindless PBR)")
               << ", 视锥剔除=" << (Config.bDisableFrustumCull ? "关闭" : "开启")
               << ", Two-Phase Hi-Z 遮挡剔除=" << (Config.bDisableOcclusionCull ? "关闭" : "开启")
+              << ", 背面圆锥剔除=" << (Config.bDisableConeCull ? "关闭" : "开启")
+              << ", 3-Cascade CSM 阴影=" << (bShadowsEnabled ? "开启" : "关闭")
               << ", 冻结视锥=" << (bCullFrozen ? "开启" : "关闭")
               << std::endl;
 }
 
 void FApplication::UpdateCameraInput(float InDeltaTime)
 {
+    const bool bHudCaptureMouse = bShowHud && DebugHud.WantsCaptureMouse();
+    const bool bHudCaptureKeyboard = bShowHud && DebugHud.WantsCaptureKeyboard();
+
     float DeltaX = 0.0f;
     float DeltaY = 0.0f;
     AppWindow->ConsumeMouseDelta(DeltaX, DeltaY);
 
     constexpr float MouseSensitivity = 0.0045f;
-    if (DeltaX != 0.0f || DeltaY != 0.0f)
+    if (!bHudCaptureMouse && (DeltaX != 0.0f || DeltaY != 0.0f))
     {
         Camera.Rotate(DeltaX * MouseSensitivity, -DeltaY * MouseSensitivity);
+    }
+
+    // 交互式 H 键边沿触发切换 ImGui HUD 显隐
+    const bool bKeyHDown = AppWindow->IsKeyDown(SDL_SCANCODE_H);
+    if (!bHudCaptureKeyboard && bKeyHDown && !bPrevKeyHDown)
+    {
+        bShowHud = !bShowHud;
+        std::cout << "Dear ImGui 实时调试 HUD 已" << (bShowHud ? "开启" : "隐藏") << " (按 H 切换)" << std::endl;
+    }
+    bPrevKeyHDown = bKeyHDown;
+
+    if (bHudCaptureKeyboard)
+    {
+        return;
     }
 
     float MoveForward = 0.0f;
@@ -467,6 +696,94 @@ void FApplication::UpdateCameraInput(float InDeltaTime)
     }
     bPrevKey3Down = bKey3Down;
 
+    const bool bKey4Down = AppWindow->IsKeyDown(SDL_SCANCODE_4);
+    if (bKey4Down && !bPrevKey4Down)
+    {
+        ActiveVizMode = EDebugVizMode::Meshlets;
+        if (ActivePipelineMode != ERenderPipelineMode::MeshShader && MeshletPbrPipeline)
+        {
+            ActivePipelineMode = ERenderPipelineMode::MeshShader;
+            std::cout << "已自动切换至 MeshShader 管线以展示 Meshlet 聚类视图" << std::endl;
+        }
+        std::cout << "可视化模式已切换: Meshlets (Nanite 风格逐 Meshlet 聚类着色)" << std::endl;
+    }
+    bPrevKey4Down = bKey4Down;
+
+    const bool bKey5Down = AppWindow->IsKeyDown(SDL_SCANCODE_5);
+    if (bKey5Down && !bPrevKey5Down)
+    {
+        ActiveVizMode = EDebugVizMode::VisBuffer;
+        if (ActiveRenderPath != ERenderPath::VisBuffer)
+        {
+            ActiveRenderPath = ERenderPath::VisBuffer;
+            std::cout << "已自动切换至 VisBuffer 路径以展示 64-Bit 逐三角形 ID 视图" << std::endl;
+        }
+        std::cout << "可视化模式已切换: VisBuffer (64-Bit 逐三角形 ID 彩色调试)" << std::endl;
+    }
+    bPrevKey5Down = bKey5Down;
+
+    const bool bKey6Down = AppWindow->IsKeyDown(SDL_SCANCODE_6);
+    if (bKey6Down && !bPrevKey6Down)
+    {
+        ActiveVizMode = EDebugVizMode::Cascades;
+        std::cout << "可视化模式已切换: Cascades (3-Cascade CSM 级联着色: 绿/琥珀/蓝)" << std::endl;
+    }
+    bPrevKey6Down = bKey6Down;
+
+    // 交互式 L 键实时切换 3-Cascade CSM 动态阴影
+    const bool bKeyLDown = AppWindow->IsKeyDown(SDL_SCANCODE_L);
+    if (bKeyLDown && !bPrevKeyLDown)
+    {
+        bShadowsEnabled = !bShadowsEnabled;
+        std::cout << "3-Cascade CSM 软阴影已实时切换: " << (bShadowsEnabled ? "开启" : "关闭") << std::endl;
+    }
+    bPrevKeyLDown = bKeyLDown;
+
+    // 交互式 V 键实时切换 Forward vs 64-Bit Visibility Buffer 渲染路径
+    const bool bKeyVDown = AppWindow->IsKeyDown(SDL_SCANCODE_V);
+    if (bKeyVDown && !bPrevKeyVDown)
+    {
+        if (ActiveRenderPath == ERenderPath::Forward)
+        {
+            ActiveRenderPath = ERenderPath::VisBuffer;
+            std::cout << "渲染路径已实时切换: VisBuffer (64-Bit Visibility Buffer + SampleGrad 延迟材质重建)" << std::endl;
+        }
+        else
+        {
+            ActiveRenderPath = ERenderPath::Forward;
+            if (ActiveVizMode == EDebugVizMode::VisBuffer)
+            {
+                ActiveVizMode = EDebugVizMode::Shaded;
+            }
+            std::cout << "渲染路径已实时切换: Forward (Bindless PBR 前向渲染)" << std::endl;
+        }
+    }
+    bPrevKeyVDown = bKeyVDown;
+
+    // 交互式 M 键实时切换 Indirect vs Hardware Mesh Shader 渲染管线
+    const bool bKeyMDown = AppWindow->IsKeyDown(SDL_SCANCODE_M);
+    if (bKeyMDown && !bPrevKeyMDown)
+    {
+        if (ActivePipelineMode == ERenderPipelineMode::Indirect)
+        {
+            if (MeshletPbrPipeline)
+            {
+                ActivePipelineMode = ERenderPipelineMode::MeshShader;
+                std::cout << "渲染管线已实时切换: Hardware Mesh Shader (VK_EXT_mesh_shader)" << std::endl;
+            }
+            else
+            {
+                std::cout << "提示：当前设备不支持 VK_EXT_mesh_shader，无法切换至 Mesh Shader 管线" << std::endl;
+            }
+        }
+        else
+        {
+            ActivePipelineMode = ERenderPipelineMode::Indirect;
+            std::cout << "渲染管线已实时切换: Indirect (GPU-Driven Mesh-Batched)" << std::endl;
+        }
+    }
+    bPrevKeyMDown = bKeyMDown;
+
     // 交互式 [ / ] 键步进切换 Hi-Z 可视化 Mip 级别
     const uint32_t MaxHiZMip = (HiZPyramid.GetMipCount() > 0U) ? (HiZPyramid.GetMipCount() - 1U) : 0U;
     const bool bBracketLeftDown = AppWindow->IsKeyDown(SDL_SCANCODE_LEFTBRACKET);
@@ -502,7 +819,16 @@ void FApplication::UpdateCameraInput(float InDeltaTime)
 
 void FApplication::ReleaseSceneResources()
 {
+    if (AppWindow)
+    {
+        AppWindow->SetEventCallback(nullptr);
+    }
+    DebugHud.Destroy();
+
     HiZDebugPipeline.reset();
+    VisBufferShadePipeline.reset();
+    VisBufferWriteMeshletPipeline.reset();
+    VisBufferWriteIndirectPipeline.reset();
     CullPhase2Pipeline.reset();
     CullPhase1Pipeline.reset();
     CompactPhase2Pipeline.reset();
@@ -510,14 +836,19 @@ void FApplication::ReleaseSceneResources()
     PrepareFramePipeline.reset();
     HiZBuildFusedPipeline.reset();
     HiZBuildPipeline.reset();
+    MeshletPbrPipeline.reset();
     BindlessPbrPipeline.reset();
     HiZPyramid.Release();
+    VisBufferTexture.reset();
+    VisBufferTextureState = ERHIResourceState::Undefined;
+    bHasVisBufferBindlessSlot = false;
     DepthTexture.reset();
     DepthTextureState = ERHIResourceState::Undefined;
     for (auto& FrameBuffer : FrameDataBuffers)
     {
         FrameBuffer.Reset();
     }
+    CascadedShadowMap.Release();
     GpuScene.ReleaseGpuBuffers();
     MaterialManager.ReleaseGpuBuffer();
     GeometryPool.ReleaseGpuBuffers();
@@ -534,14 +865,26 @@ int FApplication::Run()
     uint32_t LastCpuRefPassed = 0;
     bool bScreenshotCaptured = false;
     bool bResizeTestExecuted = false;
+    bool bLastFrameRecordedShadows = false;
 
-    const bool bOcclusionEnabled = !Config.bDisableOcclusionCull;
     const uint32_t DisocclusionSnapFrame = (Config.MaxFrames > 1U) ? (Config.MaxFrames - 1U) : 4U;
 
     // 稳态 GPU 时间戳统计累加器（MaxFrames >= 4 时跳过前 2 帧预热帧，仅统计帧 >= 2）
     const uint32_t MinSteadyFrame = (Config.MaxFrames >= 4U || Config.MaxFrames == 0U) ? 2U : 0U;
     std::array<int64_t, MAX_FRAMES_IN_FLIGHT> SlotFrameNumbers{};
     SlotFrameNumbers.fill(-1);
+    std::array<bool, MAX_FRAMES_IN_FLIGHT> SlotRecordedShadows{};
+    SlotRecordedShadows.fill(false);
+
+    // 实时 HUD 遥测缓存（由每帧 Timeline Semaphore 完成后零停顿回读更新）
+    std::vector<FGpuTimingResult> LastResolvedGpuTimings;
+    FGpuCullStats LastLiveCullStats{};
+    std::array<FShadowDrawStats, FCascadedShadowMap::CASCADE_COUNT> LastLiveShadowStats{};
+    bool bHasLiveCullStats = false;
+    bool bHasLiveShadowStats = false;
+    float SmoothedCpuFrameMs = 16.67f;
+    bool bHasSmoothedCpuFrame = false;
+
     uint32_t SteadyTimingFrameCount = 0U;
     std::vector<std::string> TimingScopeOrder;
     std::unordered_map<std::string, double> TimingScopeSumsMs;
@@ -588,6 +931,8 @@ int FApplication::Run()
             RHIDevice->Resize(TargetWidth, TargetHeight);
             const FRHIExtent2D NewExtent = RHIDevice->GetSwapchain()->GetExtent();
             CreateOrResizeDepthTexture(NewExtent.Width, NewExtent.Height);
+            CreateOrResizeVisBufferTexture(NewExtent.Width, NewExtent.Height);
+            DebugHud.OnSwapchainResized(RHIDevice->GetSwapchain()->GetImageCount());
 
             std::cout << "[ResizeTest] 第 2 帧后动态调整分辨率完成: 目标="
                       << TargetWidth << "x" << TargetHeight
@@ -612,6 +957,8 @@ int FApplication::Run()
                     RHIDevice->Resize(static_cast<uint32_t>(NewWidth), static_cast<uint32_t>(NewHeight));
                     const FRHIExtent2D ActualExtent = RHIDevice->GetSwapchain()->GetExtent();
                     CreateOrResizeDepthTexture(ActualExtent.Width, ActualExtent.Height);
+                    CreateOrResizeVisBufferTexture(ActualExtent.Width, ActualExtent.Height);
+                    DebugHud.OnSwapchainResized(RHIDevice->GetSwapchain()->GetImageCount());
                 }
             }
             AppWindow->ResetFramebufferResized();
@@ -623,8 +970,19 @@ int FApplication::Run()
         }
 
         auto CurrentTime = std::chrono::high_resolution_clock::now();
-        const float DeltaTime = std::min(std::chrono::duration<float>(CurrentTime - LastFrameTime).count(), 0.1f);
+        const float RawDeltaTimeSec = std::chrono::duration<float>(CurrentTime - LastFrameTime).count();
+        const float DeltaTime = std::min(RawDeltaTimeSec, 0.1f);
         LastFrameTime = CurrentTime;
+        const float InstantCpuFrameMs = std::max(RawDeltaTimeSec * 1000.0f, 0.001f);
+        if (!bHasSmoothedCpuFrame)
+        {
+            SmoothedCpuFrameMs = InstantCpuFrameMs;
+            bHasSmoothedCpuFrame = true;
+        }
+        else
+        {
+            SmoothedCpuFrameMs = SmoothedCpuFrameMs * 0.85f + InstantCpuFrameMs * 0.15f;
+        }
         // 自动化定帧模式使用确定性时间，确保剔除/非剔除与双描述符模式渲染逐像素可比对
         const float ElapsedTime = (Config.MaxFrames > 0)
             ? (static_cast<float>(RenderedFrames) / 60.0f)
@@ -654,20 +1012,37 @@ int FApplication::Run()
             const uint32_t FrameSlot = RHIDevice->GetCurrentFrameIndex();
             if (SlotFrameNumbers[FrameSlot] >= 0)
             {
-                // BeginFrame() 已在 Timeline Semaphore 等待完成后解析了本槽上一周期的时间戳结果
-                AccumulateGpuTimings(SlotFrameNumbers[FrameSlot], RHIDevice->GetLastFrameGpuTimings());
+                // BeginFrame() 已在 Timeline Semaphore 等待完成后解析了本槽上一周期的时间戳结果（零停顿）
+                LastResolvedGpuTimings = RHIDevice->GetLastFrameGpuTimings();
+                AccumulateGpuTimings(SlotFrameNumbers[FrameSlot], LastResolvedGpuTimings);
+
+                // 非阻塞回读上一周期同槽位 GPU 剔除统计与 CSM 阴影统计，驱动实时 HUD 遥测（零额外停顿）
+                LastLiveCullStats = GpuScene.ReadbackCullStats(FrameSlot);
+                bHasLiveCullStats = true;
+                if (SlotRecordedShadows[FrameSlot])
+                {
+                    LastLiveShadowStats = CascadedShadowMap.ReadbackShadowStats(FrameSlot);
+                    bHasLiveShadowStats = true;
+                }
             }
             SlotFrameNumbers[FrameSlot] = static_cast<int64_t>(RenderedFrames);
 
             FRHISwapchain* Swapchain = RHIDevice->GetSwapchain();
             const FRHIExtent2D Extent = Swapchain->GetExtent();
 
-            // 若交换链在 Acquire 期间因 OUT_OF_DATE 自动重建，确保深度缓冲与 Hi-Z 尺寸同步
+            // 若交换链在 Acquire 期间因 OUT_OF_DATE 自动重建，确保深度缓冲、VisBuffer、Hi-Z 与 HUD 同步
             if (!DepthTexture ||
                 DepthTexture->GetDesc().Width != Extent.Width ||
                 DepthTexture->GetDesc().Height != Extent.Height)
             {
                 CreateOrResizeDepthTexture(Extent.Width, Extent.Height);
+                DebugHud.OnSwapchainResized(Swapchain->GetImageCount());
+            }
+            if (!VisBufferTexture ||
+                VisBufferTexture->GetDesc().Width != Extent.Width ||
+                VisBufferTexture->GetDesc().Height != Extent.Height)
+            {
+                CreateOrResizeVisBufferTexture(Extent.Width, Extent.Height);
             }
 
             // 反遮挡压力测试：在最终帧瞬间从 occluder 切换至 overview
@@ -678,13 +1053,122 @@ int FApplication::Run()
                           << " 帧相机已从 occluder 瞬间切换至 overview，由 Phase 2 实时补绘新显露物体" << std::endl;
             }
 
+            // 构建 Dear ImGui 实时分析与控制面板（若交互修改状态，将在本帧渲染前即刻生效）
+            if (bShowHud && DebugHud.IsInitialized())
+            {
+                auto* VulkanDevice = static_cast<FVulkanDevice*>(RHIDevice.get());
+                const uint32_t MaxHiZMip = (HiZPyramid.GetMipCount() > 0U) ? (HiZPyramid.GetMipCount() - 1U) : 0U;
+
+                FHudState HudState{};
+                HudState.DeviceName = VulkanDevice->GetDeviceName();
+                HudState.Width = Extent.Width;
+                HudState.Height = Extent.Height;
+                HudState.DescriptorMode = RHIDevice->GetDescriptorMode();
+                HudState.bSupportsMeshShader = RHIDevice->SupportsMeshShader();
+                HudState.bRenderDocAttached = RenderDoc.IsAttached();
+
+                HudState.CpuFrameTimeMs = SmoothedCpuFrameMs;
+                HudState.Fps = (SmoothedCpuFrameMs > 1e-3f) ? (1000.0f / SmoothedCpuFrameMs) : 0.0f;
+                HudState.FrameIndex = RenderedFrames;
+                HudState.GpuTimings = LastResolvedGpuTimings;
+
+                HudState.CullStats = LastLiveCullStats;
+                HudState.ShadowStats = LastLiveShadowStats;
+                HudState.bHasLiveStats = bHasLiveCullStats;
+                HudState.bHasShadowStats = bHasLiveShadowStats;
+                HudState.HiZMaxMip = MaxHiZMip;
+
+                HudState.PipelineMode = static_cast<int>(ActivePipelineMode);
+                HudState.RenderPath = static_cast<int>(ActiveRenderPath);
+                HudState.VizMode = static_cast<int>(ActiveVizMode);
+                HudState.HiZDebugMip = static_cast<int>(std::min(HiZDebugMipLevel, MaxHiZMip));
+                HudState.bShadowsEnabled = bShadowsEnabled;
+                HudState.bFrustumCullEnabled = bFrustumCullEnabled;
+                HudState.bOcclusionCullEnabled = bOcclusionCullEnabled;
+                HudState.bPostHiZSkipEnabled = bPostHiZSkipEnabled;
+                HudState.bConeCullEnabled = bConeCullEnabled;
+                HudState.bFreezeFrustum = bCullFrozen;
+
+                DebugHud.BeginFrame(HudState);
+
+                // 回写交互式 HUD 控制更改
+                const auto RequestedPipeline = static_cast<ERenderPipelineMode>(HudState.PipelineMode);
+                if (RequestedPipeline == ERenderPipelineMode::MeshShader && MeshletPbrPipeline != nullptr)
+                {
+                    ActivePipelineMode = ERenderPipelineMode::MeshShader;
+                }
+                else
+                {
+                    ActivePipelineMode = ERenderPipelineMode::Indirect;
+                }
+
+                const auto RequestedRenderPath = static_cast<ERenderPath>(HudState.RenderPath);
+                const auto RequestedVizMode = static_cast<EDebugVizMode>(HudState.VizMode);
+                if (RequestedVizMode != ActiveVizMode)
+                {
+                    ActiveVizMode = RequestedVizMode;
+                    if (ActiveVizMode == EDebugVizMode::Meshlets && MeshletPbrPipeline != nullptr)
+                    {
+                        ActivePipelineMode = ERenderPipelineMode::MeshShader;
+                    }
+                    else if (ActiveVizMode == EDebugVizMode::VisBuffer)
+                    {
+                        ActiveRenderPath = ERenderPath::VisBuffer;
+                    }
+                }
+                else if (RequestedRenderPath != ActiveRenderPath)
+                {
+                    ActiveRenderPath = RequestedRenderPath;
+                    if (ActiveRenderPath == ERenderPath::Forward && ActiveVizMode == EDebugVizMode::VisBuffer)
+                    {
+                        ActiveVizMode = EDebugVizMode::Shaded;
+                    }
+                }
+
+                HiZDebugMipLevel = static_cast<uint32_t>(std::clamp(HudState.HiZDebugMip, 0, static_cast<int>(MaxHiZMip)));
+                bShadowsEnabled = HudState.bShadowsEnabled;
+                bFrustumCullEnabled = HudState.bFrustumCullEnabled;
+                if (HudState.bOcclusionCullEnabled != bOcclusionCullEnabled)
+                {
+                    bOcclusionCullEnabled = HudState.bOcclusionCullEnabled;
+                    bHasPrevCamera = false;
+                }
+                bPostHiZSkipEnabled = HudState.bPostHiZSkipEnabled;
+                bConeCullEnabled = HudState.bConeCullEnabled;
+
+                if (HudState.bFreezeFrustum != bCullFrozen)
+                {
+                    bCullFrozen = HudState.bFreezeFrustum;
+                    if (bCullFrozen)
+                    {
+                        Camera.ExtractFrustumPlanes(FrozenFrustumPlanes);
+                        bHasFrozenFrustum = true;
+                    }
+                    else
+                    {
+                        bHasFrozenFrustum = false;
+                    }
+                }
+
+                if (!HudState.RequestedCameraPreset.empty())
+                {
+                    Camera.ApplyPreset(HudState.RequestedCameraPreset);
+                }
+                if (HudState.bRequestRenderDocCapture)
+                {
+                    RenderDoc.TriggerCapture();
+                }
+            }
+
+            const bool bOcclusionEnabled = bOcclusionCullEnabled;
+
             Camera.SetAspect(static_cast<float>(Extent.Width) / static_cast<float>(std::max(Extent.Height, 1U)));
 
             const uint32_t InstanceCount = GpuScene.GetInstanceCount();
             const uint32_t MeshCount = GpuScene.GetMeshCount();
 
             uint32_t CullFlags = 0U;
-            if (!Config.bDisableFrustumCull)
+            if (bFrustumCullEnabled)
             {
                 CullFlags |= CULL_FLAG_ENABLE_FRUSTUM;
             }
@@ -722,6 +1206,15 @@ int FApplication::Run()
             }
 
             const bool bHiZValidForPhase1 = bOcclusionEnabled && HiZPyramid.HasValidHistory();
+            const glm::vec3 SunDir = glm::normalize(glm::vec3(0.55f, 0.78f, 0.42f));
+
+            // 计算 3-Cascade CSM 光空间正交投影与 6 平面视锥并更新当前帧槽 FGpuShadowData BDA 缓冲
+            CascadedShadowMap.UpdateFrameData(
+                FrameSlot,
+                Camera,
+                SunDir,
+                bShadowsEnabled,
+                ActiveVizMode == EDebugVizMode::Cascades);
 
             // 更新当前 Frame-in-Flight 槽位的 FrameData BDA Buffer
             FGpuFrameData FrameData{};
@@ -732,7 +1225,7 @@ int FApplication::Run()
             FrameData.PrevViewMatrix = PrevViewMatrix;
             FrameData.PrevProjMatrix = PrevProjMatrix;
             FrameData.CameraPosTime = glm::vec4(Camera.GetPosition(), ElapsedTime);
-            FrameData.SunDirIntensity = glm::vec4(glm::normalize(glm::vec3(0.55f, 0.78f, 0.42f)), 3.5f);
+            FrameData.SunDirIntensity = glm::vec4(SunDir, 3.5f);
             FrameData.SunColorAmbient = glm::vec4(1.0f, 0.95f, 0.86f, 0.58f);
             FrameData.SkyColor = glm::vec4(0.32f, 0.54f, 0.90f, 1.0f);
             FrameData.GroundColor = glm::vec4(0.14f, 0.12f, 0.11f, 1.0f);
@@ -748,6 +1241,7 @@ int FApplication::Run()
             FrameData.FrameIndex = RenderedFrames;
             FrameData.HiZMipCount = HiZPyramid.GetMipCount();
             FrameData.bHiZValid = bHiZValidForPhase1 ? 1U : 0U;
+            FrameData.ShadowDataAddr = CascadedShadowMap.GetShadowDataPtr(FrameSlot);
             FrameDataBuffers[FrameSlot].Update(FrameData);
 
             // 保存本帧相机矩阵供下一帧 Phase 1 时序重投影使用
@@ -759,6 +1253,10 @@ int FApplication::Run()
             FRHIBuffer* Phase2MeshCmdBuf = GpuScene.GetPhase2MeshCmdBuffer(FrameSlot);
             FRHIBuffer* Phase1CompactCmdBuf = GpuScene.GetPhase1CompactCmdBuffer(FrameSlot);
             FRHIBuffer* Phase2CompactCmdBuf = GpuScene.GetPhase2CompactCmdBuffer(FrameSlot);
+            FRHIBuffer* Phase1TaskWorkBuf = GpuScene.GetPhase1TaskWorkBuffer(FrameSlot);
+            FRHIBuffer* Phase2TaskWorkBuf = GpuScene.GetPhase2TaskWorkBuffer(FrameSlot);
+            FRHIBuffer* Phase1TaskCmdBuf = GpuScene.GetPhase1TaskCmdBuffer(FrameSlot);
+            FRHIBuffer* Phase2TaskCmdBuf = GpuScene.GetPhase2TaskCmdBuffer(FrameSlot);
             FRHIBuffer* PostHiZDispatchBuf = GpuScene.GetPostHiZDispatchBuffer(FrameSlot);
             FRHIBuffer* Phase1VisibleBuf = GpuScene.GetPhase1VisibleIdBuffer(FrameSlot);
             FRHIBuffer* Phase2VisibleBuf = GpuScene.GetPhase2VisibleIdBuffer(FrameSlot);
@@ -766,8 +1264,28 @@ int FApplication::Run()
             FRHIBuffer* CullStatsBuf = GpuScene.GetCullStatsBuffer(FrameSlot);
             FRHIBuffer* CullStatsReadbackBuf = GpuScene.GetCullStatsReadbackBuffer(FrameSlot);
 
+            const bool bUseMeshShader =
+                (ActivePipelineMode == ERenderPipelineMode::MeshShader) &&
+                (MeshletPbrPipeline != nullptr);
+            const bool bUseVisBuffer =
+                (ActiveRenderPath == ERenderPath::VisBuffer) &&
+                (VisBufferTexture != nullptr) &&
+                (VisBufferShadePipeline != nullptr) &&
+                (bUseMeshShader ? (VisBufferWriteMeshletPipeline != nullptr) : (VisBufferWriteIndirectPipeline != nullptr));
+
             const uint32_t DispatchGroupCountX = (InstanceCount + 63U) / 64U;
             const uint32_t MeshGroupCountX = (std::max(MeshCount, 1U) + 63U) / 64U;
+
+            uint32_t Phase1MeshletCullFlags = 0U;
+            if (bFrustumCullEnabled)
+            {
+                Phase1MeshletCullFlags |= MESHLET_CULL_FLAG_FRUSTUM;
+            }
+            if (bConeCullEnabled)
+            {
+                Phase1MeshletCullFlags |= MESHLET_CULL_FLAG_CONE;
+            }
+            const uint32_t Phase2MeshletCullFlags = Phase1MeshletCullFlags | MESHLET_CULL_FLAG_HIZ;
 
             FRHIViewport Viewport{};
             Viewport.X = 0.0f;
@@ -784,30 +1302,64 @@ int FApplication::Run()
             Scissor.Height = Extent.Height;
 
             // =================================================================
-            // 1. PrepareFrame + Phase 1 Cull + Mesh-Batched 合批压缩
+            // 0. GPU-Driven 3-Cascade CSM 阴影剔除与深度光栅化 Pass
             // =================================================================
             CmdList->BeginGpuTimestamp("FrameTotal");
+            if (bShadowsEnabled)
+            {
+                CascadedShadowMap.RecordShadowPass(CmdList, FrameSlot, GeometryPool, GpuScene);
+            }
+
+            // =================================================================
+            // 1. PrepareFrame + Phase 1 Cull + 合批压缩 / Task Work 生成
+            // =================================================================
             CmdList->BeginGpuTimestamp("Phase1Cull");
             CmdList->BeginDebugLabel("TwoPhaseCullPhase1Pass");
 
-            // 1a. GPU 端重置 CullStatsBuf 并初始化 Phase 1 / Phase 2 按网格间接绘制命令
+            // 1a. GPU 端重置 CullStatsBuf 并初始化 Phase 1 / Phase 2 间接命令缓冲
             CmdList->BindPipeline(PrepareFramePipeline.get());
             CmdList->BindBindlessResources(PrepareFramePipeline.get());
 
             FMeshBatchHelperPushConstants PreparePC{};
             PreparePC.MeshInfoBufferAddr = GpuScene.GetMeshInfoBufferPtr();
-            PreparePC.Phase1MeshCmdAddr = GpuScene.GetPhase1MeshCmdBufferPtr(FrameSlot);
-            PreparePC.Phase2MeshCmdAddr = bOcclusionEnabled
+            PreparePC.Phase1MeshCmdAddr = bUseMeshShader
+                ? TGpuPtr<FDrawIndexedIndirectCommand>{}
+                : GpuScene.GetPhase1MeshCmdBufferPtr(FrameSlot);
+            PreparePC.Phase2MeshCmdAddr = (!bUseMeshShader && bOcclusionEnabled)
                 ? GpuScene.GetPhase2MeshCmdBufferPtr(FrameSlot)
                 : TGpuPtr<FDrawIndexedIndirectCommand>{};
+            PreparePC.Phase1TaskCmdAddr = bUseMeshShader
+                ? GpuScene.GetPhase1TaskCmdBufferPtr(FrameSlot)
+                : TGpuPtr<FDrawMeshTasksIndirectCommand>{};
+            PreparePC.Phase2TaskCmdAddr = (bUseMeshShader && bOcclusionEnabled)
+                ? GpuScene.GetPhase2TaskCmdBufferPtr(FrameSlot)
+                : TGpuPtr<FDrawMeshTasksIndirectCommand>{};
             PreparePC.StatsBufferBindlessId = GpuScene.GetCullStatsBindlessId(FrameSlot);
-            PreparePC.MeshCount = MeshCount;
+            PreparePC.MeshCount = bUseMeshShader ? 0U : MeshCount;
             PreparePC.InstanceCount = InstanceCount;
 
             CmdList->PushConstants(0, sizeof(FMeshBatchHelperPushConstants), &PreparePC);
-            CmdList->Dispatch(MeshGroupCountX, 1U, 1U);
+            CmdList->Dispatch(bUseMeshShader ? 1U : MeshGroupCountX, 1U, 1U);
 
-            if (bOcclusionEnabled)
+            if (bUseMeshShader)
+            {
+                if (bOcclusionEnabled)
+                {
+                    CmdList->BufferBarrier({
+                        { CullStatsBuf,     ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
+                        { Phase1TaskCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
+                        { Phase2TaskCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess }
+                    });
+                }
+                else
+                {
+                    CmdList->BufferBarrier({
+                        { CullStatsBuf,     ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
+                        { Phase1TaskCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess }
+                    });
+                }
+            }
+            else if (bOcclusionEnabled)
             {
                 CmdList->BufferBarrier({
                     { CullStatsBuf,     ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
@@ -823,7 +1375,7 @@ int FApplication::Run()
                 });
             }
 
-            // 1b. Phase 1 Cull: 当前帧视锥剔除 + 上一帧 Hi-Z 重投影 + Wave 标量化按 MeshId 合批
+            // 1b. Phase 1 Cull: 当前帧视锥剔除 + 上一帧 Hi-Z 重投影 + 合批或 Task Work 发射
             CmdList->BindPipeline(CullPhase1Pipeline.get());
             CmdList->BindBindlessResources(CullPhase1Pipeline.get());
 
@@ -839,54 +1391,80 @@ int FApplication::Run()
             Phase1CullPC.HiZSamplerBindlessId = HiZPyramid.GetHiZMinSamplerSlot();
             Phase1CullPC.InstanceCount = InstanceCount;
             Phase1CullPC.CullFlags = CullFlags;
+            Phase1CullPC.TaskWorkBufferAddr = GpuScene.GetPhase1TaskWorkBufferPtr(FrameSlot);
+            Phase1CullPC.TaskCmdBufBindlessId = GpuScene.GetPhase1TaskCmdBindlessId(FrameSlot);
+            Phase1CullPC.bEmitTaskWork = bUseMeshShader ? 1U : 0U;
 
             CmdList->PushConstants(0, sizeof(FTwoPhaseCullPushConstants), &Phase1CullPC);
             CmdList->Dispatch(DispatchGroupCountX, 1U, 1U);
 
-            if (bOcclusionEnabled)
+            if (bUseMeshShader)
             {
-                CmdList->BufferBarrier({
-                    { Phase1MeshCmdBuf,   ERHIResourceState::UnorderedAccess, ERHIResourceState::ComputeShaderResource },
-                    { CullStatsBuf,       ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
-                    { Phase1VisibleBuf,   ERHIResourceState::UnorderedAccess, ERHIResourceState::ShaderResource },
-                    { VisibilityStateBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ComputeShaderResource }
-                });
+                if (bOcclusionEnabled)
+                {
+                    CmdList->BufferBarrier({
+                        { Phase1TaskCmdBuf,   ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
+                        { Phase1TaskWorkBuf,  ERHIResourceState::UnorderedAccess, ERHIResourceState::ShaderResource },
+                        { CullStatsBuf,       ERHIResourceState::UnorderedAccess, ERHIResourceState::TaskShaderUnorderedAccess },
+                        { VisibilityStateBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ComputeShaderResource }
+                    });
+                }
+                else
+                {
+                    CmdList->BufferBarrier({
+                        { Phase1TaskCmdBuf,  ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
+                        { Phase1TaskWorkBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ShaderResource },
+                        { CullStatsBuf,      ERHIResourceState::UnorderedAccess, ERHIResourceState::TaskShaderUnorderedAccess }
+                    });
+                }
             }
             else
             {
-                CmdList->BufferBarrier({
-                    { Phase1MeshCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ComputeShaderResource },
-                    { CullStatsBuf,     ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
-                    { Phase1VisibleBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ShaderResource }
-                });
-            }
+                if (bOcclusionEnabled)
+                {
+                    CmdList->BufferBarrier({
+                        { Phase1MeshCmdBuf,   ERHIResourceState::UnorderedAccess, ERHIResourceState::ComputeShaderResource },
+                        { CullStatsBuf,       ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
+                        { Phase1VisibleBuf,   ERHIResourceState::UnorderedAccess, ERHIResourceState::ShaderResource },
+                        { VisibilityStateBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ComputeShaderResource }
+                    });
+                }
+                else
+                {
+                    CmdList->BufferBarrier({
+                        { Phase1MeshCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ComputeShaderResource },
+                        { CullStatsBuf,     ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
+                        { Phase1VisibleBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ShaderResource }
+                    });
+                }
 
-            // 1c. CompactPhase1: 剔除空网格并输出紧凑的多实例间接绘制命令 (<= MeshCount 条)
-            CmdList->BindPipeline(CompactPhase1Pipeline.get());
-            CmdList->BindBindlessResources(CompactPhase1Pipeline.get());
+                // 1c. CompactPhase1: 剔除空网格并输出紧凑的多实例间接绘制命令 (<= MeshCount 条)
+                CmdList->BindPipeline(CompactPhase1Pipeline.get());
+                CmdList->BindBindlessResources(CompactPhase1Pipeline.get());
 
-            FMeshBatchHelperPushConstants CompactP1PC{};
-            CompactP1PC.Phase1MeshCmdAddr = GpuScene.GetPhase1MeshCmdBufferPtr(FrameSlot);
-            CompactP1PC.CompactCmdDstAddr = GpuScene.GetPhase1CompactCmdBufferPtr(FrameSlot);
-            CompactP1PC.StatsBufferBindlessId = GpuScene.GetCullStatsBindlessId(FrameSlot);
-            CompactP1PC.MeshCount = MeshCount;
+                FMeshBatchHelperPushConstants CompactP1PC{};
+                CompactP1PC.Phase1MeshCmdAddr = GpuScene.GetPhase1MeshCmdBufferPtr(FrameSlot);
+                CompactP1PC.CompactCmdDstAddr = GpuScene.GetPhase1CompactCmdBufferPtr(FrameSlot);
+                CompactP1PC.StatsBufferBindlessId = GpuScene.GetCullStatsBindlessId(FrameSlot);
+                CompactP1PC.MeshCount = MeshCount;
 
-            CmdList->PushConstants(0, sizeof(FMeshBatchHelperPushConstants), &CompactP1PC);
-            CmdList->Dispatch(MeshGroupCountX, 1U, 1U);
+                CmdList->PushConstants(0, sizeof(FMeshBatchHelperPushConstants), &CompactP1PC);
+                CmdList->Dispatch(MeshGroupCountX, 1U, 1U);
 
-            if (bOcclusionEnabled)
-            {
-                CmdList->BufferBarrier({
-                    { Phase1CompactCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
-                    { CullStatsBuf,        ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument }
-                });
-            }
-            else
-            {
-                CmdList->BufferBarrier({
-                    { Phase1CompactCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
-                    { CullStatsBuf,        ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectAndTransferSrc }
-                });
+                if (bOcclusionEnabled)
+                {
+                    CmdList->BufferBarrier({
+                        { Phase1CompactCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
+                        { CullStatsBuf,        ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument }
+                    });
+                }
+                else
+                {
+                    CmdList->BufferBarrier({
+                        { Phase1CompactCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
+                        { CullStatsBuf,        ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectAndTransferSrc }
+                    });
+                }
             }
 
             CmdList->EndDebugLabel();
@@ -896,20 +1474,46 @@ int FApplication::Run()
             // 3. Phase 1 Draw: 清屏并绘制全部遮挡体与上一帧可见实例
             // =================================================================
             CmdList->BeginGpuTimestamp("Phase1Draw");
-            CmdList->ResourceBarrier({
-                { DepthTexture.get(), DepthTextureState, ERHIResourceState::DepthStencilWrite }
-            });
-            DepthTextureState = ERHIResourceState::DepthStencilWrite;
+            if (bUseVisBuffer)
+            {
+                CmdList->ResourceBarrier({
+                    { DepthTexture.get(), DepthTextureState, ERHIResourceState::DepthStencilWrite },
+                    { VisBufferTexture.get(), VisBufferTextureState, ERHIResourceState::ColorAttachment }
+                });
+                DepthTextureState = ERHIResourceState::DepthStencilWrite;
+                VisBufferTextureState = ERHIResourceState::ColorAttachment;
+            }
+            else
+            {
+                CmdList->ResourceBarrier({
+                    { DepthTexture.get(), DepthTextureState, ERHIResourceState::DepthStencilWrite }
+                });
+                DepthTextureState = ERHIResourceState::DepthStencilWrite;
+            }
 
             {
                 FRHIColorAttachment ColorAttachment{};
-                ColorAttachment.TextureView = Swapchain->GetCurrentTextureView();
-                ColorAttachment.LoadOp = ERHILoadOp::Clear;
-                ColorAttachment.StoreOp = ERHIStoreOp::Store;
-                ColorAttachment.ClearValue[0] = 0.08f;
-                ColorAttachment.ClearValue[1] = 0.14f;
-                ColorAttachment.ClearValue[2] = 0.26f;
-                ColorAttachment.ClearValue[3] = 1.0f;
+                if (bUseVisBuffer)
+                {
+                    ColorAttachment.TextureView = VisBufferTexture->GetDefaultView();
+                    ColorAttachment.LoadOp = ERHILoadOp::Clear;
+                    ColorAttachment.StoreOp = ERHIStoreOp::Store;
+                    ColorAttachment.bUseUintClear = true;
+                    ColorAttachment.ClearUint[0] = 0U;
+                    ColorAttachment.ClearUint[1] = 0U;
+                    ColorAttachment.ClearUint[2] = 0U;
+                    ColorAttachment.ClearUint[3] = 0U;
+                }
+                else
+                {
+                    ColorAttachment.TextureView = Swapchain->GetCurrentTextureView();
+                    ColorAttachment.LoadOp = ERHILoadOp::Clear;
+                    ColorAttachment.StoreOp = ERHIStoreOp::Store;
+                    ColorAttachment.ClearValue[0] = 0.08f;
+                    ColorAttachment.ClearValue[1] = 0.14f;
+                    ColorAttachment.ClearValue[2] = 0.26f;
+                    ColorAttachment.ClearValue[3] = 1.0f;
+                }
 
                 FRHIDepthAttachment DepthAttachment{};
                 DepthAttachment.TextureView = DepthTexture->GetDefaultView();
@@ -927,32 +1531,72 @@ int FApplication::Run()
                 RenderingInfo.ColorAttachmentCount = 1;
                 RenderingInfo.DepthAttachment = &DepthAttachment;
 
-                CmdList->BeginDebugLabel("Phase1BindlessPbrPass");
+                const char* Phase1Label = bUseVisBuffer
+                    ? (bUseMeshShader ? "Phase1VisBufferMeshShaderPass" : "Phase1VisBufferIndirectPass")
+                    : (bUseMeshShader ? "Phase1MeshShaderPbrPass" : "Phase1BindlessPbrPass");
+                CmdList->BeginDebugLabel(Phase1Label);
                 CmdList->BeginRendering(RenderingInfo);
                 CmdList->SetViewport(Viewport);
                 CmdList->SetScissor(Scissor);
 
-                CmdList->BindPipeline(BindlessPbrPipeline.get());
-                CmdList->BindBindlessResources(BindlessPbrPipeline.get());
-                CmdList->BindIndexBuffer(GeometryPool.GetIndexBuffer(), 0, ERHIIndexType::UInt32);
+                if (bUseMeshShader)
+                {
+                    FRHIPipeline* Phase1Pipeline = bUseVisBuffer
+                        ? VisBufferWriteMeshletPipeline.get()
+                        : MeshletPbrPipeline.get();
+                    CmdList->BindPipeline(Phase1Pipeline);
+                    CmdList->BindBindlessResources(Phase1Pipeline);
 
-                FBindlessPbrPushConstants PbrPC{};
-                PbrPC.VertexBufferAddr = GeometryPool.GetVertexBufferPtr();
-                PbrPC.FrameDataAddr = FrameDataBuffers[FrameSlot].GetGpuPtr();
-                PbrPC.InstanceBufferAddr = GpuScene.GetInstanceBufferPtr();
-                PbrPC.MaterialBufferAddr = MaterialManager.GetMaterialBufferPtr();
-                PbrPC.VisibleIdBufferAddr = GpuScene.GetPhase1VisibleIdBufferPtr(FrameSlot);
-                PbrPC.PassPhase = 1U;
-                PbrPC.VizMode = static_cast<uint32_t>(ActiveVizMode);
+                    FMeshletPbrPushConstants MeshPC{};
+                    MeshPC.VertexBufferAddr = GeometryPool.GetVertexBufferPtr();
+                    MeshPC.FrameDataAddr = FrameDataBuffers[FrameSlot].GetGpuPtr();
+                    MeshPC.InstanceBufferAddr = GpuScene.GetInstanceBufferPtr();
+                    MeshPC.MaterialBufferAddr = MaterialManager.GetMaterialBufferPtr();
+                    MeshPC.MeshletBufferAddr = GeometryPool.GetMeshletBufferPtr();
+                    MeshPC.MeshletVertexBufferAddr = GeometryPool.GetMeshletVertexBufferPtr();
+                    MeshPC.MeshletTriangleBufferAddr = GeometryPool.GetMeshletTriangleBufferPtr();
+                    MeshPC.TaskWorkBufferAddr = GpuScene.GetPhase1TaskWorkBufferPtr(FrameSlot);
+                    MeshPC.StatsBufferBindlessId = GpuScene.GetCullStatsBindlessId(FrameSlot);
+                    MeshPC.HiZTexBindlessId = HiZPyramid.GetFullChainSampledSlot();
+                    MeshPC.HiZSamplerBindlessId = HiZPyramid.GetHiZMinSamplerSlot();
+                    MeshPC.PassPhase = 1U;
+                    MeshPC.VizMode = static_cast<uint32_t>(ActiveVizMode);
+                    MeshPC.MeshletCullFlags = Phase1MeshletCullFlags;
 
-                CmdList->PushConstants(0, sizeof(FBindlessPbrPushConstants), &PbrPC);
-                CmdList->DrawIndexedIndirectCount(
-                    Phase1CompactCmdBuf,
-                    0,
-                    CullStatsBuf,
-                    0,
-                    MeshCount,
-                    sizeof(FDrawIndexedIndirectCommand));
+                    CmdList->PushConstants(0, sizeof(FMeshletPbrPushConstants), &MeshPC);
+                    CmdList->DrawMeshTasksIndirect(
+                        Phase1TaskCmdBuf,
+                        0,
+                        1U,
+                        sizeof(FDrawMeshTasksIndirectCommand));
+                }
+                else
+                {
+                    FRHIPipeline* Phase1Pipeline = bUseVisBuffer
+                        ? VisBufferWriteIndirectPipeline.get()
+                        : BindlessPbrPipeline.get();
+                    CmdList->BindPipeline(Phase1Pipeline);
+                    CmdList->BindBindlessResources(Phase1Pipeline);
+                    CmdList->BindIndexBuffer(GeometryPool.GetIndexBuffer(), 0, ERHIIndexType::UInt32);
+
+                    FBindlessPbrPushConstants PbrPC{};
+                    PbrPC.VertexBufferAddr = GeometryPool.GetVertexBufferPtr();
+                    PbrPC.FrameDataAddr = FrameDataBuffers[FrameSlot].GetGpuPtr();
+                    PbrPC.InstanceBufferAddr = GpuScene.GetInstanceBufferPtr();
+                    PbrPC.MaterialBufferAddr = MaterialManager.GetMaterialBufferPtr();
+                    PbrPC.VisibleIdBufferAddr = GpuScene.GetPhase1VisibleIdBufferPtr(FrameSlot);
+                    PbrPC.PassPhase = 1U;
+                    PbrPC.VizMode = static_cast<uint32_t>(ActiveVizMode);
+
+                    CmdList->PushConstants(0, sizeof(FBindlessPbrPushConstants), &PbrPC);
+                    CmdList->DrawIndexedIndirectCount(
+                        Phase1CompactCmdBuf,
+                        0,
+                        CullStatsBuf,
+                        0,
+                        MeshCount,
+                        sizeof(FDrawIndexedIndirectCommand));
+                }
 
                 CmdList->EndRendering();
                 CmdList->EndDebugLabel();
@@ -984,7 +1628,11 @@ int FApplication::Run()
                 CmdList->BeginDebugLabel("TwoPhaseCullPhase2Pass");
 
                 CmdList->BufferBarrier({
-                    { CullStatsBuf, ERHIResourceState::IndirectArgument, ERHIResourceState::UnorderedAccess }
+                    {
+                        CullStatsBuf,
+                        bUseMeshShader ? ERHIResourceState::TaskShaderUnorderedAccess : ERHIResourceState::IndirectArgument,
+                        ERHIResourceState::UnorderedAccess
+                    }
                 });
 
                 CmdList->BindPipeline(CullPhase2Pipeline.get());
@@ -1002,17 +1650,31 @@ int FApplication::Run()
                 Phase2CullPC.HiZSamplerBindlessId = HiZPyramid.GetHiZMinSamplerSlot();
                 Phase2CullPC.InstanceCount = InstanceCount;
                 Phase2CullPC.CullFlags = CullFlags;
+                Phase2CullPC.TaskWorkBufferAddr = GpuScene.GetPhase2TaskWorkBufferPtr(FrameSlot);
+                Phase2CullPC.TaskCmdBufBindlessId = GpuScene.GetPhase2TaskCmdBindlessId(FrameSlot);
+                Phase2CullPC.bEmitTaskWork = bUseMeshShader ? 1U : 0U;
 
                 CmdList->PushConstants(0, sizeof(FTwoPhaseCullPushConstants), &Phase2CullPC);
                 CmdList->Dispatch(DispatchGroupCountX, 1U, 1U);
 
-                CmdList->BufferBarrier({
-                    { Phase2MeshCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ComputeShaderResource },
-                    { CullStatsBuf,     ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
-                    { Phase2VisibleBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ShaderResource }
-                });
+                if (bUseMeshShader)
+                {
+                    CmdList->BufferBarrier({
+                        { Phase2TaskCmdBuf,  ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
+                        { Phase2TaskWorkBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ShaderResource },
+                        { CullStatsBuf,      ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess }
+                    });
+                }
+                else
+                {
+                    CmdList->BufferBarrier({
+                        { Phase2MeshCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ComputeShaderResource },
+                        { CullStatsBuf,     ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
+                        { Phase2VisibleBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::ShaderResource }
+                    });
+                }
 
-                // CompactPhase2: 压缩非空网格命令 + 当 Phase2DrawnInstances==0 时写 (0,0,0) 跳过 Post-HiZ
+                // CompactPhase2: Indirect 模式下压缩非空网格命令；双模式下均根据 Phase2DrawnInstances 生成 Post-HiZ 调度表
                 CmdList->BindPipeline(CompactPhase2Pipeline.get());
                 CmdList->BindBindlessResources(CompactPhase2Pipeline.get());
 
@@ -1021,36 +1683,60 @@ int FApplication::Run()
                 CompactP2PC.CompactCmdDstAddr = GpuScene.GetPhase2CompactCmdBufferPtr(FrameSlot);
                 CompactP2PC.PostHiZDispatchAddr = GpuScene.GetPostHiZDispatchBufferPtr(FrameSlot);
                 CompactP2PC.StatsBufferBindlessId = GpuScene.GetCullStatsBindlessId(FrameSlot);
-                CompactP2PC.MeshCount = MeshCount;
+                CompactP2PC.MeshCount = bUseMeshShader ? 0U : MeshCount;
                 CompactP2PC.HiZWidth = HiZPyramid.GetWidth();
                 CompactP2PC.HiZHeight = HiZPyramid.GetHeight();
                 CompactP2PC.HiZMipCount = HiZPyramid.GetMipCount();
                 CompactP2PC.HiZEvenMipSteps = HiZPyramid.GetEvenMipSteps();
-                CompactP2PC.ForcePostHiZ = Config.bDisablePostHiZSkip ? 1U : 0U;
+                CompactP2PC.ForcePostHiZ = bPostHiZSkipEnabled ? 0U : 1U;
 
                 CmdList->PushConstants(0, sizeof(FMeshBatchHelperPushConstants), &CompactP2PC);
-                CmdList->Dispatch(MeshGroupCountX, 1U, 1U);
+                CmdList->Dispatch(bUseMeshShader ? 1U : MeshGroupCountX, 1U, 1U);
 
-                CmdList->BufferBarrier({
-                    { Phase2CompactCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
-                    { CullStatsBuf,        ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectAndTransferSrc },
-                    { PostHiZDispatchBuf,  ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument }
-                });
+                if (bUseMeshShader)
+                {
+                    CmdList->BufferBarrier({
+                        { CullStatsBuf,       ERHIResourceState::UnorderedAccess, ERHIResourceState::TaskShaderUnorderedAccess },
+                        { PostHiZDispatchBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument }
+                    });
+                }
+                else
+                {
+                    CmdList->BufferBarrier({
+                        { Phase2CompactCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
+                        { CullStatsBuf,        ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectAndTransferSrc },
+                        { PostHiZDispatchBuf,  ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument }
+                    });
+                }
 
                 CmdList->EndDebugLabel();
                 CmdList->EndGpuTimestamp("Phase2Cull");
 
-                // 4c. Phase 2 Draw: 保留 Phase 1 颜色与深度 (LoadOp::Load) 补绘全部新显露物体
+                // 4c. Phase 2 Draw: 保留 Phase 1 颜色/VisBuffer 与深度 (LoadOp::Load) 补绘全部新显露物体
                 CmdList->BeginGpuTimestamp("Phase2Draw");
-                CmdList->ResourceBarrier({
-                    { DepthTexture.get(), DepthTextureState, ERHIResourceState::DepthStencilWrite },
-                    { Swapchain->GetCurrentTexture(), ERHIResourceState::ColorAttachment, ERHIResourceState::ColorAttachment }
-                });
-                DepthTextureState = ERHIResourceState::DepthStencilWrite;
+                if (bUseVisBuffer)
+                {
+                    CmdList->ResourceBarrier({
+                        { DepthTexture.get(), DepthTextureState, ERHIResourceState::DepthStencilWrite },
+                        { VisBufferTexture.get(), VisBufferTextureState, ERHIResourceState::ColorAttachment }
+                    });
+                    DepthTextureState = ERHIResourceState::DepthStencilWrite;
+                    VisBufferTextureState = ERHIResourceState::ColorAttachment;
+                }
+                else
+                {
+                    CmdList->ResourceBarrier({
+                        { DepthTexture.get(), DepthTextureState, ERHIResourceState::DepthStencilWrite },
+                        { Swapchain->GetCurrentTexture(), ERHIResourceState::ColorAttachment, ERHIResourceState::ColorAttachment }
+                    });
+                    DepthTextureState = ERHIResourceState::DepthStencilWrite;
+                }
 
                 {
                     FRHIColorAttachment ColorAttachment{};
-                    ColorAttachment.TextureView = Swapchain->GetCurrentTextureView();
+                    ColorAttachment.TextureView = bUseVisBuffer
+                        ? VisBufferTexture->GetDefaultView()
+                        : Swapchain->GetCurrentTextureView();
                     ColorAttachment.LoadOp = ERHILoadOp::Load;
                     ColorAttachment.StoreOp = ERHIStoreOp::Store;
 
@@ -1067,33 +1753,73 @@ int FApplication::Run()
                     RenderingInfo.ColorAttachmentCount = 1;
                     RenderingInfo.DepthAttachment = &DepthAttachment;
 
-                    CmdList->BeginDebugLabel("Phase2DisocclusionBindlessPbrPass");
+                    const char* Phase2Label = bUseVisBuffer
+                        ? (bUseMeshShader ? "Phase2DisocclusionVisBufferMeshPass" : "Phase2DisocclusionVisBufferIndirectPass")
+                        : (bUseMeshShader ? "Phase2DisocclusionMeshShaderPass" : "Phase2DisocclusionBindlessPbrPass");
+                    CmdList->BeginDebugLabel(Phase2Label);
                     CmdList->BeginRendering(RenderingInfo);
                     CmdList->SetViewport(Viewport);
                     CmdList->SetScissor(Scissor);
 
-                    CmdList->BindPipeline(BindlessPbrPipeline.get());
-                    CmdList->BindBindlessResources(BindlessPbrPipeline.get());
-                    CmdList->BindIndexBuffer(GeometryPool.GetIndexBuffer(), 0, ERHIIndexType::UInt32);
+                    if (bUseMeshShader)
+                    {
+                        FRHIPipeline* Phase2Pipeline = bUseVisBuffer
+                            ? VisBufferWriteMeshletPipeline.get()
+                            : MeshletPbrPipeline.get();
+                        CmdList->BindPipeline(Phase2Pipeline);
+                        CmdList->BindBindlessResources(Phase2Pipeline);
 
-                    FBindlessPbrPushConstants PbrPC{};
-                    PbrPC.VertexBufferAddr = GeometryPool.GetVertexBufferPtr();
-                    PbrPC.FrameDataAddr = FrameDataBuffers[FrameSlot].GetGpuPtr();
-                    PbrPC.InstanceBufferAddr = GpuScene.GetInstanceBufferPtr();
-                    PbrPC.MaterialBufferAddr = MaterialManager.GetMaterialBufferPtr();
-                    PbrPC.VisibleIdBufferAddr = GpuScene.GetPhase2VisibleIdBufferPtr(FrameSlot);
-                    PbrPC.PassPhase = 2U;
-                    PbrPC.VizMode = static_cast<uint32_t>(ActiveVizMode);
+                        FMeshletPbrPushConstants MeshPC{};
+                        MeshPC.VertexBufferAddr = GeometryPool.GetVertexBufferPtr();
+                        MeshPC.FrameDataAddr = FrameDataBuffers[FrameSlot].GetGpuPtr();
+                        MeshPC.InstanceBufferAddr = GpuScene.GetInstanceBufferPtr();
+                        MeshPC.MaterialBufferAddr = MaterialManager.GetMaterialBufferPtr();
+                        MeshPC.MeshletBufferAddr = GeometryPool.GetMeshletBufferPtr();
+                        MeshPC.MeshletVertexBufferAddr = GeometryPool.GetMeshletVertexBufferPtr();
+                        MeshPC.MeshletTriangleBufferAddr = GeometryPool.GetMeshletTriangleBufferPtr();
+                        MeshPC.TaskWorkBufferAddr = GpuScene.GetPhase2TaskWorkBufferPtr(FrameSlot);
+                        MeshPC.StatsBufferBindlessId = GpuScene.GetCullStatsBindlessId(FrameSlot);
+                        MeshPC.HiZTexBindlessId = HiZPyramid.GetFullChainSampledSlot();
+                        MeshPC.HiZSamplerBindlessId = HiZPyramid.GetHiZMinSamplerSlot();
+                        MeshPC.PassPhase = 2U;
+                        MeshPC.VizMode = static_cast<uint32_t>(ActiveVizMode);
+                        MeshPC.MeshletCullFlags = Phase2MeshletCullFlags;
 
-                    CmdList->PushConstants(0, sizeof(FBindlessPbrPushConstants), &PbrPC);
-                    // CountOffset = 4 指向 FGpuCullStats::Phase2DrawCallCount (<= MeshCount)
-                    CmdList->DrawIndexedIndirectCount(
-                        Phase2CompactCmdBuf,
-                        0,
-                        CullStatsBuf,
-                        sizeof(uint32_t),
-                        MeshCount,
-                        sizeof(FDrawIndexedIndirectCommand));
+                        CmdList->PushConstants(0, sizeof(FMeshletPbrPushConstants), &MeshPC);
+                        CmdList->DrawMeshTasksIndirect(
+                            Phase2TaskCmdBuf,
+                            0,
+                            1U,
+                            sizeof(FDrawMeshTasksIndirectCommand));
+                    }
+                    else
+                    {
+                        FRHIPipeline* Phase2Pipeline = bUseVisBuffer
+                            ? VisBufferWriteIndirectPipeline.get()
+                            : BindlessPbrPipeline.get();
+                        CmdList->BindPipeline(Phase2Pipeline);
+                        CmdList->BindBindlessResources(Phase2Pipeline);
+                        CmdList->BindIndexBuffer(GeometryPool.GetIndexBuffer(), 0, ERHIIndexType::UInt32);
+
+                        FBindlessPbrPushConstants PbrPC{};
+                        PbrPC.VertexBufferAddr = GeometryPool.GetVertexBufferPtr();
+                        PbrPC.FrameDataAddr = FrameDataBuffers[FrameSlot].GetGpuPtr();
+                        PbrPC.InstanceBufferAddr = GpuScene.GetInstanceBufferPtr();
+                        PbrPC.MaterialBufferAddr = MaterialManager.GetMaterialBufferPtr();
+                        PbrPC.VisibleIdBufferAddr = GpuScene.GetPhase2VisibleIdBufferPtr(FrameSlot);
+                        PbrPC.PassPhase = 2U;
+                        PbrPC.VizMode = static_cast<uint32_t>(ActiveVizMode);
+
+                        CmdList->PushConstants(0, sizeof(FBindlessPbrPushConstants), &PbrPC);
+                        // CountOffset = 4 指向 FGpuCullStats::Phase2DrawCallCount (<= MeshCount)
+                        CmdList->DrawIndexedIndirectCount(
+                            Phase2CompactCmdBuf,
+                            0,
+                            CullStatsBuf,
+                            sizeof(uint32_t),
+                            MeshCount,
+                            sizeof(FDrawIndexedIndirectCommand));
+                    }
 
                     CmdList->EndRendering();
                     CmdList->EndDebugLabel();
@@ -1135,7 +1861,61 @@ int FApplication::Run()
             }
 
             // =================================================================
-            // 5. 可选 Hi-Z 深度金字塔全屏调试可视化 Pass (--viz hiz 或按 3 键)
+            // 5. 64-Bit Visibility Buffer 全屏延迟材质重建与解析梯度 PBR 着色 Pass
+            // =================================================================
+            if (bUseVisBuffer && ActiveVizMode != EDebugVizMode::HiZ)
+            {
+                CmdList->BeginGpuTimestamp("VisBufferShade");
+                CmdList->ResourceBarrier({
+                    { VisBufferTexture.get(), VisBufferTextureState, ERHIResourceState::ShaderResource }
+                });
+                VisBufferTextureState = ERHIResourceState::ShaderResource;
+
+                FRHIColorAttachment ColorAttachment{};
+                ColorAttachment.TextureView = Swapchain->GetCurrentTextureView();
+                ColorAttachment.LoadOp = ERHILoadOp::DontCare;
+                ColorAttachment.StoreOp = ERHIStoreOp::Store;
+
+                FRHIRenderingInfo RenderingInfo{};
+                RenderingInfo.RenderArea = { 0, 0, Extent.Width, Extent.Height };
+                RenderingInfo.LayerCount = 1;
+                RenderingInfo.ColorAttachments = &ColorAttachment;
+                RenderingInfo.ColorAttachmentCount = 1;
+                RenderingInfo.DepthAttachment = nullptr;
+
+                CmdList->BeginDebugLabel("VisBufferFullscreenMaterialPass");
+                CmdList->BeginRendering(RenderingInfo);
+                CmdList->SetViewport(Viewport);
+                CmdList->SetScissor(Scissor);
+
+                CmdList->BindPipeline(VisBufferShadePipeline.get());
+                CmdList->BindBindlessResources(VisBufferShadePipeline.get());
+
+                FVisBufferShadePushConstants ShadePC{};
+                ShadePC.VertexBufferAddr = GeometryPool.GetVertexBufferPtr();
+                ShadePC.IndexBufferAddr = GeometryPool.GetIndexBufferPtr();
+                ShadePC.FrameDataAddr = FrameDataBuffers[FrameSlot].GetGpuPtr();
+                ShadePC.InstanceBufferAddr = GpuScene.GetInstanceBufferPtr();
+                ShadePC.MaterialBufferAddr = MaterialManager.GetMaterialBufferPtr();
+                ShadePC.MeshInfoBufferAddr = GpuScene.GetMeshInfoBufferPtr();
+                ShadePC.MeshletBufferAddr = GeometryPool.GetMeshletBufferPtr();
+                ShadePC.MeshletVertexBufferAddr = GeometryPool.GetMeshletVertexBufferPtr();
+                ShadePC.MeshletTriangleBufferAddr = GeometryPool.GetMeshletTriangleBufferPtr();
+                ShadePC.VisBufferTexBindlessId = VisBufferBindlessSlot;
+                ShadePC.VizMode = static_cast<uint32_t>(ActiveVizMode);
+                ShadePC.ScreenWidth = Extent.Width;
+                ShadePC.ScreenHeight = Extent.Height;
+
+                CmdList->PushConstants(0, sizeof(FVisBufferShadePushConstants), &ShadePC);
+                CmdList->Draw(3U, 1U, 0U, 0U);
+
+                CmdList->EndRendering();
+                CmdList->EndDebugLabel();
+                CmdList->EndGpuTimestamp("VisBufferShade");
+            }
+
+            // =================================================================
+            // 6. 可选 Hi-Z 深度金字塔全屏调试可视化 Pass (--viz hiz 或按 3 键)
             // =================================================================
             if (ActiveVizMode == EDebugVizMode::HiZ)
             {
@@ -1179,7 +1959,21 @@ int FApplication::Run()
                 CmdList->EndDebugLabel();
             }
 
-            // 6. 将本帧剔除统计拷贝至 CPU 可读回读缓冲（已由 IndirectAndTransferSrc 屏障保证可见性）
+            // =================================================================
+            // 7. Dear ImGui Vulkan 1.3 Dynamic Rendering 实时分析面板叠加 Pass
+            // =================================================================
+            if (bShowHud && DebugHud.IsInitialized())
+            {
+                DebugHud.Render(CmdList, Swapchain);
+            }
+
+            // 8. 将本帧剔除统计拷贝至 CPU 可读回读缓冲
+            if (bUseMeshShader)
+            {
+                CmdList->BufferBarrier({
+                    { CullStatsBuf, ERHIResourceState::TaskShaderUnorderedAccess, ERHIResourceState::TransferSrc }
+                });
+            }
             CmdList->CopyBuffer(CullStatsBuf, CullStatsReadbackBuf, 0, 0, sizeof(FGpuCullStats));
             CmdList->EndGpuTimestamp("FrameTotal");
 
@@ -1198,10 +1992,12 @@ int FApplication::Run()
             }
 
             LastRenderedFrameSlot = FrameSlot;
+            SlotRecordedShadows[FrameSlot] = bShadowsEnabled;
+            bLastFrameRecordedShadows = bShadowsEnabled;
             const bool bIsLastPlannedFrame = (Config.MaxFrames > 0 && NextFrameIndex == Config.MaxFrames);
             if (bIsLastPlannedFrame || Config.MaxFrames == 0 || Config.bVerifyFrustum)
             {
-                LastCpuRefPassed = Config.bDisableFrustumCull
+                LastCpuRefPassed = !bFrustumCullEnabled
                     ? InstanceCount
                     : GpuScene.CountCpuFrustumVisible(ActiveFrustumPlanes);
             }
@@ -1286,6 +2082,42 @@ int FApplication::Run()
               << ", DrawCalls=" << DrawCalls
               << " (P1=" << Phase1DrawCalls << ", P2=" << Phase2DrawCalls << ")"
               << std::defaultfloat << std::endl;
+
+    if (ActivePipelineMode == ERenderPipelineMode::MeshShader || FinalStats.MeshletsTotal > 0U)
+    {
+        const uint32_t CulledMeshlets =
+            FinalStats.MeshletsFrustumCulled +
+            FinalStats.MeshletsConeCulled +
+            FinalStats.MeshletsHiZCulled;
+        const double CulledPercent = (FinalStats.MeshletsTotal > 0U)
+            ? (100.0 * static_cast<double>(CulledMeshlets) / static_cast<double>(FinalStats.MeshletsTotal))
+            : 0.0;
+        std::cout << "[MeshletStats] Total=" << FinalStats.MeshletsTotal
+                  << ", FrustumCulled=" << FinalStats.MeshletsFrustumCulled
+                  << ", ConeCulled=" << FinalStats.MeshletsConeCulled
+                  << ", HiZCulled=" << FinalStats.MeshletsHiZCulled
+                  << ", Emitted=" << FinalStats.MeshletsEmitted
+                  << " (" << std::fixed << std::setprecision(1) << CulledPercent << "% culled)"
+                  << std::defaultfloat << std::endl;
+    }
+
+    if (RenderedFrames > 0 && bLastFrameRecordedShadows)
+    {
+        const auto ShadowStats = CascadedShadowMap.ReadbackShadowStats(LastRenderedFrameSlot);
+        const uint32_t TotalShadowDraws =
+            ShadowStats[0].DrawCallCount + ShadowStats[1].DrawCallCount + ShadowStats[2].DrawCallCount;
+        const uint32_t TotalShadowInst =
+            ShadowStats[0].DrawnInstances + ShadowStats[1].DrawnInstances + ShadowStats[2].DrawnInstances;
+        std::cout << "[ShadowStats] C0=(Draws=" << ShadowStats[0].DrawCallCount
+                  << ", Inst=" << ShadowStats[0].DrawnInstances << ")"
+                  << ", C1=(Draws=" << ShadowStats[1].DrawCallCount
+                  << ", Inst=" << ShadowStats[1].DrawnInstances << ")"
+                  << ", C2=(Draws=" << ShadowStats[2].DrawCallCount
+                  << ", Inst=" << ShadowStats[2].DrawnInstances << ")"
+                  << ", TotalDraws=" << TotalShadowDraws
+                  << ", TotalInst=" << TotalShadowInst
+                  << std::endl;
+    }
 
     bool bFrustumVerifyFailed = false;
     if (Config.bVerifyFrustum)

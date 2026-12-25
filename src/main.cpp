@@ -57,6 +57,66 @@ namespace
             {
                 Config.bDisablePostHiZSkip = true;
             }
+            else if (Arg == "--disable-cone-cull")
+            {
+                Config.bDisableConeCull = true;
+            }
+            else if (Arg == "--disable-shadows")
+            {
+                Config.bDisableShadows = true;
+            }
+            else if (Arg == "--high-poly")
+            {
+                Config.bHighPoly = true;
+            }
+            else if (Arg == "--pipeline" && i + 1 < InArgc)
+            {
+                std::string PipeValue = InArgv[++i];
+                if (PipeValue == "indirect")
+                {
+                    Config.PipelineMode = ERenderPipelineMode::Indirect;
+                }
+                else if (PipeValue == "meshshader")
+                {
+                    Config.PipelineMode = ERenderPipelineMode::MeshShader;
+                }
+                else
+                {
+                    throw std::runtime_error("错误：不支持的 --pipeline 参数值: " + PipeValue + "（仅支持 indirect | meshshader）");
+                }
+            }
+            else if (Arg == "--pipeline=indirect")
+            {
+                Config.PipelineMode = ERenderPipelineMode::Indirect;
+            }
+            else if (Arg == "--pipeline=meshshader")
+            {
+                Config.PipelineMode = ERenderPipelineMode::MeshShader;
+            }
+            else if (Arg == "--render-path" && i + 1 < InArgc)
+            {
+                std::string PathValue = InArgv[++i];
+                if (PathValue == "forward")
+                {
+                    Config.RenderPath = ERenderPath::Forward;
+                }
+                else if (PathValue == "visbuffer")
+                {
+                    Config.RenderPath = ERenderPath::VisBuffer;
+                }
+                else
+                {
+                    throw std::runtime_error("错误：不支持的 --render-path 参数值: " + PathValue + "（仅支持 forward | visbuffer）");
+                }
+            }
+            else if (Arg == "--render-path=forward")
+            {
+                Config.RenderPath = ERenderPath::Forward;
+            }
+            else if (Arg == "--render-path=visbuffer")
+            {
+                Config.RenderPath = ERenderPath::VisBuffer;
+            }
             else if (Arg == "--test-disocclusion")
             {
                 Config.bTestDisocclusion = true;
@@ -92,9 +152,21 @@ namespace
                 {
                     Config.VizMode = EDebugVizMode::HiZ;
                 }
+                else if (VizValue == "meshlets")
+                {
+                    Config.VizMode = EDebugVizMode::Meshlets;
+                }
+                else if (VizValue == "visbuffer")
+                {
+                    Config.VizMode = EDebugVizMode::VisBuffer;
+                }
+                else if (VizValue == "cascades")
+                {
+                    Config.VizMode = EDebugVizMode::Cascades;
+                }
                 else
                 {
-                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz）");
+                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades）");
                 }
             }
             else if (Arg == "--viz=shaded")
@@ -109,6 +181,18 @@ namespace
             {
                 Config.VizMode = EDebugVizMode::HiZ;
             }
+            else if (Arg == "--viz=meshlets")
+            {
+                Config.VizMode = EDebugVizMode::Meshlets;
+            }
+            else if (Arg == "--viz=visbuffer")
+            {
+                Config.VizMode = EDebugVizMode::VisBuffer;
+            }
+            else if (Arg == "--viz=cascades")
+            {
+                Config.VizMode = EDebugVizMode::Cascades;
+            }
             else if (Arg == "--freeze-cull")
             {
                 Config.bFreezeCull = true;
@@ -116,6 +200,22 @@ namespace
             else if (Arg == "--verify-frustum")
             {
                 Config.bVerifyFrustum = true;
+            }
+            else if (Arg == "--headless")
+            {
+                Config.bHeadless = true;
+            }
+            else if (Arg == "--show-window")
+            {
+                Config.bShowWindow = true;
+            }
+            else if (Arg == "--hud")
+            {
+                Config.ShowHudOverride = true;
+            }
+            else if (Arg == "--no-hud")
+            {
+                Config.ShowHudOverride = false;
             }
             else if (Arg == "--descriptor-mode=buffer")
             {

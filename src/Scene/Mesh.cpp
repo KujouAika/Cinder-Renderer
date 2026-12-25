@@ -86,6 +86,86 @@ FMeshData FMeshGenerator::CreateCube(float InSize)
     return Data;
 }
 
+FMeshData FMeshGenerator::CreateSubdividedCube(float InSize, uint32_t InSubdiv)
+{
+    const uint32_t Subdiv = std::max(InSubdiv, 1U);
+    if (Subdiv == 1U)
+    {
+        return CreateCube(InSize);
+    }
+
+    FMeshData Data;
+    const uint32_t Stride = Subdiv + 1U;
+    Data.Vertices.reserve(static_cast<size_t>(6U) * Stride * Stride);
+    Data.Indices.reserve(static_cast<size_t>(6U) * Subdiv * Subdiv * 6U);
+
+    const float Half = InSize * 0.5f;
+
+    struct FFaceBasis
+    {
+        glm::vec3 Normal;
+        glm::vec3 Right;
+        glm::vec3 Up;
+    };
+
+    const FFaceBasis Faces[6] =
+    {
+        { {  0.0f,  0.0f,  1.0f }, {  1.0f,  0.0f,  0.0f }, {  0.0f,  1.0f,  0.0f } }, // +Z
+        { {  0.0f,  0.0f, -1.0f }, { -1.0f,  0.0f,  0.0f }, {  0.0f,  1.0f,  0.0f } }, // -Z
+        { {  1.0f,  0.0f,  0.0f }, {  0.0f,  0.0f, -1.0f }, {  0.0f,  1.0f,  0.0f } }, // +X
+        { { -1.0f,  0.0f,  0.0f }, {  0.0f,  0.0f,  1.0f }, {  0.0f,  1.0f,  0.0f } }, // -X
+        { {  0.0f,  1.0f,  0.0f }, {  1.0f,  0.0f,  0.0f }, {  0.0f,  0.0f, -1.0f } }, // +Y
+        { {  0.0f, -1.0f,  0.0f }, {  1.0f,  0.0f,  0.0f }, {  0.0f,  0.0f,  1.0f } }, // -Y
+    };
+
+    for (const FFaceBasis& Face : Faces)
+    {
+        const uint32_t BaseVertex = static_cast<uint32_t>(Data.Vertices.size());
+        const glm::vec3 Center = Face.Normal * Half;
+        const glm::vec4 Tangent(Face.Right, 1.0f);
+
+        for (uint32_t Row = 0; Row <= Subdiv; ++Row)
+        {
+            const float T = static_cast<float>(Row) / static_cast<float>(Subdiv);
+            const float Y = -Half + T * InSize;
+            for (uint32_t Col = 0; Col <= Subdiv; ++Col)
+            {
+                const float S = static_cast<float>(Col) / static_cast<float>(Subdiv);
+                const float X = -Half + S * InSize;
+
+                FVertex Vertex{};
+                Vertex.Position = Center + Face.Right * X + Face.Up * Y;
+                Vertex.U = S;
+                Vertex.Normal = Face.Normal;
+                Vertex.V = 1.0f - T;
+                Vertex.Tangent = Tangent;
+                Data.Vertices.push_back(Vertex);
+            }
+        }
+
+        for (uint32_t Row = 0; Row < Subdiv; ++Row)
+        {
+            for (uint32_t Col = 0; Col < Subdiv; ++Col)
+            {
+                const uint32_t I0 = BaseVertex + Row * Stride + Col;
+                const uint32_t I1 = I0 + 1U;
+                const uint32_t I2 = I0 + Stride;
+                const uint32_t I3 = I2 + 1U;
+
+                Data.Indices.push_back(I0);
+                Data.Indices.push_back(I1);
+                Data.Indices.push_back(I3);
+
+                Data.Indices.push_back(I0);
+                Data.Indices.push_back(I3);
+                Data.Indices.push_back(I2);
+            }
+        }
+    }
+
+    return Data;
+}
+
 FMeshData FMeshGenerator::CreateSphere(float InRadius, uint32_t InSlices, uint32_t InStacks)
 {
     const uint32_t Slices = std::max(InSlices, 3U);

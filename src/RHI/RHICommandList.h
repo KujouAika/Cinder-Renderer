@@ -29,6 +29,8 @@ public:
     virtual void DrawIndexed(uint32_t InIndexCount, uint32_t InInstanceCount, uint32_t InFirstIndex, int32_t InVertexOffset, uint32_t InFirstInstance) = 0;
     virtual void DrawIndexedIndirect(FRHIBuffer* InIndirectBuffer, uint64_t InOffset, uint32_t InDrawCount, uint32_t InStride) = 0;
     virtual void DrawIndexedIndirectCount(FRHIBuffer* InIndirectBuffer, uint64_t InOffset, FRHIBuffer* InCountBuffer, uint64_t InCountOffset, uint32_t InMaxDrawCount, uint32_t InStride) = 0;
+    virtual void DrawMeshTasks(uint32_t InGroupCountX, uint32_t InGroupCountY, uint32_t InGroupCountZ) = 0;
+    virtual void DrawMeshTasksIndirect(FRHIBuffer* InIndirectBuffer, uint64_t InOffset, uint32_t InDrawCount, uint32_t InStride) = 0;
     virtual void Dispatch(uint32_t InGroupCountX, uint32_t InGroupCountY, uint32_t InGroupCountZ) = 0;
     virtual void DispatchIndirect(FRHIBuffer* InIndirectBuffer, uint64_t InOffset = 0) = 0;
 

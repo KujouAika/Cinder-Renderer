@@ -42,6 +42,18 @@ void FVulkanBindlessManager::Init()
 
     LogicalDevice = DeviceRef.GetLogicalDevice();
 
+    // 当硬件与设备启用 VK_EXT_mesh_shader 时，为全 4 个 Bindless Set 及 Push Constants 开放 Task/Mesh 阶段访问权限
+    BindlessStageFlags =
+        VK_SHADER_STAGE_VERTEX_BIT |
+        VK_SHADER_STAGE_FRAGMENT_BIT |
+        VK_SHADER_STAGE_COMPUTE_BIT;
+#ifdef VK_EXT_mesh_shader
+    if (DeviceRef.SupportsMeshShader())
+    {
+        BindlessStageFlags |= VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+    }
+#endif
+
     if (Mode == ERHIDescriptorMode::DescriptorBuffer)
     {
         LoadDescriptorBufferFunctions();
@@ -130,9 +142,6 @@ void FVulkanBindlessManager::LoadDescriptorBufferFunctions()
 
 void FVulkanBindlessManager::CreateSetLayouts()
 {
-    const VkShaderStageFlags BindlessStages =
-        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
-
     struct FSetSpec
     {
         VkDescriptorType Type;
@@ -153,7 +162,7 @@ void FVulkanBindlessManager::CreateSetLayouts()
         Binding.binding = 0;
         Binding.descriptorType = Specs[SetIndex].Type;
         Binding.descriptorCount = Specs[SetIndex].Count;
-        Binding.stageFlags = BindlessStages;
+        Binding.stageFlags = BindlessStageFlags;
         Binding.pImmutableSamplers = nullptr;
 
         VkDescriptorSetLayoutCreateInfo LayoutInfo{};
@@ -192,7 +201,7 @@ void FVulkanBindlessManager::CreateSetLayouts()
 void FVulkanBindlessManager::CreatePipelineLayout()
 {
     VkPushConstantRange PushConstantRange{};
-    PushConstantRange.stageFlags = BINDLESS_PUSH_CONSTANT_STAGES;
+    PushConstantRange.stageFlags = BindlessStageFlags;
     PushConstantRange.offset = 0;
     PushConstantRange.size = BINDLESS_PUSH_CONSTANT_SIZE;
 

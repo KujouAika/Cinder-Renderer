@@ -3,21 +3,22 @@
 > 本文档用于跨对话继承项目知识，减少重复探索的 token 消耗。
 > 每次架构变更后请同步更新对应章节。
 >
-> **最后更新**: 2026-12-25 (Stage 7 / Phase V 终极优化完成)
+> **最后更新**: 2026-12-25 (Stage 11 / Phase X-A~D 全面完成: Mesh Shaders + 64-Bit VisBuffer + 3-Cascade CSM + Dear ImGui HUD)
 
 ---
 
 ## 1. 项目概览
 
-基于 Vulkan 1.3+ 的现代化 **GPU-Driven 实时渲染器**，采用后端无关 RHI 抽象层设计，完整实现了 **BDA (Buffer Device Address)**、**双模式全局 Bindless 描述符 (`VK_EXT_descriptor_buffer` + `descriptorIndexing`)**、**Reverse-Z Two-Phase Hi-Z 遮挡剔除**、**Vulkan 1.3 Sync2 零停顿 GPU 时间戳分析器** 以及 **RenderDoc In-App API 集成**。
+基于 Vulkan 1.3+ 的现代化 **GPU-Driven 实时渲染器**，采用后端无关 RHI 抽象层设计，完整实现了 **BDA (Buffer Device Address)**、**双模式全局 Bindless 描述符 (`VK_EXT_descriptor_buffer` + `descriptorIndexing`)**、**Reverse-Z Two-Phase Hi-Z 遮挡剔除**、**硬件 `VK_EXT_mesh_shader` Task+Mesh 管线 (64v/124t Meshlets)**、**64-Bit Visibility Buffer (`R32G32_UINT`) + 解析重心 `SampleGrad` 延迟材质重建**、**GPU-Driven 3-Cascade `2048²` CSM 软阴影**、**内置 Dear ImGui (`v1.91.9b`) Vulkan 1.3 Dynamic Rendering 实时分析面板**、**Vulkan 1.3 Sync2 零停顿 GPU 时间戳分析器** 以及 **RenderDoc In-App API 集成**。
 
 | 项 | 值 |
 |---|---|
 | 语言 | C++20 (Clang/LLVM-MinGW + MSVC 双编译器零警告) |
-| 图形 API | Vulkan 1.3+ (Dynamic Rendering + Sync2 + BDA + Descriptor Buffer) |
+| 图形 API | Vulkan 1.3+ (Dynamic Rendering + Sync2 + BDA + Descriptor Buffer + Mesh Shader) |
 | 构建系统 | CMake 3.25+ / Ninja / Visual Studio 2022 |
-| 窗口与输入 | SDL2 |
+| 窗口与输入 | SDL2 (定帧/无头模式默认 `SDL_WINDOW_HIDDEN` 零焦点抢占) |
 | 内存管理 | VMA (Vulkan Memory Allocator, 启用 BDA 支持) |
+| 调试 UI | 离线内置 Dear ImGui `v1.91.9b` (`CinderImGui` STATIC 库, Dynamic Rendering) |
 | Shader 工具链 | HLSL (SM 6.6) → SPIR-V (DXC `-fspv-target-env=vulkan1.3`) + `spirv-val` 自动校验 |
 | 命名风格 | Unreal Engine 风格 (详见 `docs/ProjectStyleGuide.md`) |
 
@@ -56,30 +57,42 @@ src/
 │       ├── VulkanTexture.h           # FVulkanTexture / FVulkanTextureView (支持单 Mip 视图)
 │       ├── VulkanSampler.h           # FVulkanSampler (支持 Anisotropy & MIN/MAX Reduction)
 │       └── VulkanPipeline.h          # FVulkanPipeline — Graphics & Compute 管线封装
-├── Scene/                            # CinderScene (STATIC) — GPU-Driven 场景与 Hi-Z 子系统
+├── Scene/                            # CinderScene (STATIC) — GPU-Driven 场景、Meshlet、CSM 与 Hi-Z 子系统
 │   ├── Camera.h/cpp                  # FCamera — 右手 Reverse-Z (Near=1, Far=0) 相机与视锥平面提取
-│   ├── Mesh.h/cpp                    # FVertex / FMeshData / FMeshGenerator (程序化 3D 基础网格)
-│   ├── GeometryPool.h/cpp            # FGeometryPool — 统一 MegaVertexBuffer (BDA) + MegaIndexBuffer
+│   ├── Mesh.h/cpp                    # FVertex / FMeshData / FMeshGenerator (程序化 3D 网格含 --high-poly)
+│   ├── MeshletBuilder.h/cpp          # FMeshletBuilder — 64v/124t 空间连贯 Meshlet 聚类与背面圆锥生成
+│   ├── GeometryPool.h/cpp            # FGeometryPool — MegaVertex/MegaIndex + Meshlet/Vert/Tri 缓冲池
 │   ├── TextureGenerator.h/cpp        # FTextureGenerator — 5 套 512x512 程序化 PBR 纹理 (Albedo/Normal/ORM)
 │   ├── Material.h/cpp                # FMaterialManager / FGpuMaterialData — Texture-ID Bindless 材质系统
-│   ├── GpuScene.h/cpp                # FGpuScene — 实例/网格缓冲、Two-Phase 间接命令/可见性/统计缓冲
+│   ├── GpuScene.h/cpp                # FGpuScene — 实例/网格/Indirect 合批/TaskWork/统计缓冲管理
 │   ├── HiZPyramid.h/cpp              # FHiZPyramid — 保守奇数尺寸安全 Reverse-Z R32F Hi-Z 金字塔
-│   └── SceneBuilder.h/cpp            # FSceneBuilder — 10k-50k+ 高密度城市与巨型遮挡墙生成器
+│   ├── CascadedShadowMap.h/cpp       # FCascadedShadowMap — GPU-Driven 3-Cascade 2048^2 CSM 阴影子系统
+│   └── SceneBuilder.h/cpp            # FSceneBuilder — 10k-100k+ 高密度城市与巨型遮挡墙生成器
+├── UI/                               # 实时引擎分析面板 (编译入 VulkanRenderer)
+│   └── DebugHud.h/cpp                # FDebugHud — Dear ImGui Vulkan 1.3 Dynamic Rendering HUD 与交互控制
 ├── Application/                      # VulkanRenderer (EXECUTABLE)
-│   ├── Application.h/cpp             # FApplication — 主循环、Two-Phase 渲染管线调度、统计与验证
-│   └── Window.h/cpp                  # FWindow — SDL2 窗口、键鼠输入与动态 Resize 控制
+│   ├── Application.h/cpp             # FApplication — 主循环、Phase V/X 管线调度、零停顿实时遥测与验证
+│   └── Window.h/cpp                  # FWindow — SDL2 窗口、隐藏无头模式、可选事件回调与动态 Resize
 └── ThirdParty/
-    └── VMA/vk_mem_alloc.h
+    ├── VMA/vk_mem_alloc.h
+    └── ImGui/                        # CinderImGui (STATIC) — 离线内置 Dear ImGui v1.91.9b (SDL2 + Vulkan)
 
 shaders/                              # HLSL SM 6.6 着色器 (编译输出至 ${CMAKE_BINARY_DIR}/Shaders/)
 ├── Triangle.hlsl                     # Phase I/II 基线三角形着色器
 ├── BdaMesh.hlsl                      # Stage 1 BDA 顶点拉取验证着色器
-├── BindlessPbr.hlsl                  # GPU-Driven Bindless PBR (Cook-Torrance + 法线贴图 + Phase 调试着色)
+├── BindlessPbr.hlsl                  # Indirect 前向 Bindless PBR + CSM 阴影 + 调试可视化
 ├── FrustumCull.hlsl                  # 单阶段视锥剔除参考着色器
 ├── HiZBuild.hlsl                     # 融合多级乒乓 LDS (CSMainFused) + 奇数安全 3x3 保守 MIN (CSMain)
-├── MeshBatchHelpers.hlsl             # Stage 7 合批辅助核 (CSPrepareFrame / CSCompactPhase1 / CSCompactPhase2)
-├── TwoPhaseCull.hlsl                 # Two-Phase Hi-Z 剔除 + Wave 标量化 Mesh-Batched 合批 (CSMainPhase1 / CSMainPhase2)
-└── HiZDebug.hlsl                     # Reverse-Z Hi-Z 全屏高对比度感知深度热力图调试着色器
+├── MeshBatchHelpers.hlsl             # Stage 7/8 辅助核 (CSPrepareFrame / CSCompactPhase1 / CSCompactPhase2)
+├── TwoPhaseCull.hlsl                 # Two-Phase Hi-Z 剔除 (Indirect Wave 合批 + MeshShader TaskWork 生成)
+├── HiZDebug.hlsl                     # Reverse-Z Hi-Z 全屏高对比度感知深度热力图调试着色器
+├── MeshletPbr.hlsl                   # Stage 8 硬件 VK_EXT_mesh_shader (ASMain/MSMain/PSMain) 逐簇剔除与着色
+├── VisBufferWriteIndirect.hlsl       # Stage 9 Indirect 路径 64-Bit Visibility Buffer (R32G32_UINT) 写入
+├── VisBufferWriteMeshlet.hlsl        # Stage 9 Mesh Shader 路径 64-Bit Visibility Buffer (R32G32_UINT) 写入
+├── VisBufferShade.hlsl               # Stage 9 全屏延迟材质重建 (解析重心偏导 SampleGrad + CSM + 调试视图)
+├── ShadowCommon.hlsli                # Stage 10 共享 3-Cascade CSM + 9-Tap IGN 旋转 Vogel-Disk PCF 头文件
+├── ShadowCull.hlsl                   # Stage 10 阴影逐级联 GPU 合批剔除 (CSPrepare/CSCull/CSCompactShadow)
+└── ShadowDepth.hlsl                  # Stage 10 纯顶点硬件深度光栅化阴影贴图着色器
 ```
 
 ---
@@ -91,9 +104,10 @@ CinderCore (STATIC: RenderDocCapture, Core headers)
   ↑
 CinderRHI (INTERFACE: RHI interfaces, GpuPtr)
   ├── CinderVulkanRHI (STATIC: Vulkan 1.3 backend + VMA + Profiler + Bindless)
-  └── CinderScene     (STATIC: Camera, GeometryPool, Material, GpuScene, HiZPyramid, SceneBuilder)
+  └── CinderScene     (STATIC: Camera, MeshletBuilder, GeometryPool, Material, GpuScene, HiZPyramid, CascadedShadowMap, SceneBuilder)
+CinderImGui (STATIC: Vendored Dear ImGui v1.91.9b + SDL2/Vulkan backends, SYSTEM includes)
         ↑
-VulkanRenderer (EXECUTABLE: main.cpp, Application, Window, SDL2, CompileShaders)
+VulkanRenderer (EXECUTABLE: main.cpp, Application, Window, DebugHud, SDL2, CompileShaders)
 ```
 
 ---
@@ -121,50 +135,54 @@ VulkanRenderer (EXECUTABLE: main.cpp, Application, Window, SDL2, CompileShaders)
 
 ---
 
-## 5. Two-Phase Mesh-Batched Hi-Z GPU-Driven 每帧渲染管线
+## 5. 全阶段 GPU-Driven 每帧渲染管线 (Two-Phase Hi-Z + Mesh Shaders + 64-Bit VisBuffer + 3-Cascade CSM + ImGui HUD)
 
-每帧（`FrameSlot = CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT`）完全在 GPU 上完成按网格合批剔除、多实例压缩、融合多级 LDS Hi-Z 与条件间接 Post-HiZ 跳过，全程使用精确 **Vulkan 1.3 Sync2 屏障**（绝不使用 `ALL_COMMANDS_BIT`）：
+每帧（`FrameSlot = CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT`）完全在 GPU 上完成阴影剔除与深度光栅化、主视角双阶段遮挡剔除、Indirect / Mesh Shader 几何写入、融合多级 LDS Hi-Z、全屏 VisBuffer 延迟材质重建与 Dear ImGui 叠加绘制，全程使用精确 **Vulkan 1.3 Sync2 屏障**（绝不使用 `ALL_COMMANDS_BIT`）：
 
 ```
 BeginFrame()
  ├─ Timeline Semaphore Wait (Frame - MAX_FRAMES_IN_FLIGHT + 1)
  ├─ vkAcquireNextImageKHR (ImageAvailableSemaphores[Slot])
  ├─ FVulkanProfiler::BeginFrameQuery()  // 无停顿回读上一周期同槽位时间戳 + vkCmdResetQueryPool
+ ├─ 零停顿回读同槽位 CullStatsReadbackBuf & ShadowStatsReadbackBuf -> 驱动实时 HUD 遥测
+ ├─ 可选 FDebugHud::BeginFrame()       // 更新 HUD 控制状态（本帧即刻生效）
  └─ ImageBarrier: Swapchain UNDEFINED → COLOR_ATTACHMENT_OPTIMAL
 
 [FrameTotal Start]
- ├─ 1. [Phase1Cull]
- │    ├─ Dispatch(PrepareFrame): 重置 48B CullStatsBuf + 按 MeshInfo.BaseInstanceSlot 初始化 Phase1/2MeshCmdBuf
- │    ├─ Dispatch(TwoPhaseCullPhase1): 视锥 + 上一帧 Hi-Z 重投影 + Wave 标量化按 MeshId 原子合批写入 VisibleIdBuf
- │    ├─ Dispatch(CompactPhase1): 剔除空网格，输出紧凑 Phase1CompactCmdBuf (<= MeshCount) 与 Phase1DrawCallCount
- │    └─ BufferBarriers: Phase1CompactCmd → IndirectArg, Phase1Visible → ShaderRead, VisState → ComputeRead
+ ├─ 0. [ShadowCSM] (若开启 3-Cascade CSM 阴影)
+ │    ├─ 3 级联批量 CSPrepareShadow / CSCullShadow (正交 6 平面 + Wave 合批) / CSCompactShadow
+ │    └─ 3 x 2048^2 D32_SFLOAT 纯顶点动态渲染 (每级联 <= 5 次硬件多实例绘制) → ShaderResource
  │
- ├─ 2. [Phase1Draw]
- │    ├─ ImageBarrier: DepthTexture → DepthStencilWrite
- │    ├─ Dynamic Rendering (Clear Color + Clear Depth=0.0 Reverse-Z)
- │    └─ vkCmdDrawIndexedIndirectCount(Phase1CompactCmdBuf, CullStatsBuf @ 0, maxDrawCount=MeshCount)
+ ├─ 1. [Phase1Cull]
+ │    ├─ Dispatch(PrepareFrame): 重置 64B CullStatsBuf + 初始化 Indirect/Task 间接命令缓冲
+ │    ├─ Dispatch(TwoPhaseCullPhase1): 视锥 + 上一帧 Hi-Z 重投影 + Wave 合批 (Indirect) 或 TaskWork 发射 (MeshShader)
+ │    └─ Indirect 模式下 Dispatch(CompactPhase1) 输出紧凑 Phase1CompactCmdBuf (<= MeshCount)
+ │
+ ├─ 2. [Phase1Draw] (Forward 写入 Swapchain | VisBuffer 写入 R32G32_UINT VisBufferTexture)
+ │    ├─ Indirect: vkCmdDrawIndexedIndirectCount | MeshShader: vkCmdDrawMeshTasksIndirectEXT (逐簇视锥+背面圆锥剔除)
+ │    └─ Reverse-Z Depth (Clear=0.0, GreaterOrEqual)
  │
  ├─ 3. [MidFrameHiZ] (若开启 Two-Phase Occlusion)
- │    ├─ ImageBarrier: DepthTexture → ComputeShaderResource
- │    └─ HiZPyramid.Build(): EvenMipSteps>0 时 1 次乒乓 LDS 融合 Pass 写出 Mip 0..EvenMipSteps + 剩余粗粒度 3x3 MIN
+ │    └─ HiZPyramid.Build(): 融合多级乒乓 LDS (1280x720 一次写出 Mip 0..4) + 奇数安全 3x3 保守 MIN
  │
  ├─ 4. [Phase2Cull]
- │    ├─ BufferBarrier: CullStatsBuf (IndirectArg → UAV)
- │    ├─ Dispatch(TwoPhaseCullPhase2): 仅对 Phase 1 暂拒实例用当前帧 Hi-Z 复测 + Wave 按 MeshId 合批
- │    ├─ Dispatch(CompactPhase2): 压缩 Phase2CompactCmdBuf + 线程 0 根据 Phase2DrawnInstances 生成 PostHiZDispatchBuf (==0 时全写 0,0,0)
- │    └─ BufferBarriers: Phase2CompactCmd/PostHiZDispatch → IndirectArg, Phase2Visible → ShaderRead, CullStats → IndirectAndTransferSrc
+ │    ├─ Dispatch(TwoPhaseCullPhase2): 仅对 Phase 1 暂拒实例用当前帧 Hi-Z 复测
+ │    └─ Dispatch(CompactPhase2): 压缩 Phase2CompactCmdBuf + 根据 Phase2DrawnInstances 生成 PostHiZDispatchBuf (==0 写 0,0,0)
  │
- ├─ 5. [Phase2Draw]
- │    ├─ ImageBarriers: DepthTexture → DepthStencilWrite, Swapchain Color → Color
- │    ├─ Dynamic Rendering (LoadOp::Load 保留 Phase 1 颜色与深度)
- │    └─ vkCmdDrawIndexedIndirectCount(Phase2CompactCmdBuf, CullStatsBuf @ 4, maxDrawCount=MeshCount)
+ ├─ 5. [Phase2Draw] (LoadOp::Load 保留 Phase 1 颜色/VisBuffer 与深度，补绘新显露几何；MeshShader 启用逐簇 Hi-Z 剔除)
  │
- ├─ 6. [PostFrameHiZ]
- │    ├─ ImageBarrier: DepthTexture → ComputeShaderResource
- │    └─ HiZPyramid.BuildIndirect(PostHiZDispatchBuf): Phase2Drawn==0 时 GPU 启动 0 工作组并保留 MidFrameHiZ；有补绘时自动更新
+ ├─ 6. [PostFrameHiZ] (HiZPyramid.BuildIndirect: Phase2Drawn==0 时 GPU 自主启动 0 工作组并保留 MidFrameHiZ)
  │
- ├─ 7. 可选 HiZDebugVisualizationPass (--viz hiz / 3 键，支持 --hiz-mip N 与 [ / ] 键)
- └─ 8. CopyBuffer(CullStatsBuf → CullStatsReadbackBuf)
+ ├─ 7. [VisBufferShade] (若开启 64-Bit VisBuffer 且非 --viz hiz)
+ │    └─ 全屏单三角形延迟材质重建: 解码 R32G32_UINT → BDA 拉取顶点/索引/Meshlet → 齐次裁剪空间解析重心与偏导 SampleGrad PBR + CSM
+ │
+ ├─ 8. 可选 HiZDebugVisualizationPass (--viz hiz / 3 键，支持 --hiz-mip N 与 [ / ] 键)
+ │
+ ├─ 9. [UiOverlay] (若开启 Dear ImGui HUD: --hud / 交互模式默认开启 / H 键)
+ │    ├─ 显式 Sync2 屏障: Swapchain ColorAttachment(WRITE) → ColorAttachment(READ|WRITE)
+ │    └─ Dynamic Rendering (LoadOp::Load, Depth=nullptr) + ImGui_ImplVulkan_RenderDrawData()
+ │
+ └─ 10. CopyBuffer(CullStatsBuf → CullStatsReadbackBuf)
 [FrameTotal End]
 
 EndFrame()
@@ -173,11 +191,12 @@ EndFrame()
  └─ Queue Present
 ```
 
-### Stage 7 关键数据结构与优化细节
-- **`FGpuMeshInfo` (48 B)**: 新增 `BaseInstanceSlot`（各网格实例数独占前缀和）与 `MaxInstanceCount`，零额外显存将 `VisibleInstanceIdBuffer` 划分为按 `MeshId` 隔离的连续区间，与 `BindlessPbr.hlsl` 的 `SV_InstanceID (= FirstInstance + InstanceIdx)` 零改动兼容。
-- **`FGpuCullStats` (48 B)**: Byte 0=`Phase1DrawCallCount` (`<= MeshCount`), Byte 4=`Phase2DrawCallCount`, Byte 8=`TotalInstances`, Byte 12=`FrustumPassed`, Byte 16=`Phase1DrawnInstances`, Byte 20=`Phase2DrawnInstances`, Byte 24=`Phase1Occluded`, Byte 28=`FinalOccluded`。
-- **`FHiZPyramid` 融合多级 LDS**: `Resize()` 动态计算 `EvenMipSteps`（最大 `K <= 4` 满足 `W, H` 均能被 `2^K` 整除且 `K < MipCount`）：`1280×720 → 4`（1 次调度写出 Mip 0..4 = 99.92% 像素），`960×540 → 2`（写出 Mip 0..2），`801×601 → 0`（自动无缝回退奇数 3×3 保守路径）。使用 `sDepthA[16][16]` / `sDepthB[8][8]` 乒乓共享内存彻底杜绝 WAR 竞争。
-- **`DispatchIndirect` 零停顿 Post-HiZ 跳过**: RHI 新增 `FRHICommandList::DispatchIndirect()` (`vkCmdDispatchIndirect`)，`PostFrameHiZ` 使用 `CurrentState → UnorderedAccess`（非 `Undefined`）确保 `{0, 0, 0}` 调度时完整保留 `MidFrameHiZ` 内容，静态帧 `PostFrameHiZ` 耗时降至 `0.006 ms`，支持 `--disable-post-hiz-skip` 关闭跳过。
+### Stage 7–11 核心数据结构与技术要点
+- **Stage 7 (`FGpuMeshInfo` 64 B / `FHiZPyramid` 融合 LDS / `DispatchIndirect` Post-HiZ)**: 按 `MeshId` 分区前缀和 `BaseInstanceSlot` 零额外显存合批；`EvenMipSteps` 自适应融合 LDS 乒乓写 Mip `0..4`；静态帧 `PostFrameHiZ` 自动跳过 (`0.006 ms`)。
+- **Stage 8 (Hardware Mesh Shaders — `FMeshletBuilder` + `MeshletPbr.hlsl`)**: 贪心空间连贯聚类（`<= 64` 顶点、`<= 124` 三角形，`FGpuMeshlet` 64 B 含包围球与背面法线圆锥）；`TwoPhaseCull.hlsl` 发射 16 B `FTaskWorkItem`（每 32 线程 Task Group 处理最多 32 个 Meshlet）；Task Shader 执行逐簇视锥、背面圆锥与 Phase 2 Hi-Z 剔除并原子写入 `FGpuCullStats` (`MeshletsTotal/Frustum/Cone/HiZ/Emitted`)。
+- **Stage 9 (64-Bit Visibility Buffer — `VisBufferWriteIndirect/Meshlet.hlsl` + `VisBufferShade.hlsl`)**: 全屏 `R32G32_UINT` 编码 `(InstanceId, PrimitiveId/MeshletId, Phase, PipelineBit)`，支持 Indirect 与 Mesh Shader 双路统一解码；全屏着色使用像素中心对齐齐次裁剪空间解析重心坐标与链式法则屏幕空间偏导 (`dLambda/dx, dLambda/dy`) 驱动各向异性 `SampleGrad`，无 `ddx/ddy` 跨边缘伪影、无近平面奇点、零 Overdraw 着色。
+- **Stage 10 (GPU-Driven 3-Cascade CSM — `FCascadedShadowMap` + `ShadowCommon.hlsli`)**: 3 张 `2048×2048` `D32_SFLOAT` 级联贴图，实用对数/线性混合分割 (`lambda=0.72`, `140m` 视距)，旋转不变包围球 + 光空间纹素对齐消除相机移动闪烁 + `90m` 上游遮挡延伸；每级联独立 GPU Wave 合批剔除（`<= 5` Draw）；着色彩样采用法线偏移防痤疮 + 9-Tap IGN 旋转 Vogel-Disk PCF 软阴影。
+- **Stage 11 (Vendored Dear ImGui `v1.91.9b` HUD — `FDebugHud`)**: 零外部网络依赖离线内置至 `src/ThirdParty/ImGui/` (`CinderImGui` STATIC + `SYSTEM` include 零警告)；独立 `VkDescriptorPool` (`FREE_DESCRIPTOR_SET_BIT`, `maxSets=16`) 在 `RHIDevice->Destroy()` 之前安全销毁；针对 sRGB 交换链内置 sRGB→Linear 配色转换，提供 90 帧曲线、10 Pass GPU 时间条、实时剔除/CSM/Meshlet 遥测与全特性交互开关 (`UiOverlay ≈ 0.019 ms`)。
 
 ---
 
@@ -205,24 +224,25 @@ cmake --build build-clang -j
 cmake -B build-clang-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
 cmake --build build-clang-release -j
 
-# 2. 动态 Resize + Sync Validation 压力测试 (DescriptorBuffer & DescriptorSet)
-.\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 6 --instances 10000 --validation-sync --descriptor-mode=buffer --camera overview --test-resize --screenshot build-clang\stage6_resize_buffer.png
-.\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 6 --instances 10000 --validation-sync --descriptor-mode=set --camera overview --test-resize
+# 2. 全功能 Phase X (MeshShader + VisBuffer + CSM + ImGui HUD) + Sync Validation
+.\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 5 --instances 10000 --pipeline meshshader --render-path visbuffer --hud --validation-sync --descriptor-mode=buffer --camera overview --screenshot build-clang\stage11_hud_overview.png
 
-# 3. Hi-Z 深度金字塔多级 Mip 调试可视化
-.\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 5 --instances 10000 --validation-sync --descriptor-mode=buffer --camera overview --viz hiz --hiz-mip 0 --screenshot build-clang\stage6_hiz_overview_mip0.png
-.\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 5 --instances 10000 --validation-sync --descriptor-mode=buffer --camera overview --viz hiz --hiz-mip 3 --screenshot build-clang\stage6_hiz_overview_mip3.png
+# 3. 高面数 Meshlet 聚类可视化 + HUD
+.\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 5 --instances 10000 --pipeline meshshader --render-path visbuffer --viz meshlets --high-poly --hud --validation-sync --descriptor-mode=buffer --camera closeup --screenshot build-clang\stage11_hud_meshlets.png
 
-# 4. 反遮挡零延迟补绘 + CPU/GPU 视锥一致性校验
-.\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 6 --instances 10000 --validation-sync --descriptor-mode=buffer --test-disocclusion --verify-frustum
+# 4. 动态 Resize + HUD + Sync Validation (DescriptorBuffer & DescriptorSet)
+.\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 6 --instances 10000 --pipeline meshshader --render-path visbuffer --hud --test-resize --validation-sync --descriptor-mode=buffer --camera overview --screenshot build-clang\stage11_hud_resize.png
+.\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 6 --instances 10000 --pipeline meshshader --render-path visbuffer --hud --test-resize --validation-sync --descriptor-mode=set --camera overview
 
-# 5. RenderDoc CLI 自动截帧
-& "C:\Program Files\RenderDoc\renderdoccmd.exe" capture -w -c build-clang\capture .\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 5 --instances 10000 --descriptor-mode=buffer --camera overview --renderdoc-capture
+# 5. 反遮挡零延迟补绘 + CPU/GPU 视锥一致性校验
+.\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 5 --instances 10000 --pipeline meshshader --render-path visbuffer --test-disocclusion --verify-frustum --validation-sync --descriptor-mode=buffer
 
-# 6. Release 高密度实机 GPU 基准测试 (50,000 / 100,000 实例)
-.\build-clang-release\VulkanRenderer.exe --width 1280 --height 720 --frames 60 --instances 50000 --descriptor-mode=buffer --camera street
+# 6. RenderDoc CLI 自动截帧 (Full Phase X + HUD)
+& "C:\Program Files\RenderDoc\renderdoccmd.exe" capture -w -d . -c build-clang\stage11_phaseX .\build-clang\VulkanRenderer.exe --width 1280 --height 720 --frames 5 --instances 10000 --pipeline meshshader --render-path visbuffer --hud --descriptor-mode=buffer --camera overview --renderdoc-capture
+
+# 7. Release 实机 GPU 基准测试
+.\build-clang-release\VulkanRenderer.exe --width 1280 --height 720 --frames 60 --instances 10000 --pipeline meshshader --render-path visbuffer --hud --descriptor-mode=buffer --camera overview
 .\build-clang-release\VulkanRenderer.exe --width 1280 --height 720 --frames 60 --instances 100000 --descriptor-mode=buffer --camera occluder
-.\build-clang-release\VulkanRenderer.exe --width 1280 --height 720 --frames 60 --instances 100000 --descriptor-mode=buffer --camera occluder --disable-occlusion-cull
 ```
 
 ---
@@ -235,7 +255,8 @@ cmake --build build-clang-release -j
 | Phase II | ✅ 完成 | Dynamic Rendering、Sync2、Timeline Semaphore、Imageless 查询 |
 | Phase III | ✅ 完成 | BDA (`TGpuPtr<T>`)、Bindless 纹理、Texture-ID PBR 材质、`VK_EXT_descriptor_buffer` |
 | Phase V | ✅ 完成 | GPU-Driven Mesh-Batched 合批 (≤5 DrawCalls)、Two-Phase 融合 LDS Hi-Z、DispatchIndirect Post-HiZ 跳过、100k 实例实机基准、GPU Profiler、RenderDoc API |
-| Phase X | 🔜 计划 | ImGui 实时调试面板、Mesh Shaders、VisBuffer、LOD 流式加载 |
+| Phase X-A~D | ✅ 完成 | 硬件 Mesh Shaders (`VK_EXT_mesh_shader`)、64-Bit VisBuffer + 解析 `SampleGrad`、GPU-Driven 3-Cascade CSM 软阴影、内置 Dear ImGui (`v1.91.9b`) Vulkan 1.3 Dynamic Rendering HUD |
+| Phase X 后续 | 🔜 计划 | SDF 混合阴影、DAG LOD 流式加载、TaskGraph 调度、DLSS 4 |
 
 ---
 
@@ -247,7 +268,11 @@ cmake --build build-clang-release -j
 | 双模式 Bindless / Descriptor Buffer | `src/RHI/Vulkan/VulkanBindlessManager.cpp` |
 | Sync2 GPU 时间戳分析器 | `src/RHI/Vulkan/VulkanProfiler.cpp` |
 | RenderDoc In-App API | `src/Core/RenderDocCapture.cpp` |
-| Two-Phase 帧循环与 GPU 统计输出 | `src/Application/Application.cpp` |
+| 主循环、Phase V/X 管线调度与零停顿遥测 | `src/Application/Application.cpp` |
+| Dear ImGui Dynamic Rendering 实时分析 HUD | `src/UI/DebugHud.cpp`, `src/ThirdParty/ImGui/` |
+| Meshlet 64v/124t 聚类与背面圆锥生成 | `src/Scene/MeshletBuilder.cpp`, `shaders/MeshletPbr.hlsl` |
+| 64-Bit Visibility Buffer 写入与解析梯度着色 | `shaders/VisBufferWriteIndirect.hlsl`, `shaders/VisBufferWriteMeshlet.hlsl`, `shaders/VisBufferShade.hlsl` |
+| GPU-Driven 3-Cascade CSM 阴影与 PCF | `src/Scene/CascadedShadowMap.cpp`, `shaders/ShadowCull.hlsl`, `shaders/ShadowDepth.hlsl`, `shaders/ShadowCommon.hlsli` |
 | Hi-Z 金字塔构建与原地 Resize | `src/Scene/HiZPyramid.cpp`, `shaders/HiZBuild.hlsl` |
 | Two-Phase 剔除 Compute Shader | `shaders/TwoPhaseCull.hlsl`, `src/Scene/GpuScene.cpp` |
 | Hi-Z 深度可视化调试 Shader | `shaders/HiZDebug.hlsl` |

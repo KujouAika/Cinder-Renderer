@@ -5,24 +5,44 @@
 #include "RHI/GpuPtr.h"
 #include "RHI/RHIDevice.h"
 #include "Scene/Camera.h"
+#include "Scene/CascadedShadowMap.h"
 #include "Scene/GeometryPool.h"
 #include "Scene/GpuScene.h"
 #include "Scene/HiZPyramid.h"
 #include "Scene/Material.h"
 #include "Scene/TextureGenerator.h"
+#include "UI/DebugHud.h"
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <glm/glm.hpp>
 
+// 渲染管线模式
+enum class ERenderPipelineMode : uint8_t
+{
+    Indirect = 0,   // GPU-Driven Mesh-Batched DrawIndexedIndirectCount 传统顶点管线
+    MeshShader = 1  // VK_EXT_mesh_shader 硬件 Task + Mesh Shader 管线
+};
+
+// 渲染路径模式
+enum class ERenderPath : uint8_t
+{
+    Forward = 0,    // 前向 Bindless PBR 渲染路径
+    VisBuffer = 1   // 64-Bit Visibility Buffer + 全屏解析梯度延迟材质重建路径
+};
+
 // 调试可视化模式
 enum class EDebugVizMode : uint8_t
 {
-    Shaded = 0, // 正常 Bindless PBR 渲染
-    Phase = 1,  // Phase 1 vs Phase 2 新显露补绘对比着色
-    HiZ = 2     // Reverse-Z Hi-Z 深度金字塔全屏热力图可视化
+    Shaded = 0,    // 正常 Bindless PBR 渲染
+    Phase = 1,     // Phase 1 vs Phase 2 新显露补绘对比着色
+    HiZ = 2,       // Reverse-Z Hi-Z 深度金字塔全屏热力图可视化
+    Meshlets = 3,  // Nanite 风格逐 Meshlet 聚类彩色调试可视化
+    VisBuffer = 4, // 64-Bit Visibility Buffer 逐三角形 ID 彩色调试可视化
+    Cascades = 5   // 3-Cascade CSM 阴影级联分布可视化 (Emerald / Amber / Cobalt)
 };
 
 struct FAppConfig
@@ -37,11 +57,19 @@ struct FAppConfig
     bool bDisableFrustumCull = false;
     bool bDisableOcclusionCull = false;
     bool bDisablePostHiZSkip = false;
+    bool bDisableConeCull = false;
+    bool bDisableShadows = false;
+    bool bHighPoly = false;
     bool bTestDisocclusion = false;
     bool bTestResize = false;
     bool bRenderDocCapture = false;
     bool bFreezeCull = false;
     bool bVerifyFrustum = false;
+    bool bHeadless = false;
+    bool bShowWindow = false;
+    std::optional<bool> ShowHudOverride; // --hud / --no-hud；未指定时交互模式默认开启、定帧模式默认关闭
+    ERenderPipelineMode PipelineMode = ERenderPipelineMode::Indirect;
+    ERenderPath RenderPath = ERenderPath::Forward;
     EDebugVizMode VizMode = EDebugVizMode::Shaded;
     uint32_t HiZMipLevel = 0;
     ERHIDescriptorMode DescriptorMode = ERHIDescriptorMode::DescriptorBuffer;
@@ -68,14 +96,18 @@ private:
     FBindlessPbrTextureIds UploadAndRegisterPbrSet(const FPbrTextureSet& InSet);
     void BuildScene();
     void CreateBindlessPbrPipeline();
+    void CreateMeshletPbrPipeline();
+    void CreateVisBufferPipelines();
     void CreateTwoPhaseCullPipelines();
     void CreateHiZDebugPipeline();
     void CreateOrResizeDepthTexture(uint32_t InWidth, uint32_t InHeight);
+    void CreateOrResizeVisBufferTexture(uint32_t InWidth, uint32_t InHeight);
     void UpdateCameraInput(float InDeltaTime);
     void ReleaseSceneResources();
 
     FAppConfig Config;
     FRenderDocCapture RenderDoc;
+    FDebugHud DebugHud;
     std::unique_ptr<FWindow> AppWindow;
     std::unique_ptr<FRHIDevice> RHIDevice;
 
@@ -85,6 +117,7 @@ private:
     FMaterialManager MaterialManager;
     FGpuScene GpuScene;
     FHiZPyramid HiZPyramid;
+    FCascadedShadowMap CascadedShadowMap;
 
     std::unique_ptr<FRHISampler> AnisoSampler;
     uint32_t DefaultSamplerId = 0;
@@ -92,8 +125,16 @@ private:
     std::array<TGpuBuffer<FGpuFrameData>, MAX_FRAMES_IN_FLIGHT> FrameDataBuffers;
     std::unique_ptr<FRHITexture> DepthTexture;
     ERHIResourceState DepthTextureState = ERHIResourceState::Undefined;
+    std::unique_ptr<FRHITexture> VisBufferTexture;
+    ERHIResourceState VisBufferTextureState = ERHIResourceState::Undefined;
+    uint32_t VisBufferBindlessSlot = 0;
+    bool bHasVisBufferBindlessSlot = false;
 
     std::unique_ptr<FRHIPipeline> BindlessPbrPipeline;
+    std::unique_ptr<FRHIPipeline> MeshletPbrPipeline;
+    std::unique_ptr<FRHIPipeline> VisBufferWriteIndirectPipeline;
+    std::unique_ptr<FRHIPipeline> VisBufferWriteMeshletPipeline;
+    std::unique_ptr<FRHIPipeline> VisBufferShadePipeline;
     std::unique_ptr<FRHIPipeline> HiZBuildPipeline;
     std::unique_ptr<FRHIPipeline> HiZBuildFusedPipeline;
     std::unique_ptr<FRHIPipeline> PrepareFramePipeline;
@@ -103,16 +144,31 @@ private:
     std::unique_ptr<FRHIPipeline> CullPhase2Pipeline;
     std::unique_ptr<FRHIPipeline> HiZDebugPipeline;
 
-    // 视锥冻结与调试可视化交互状态（支持 --freeze-cull、F 键、1/2/3 键、[ / ] 键与 F12 截帧）
+    // 视锥冻结、管线切换、阴影开关、HUD 开关与调试可视化交互状态（支持 F/H/M/V/L/1-6/[ / ]/F12）
+    bool bShowHud = false;
+    bool bFrustumCullEnabled = true;
+    bool bOcclusionCullEnabled = true;
+    bool bPostHiZSkipEnabled = true;
+    bool bConeCullEnabled = true;
     bool bCullFrozen = false;
+    bool bShadowsEnabled = true;
     bool bHasFrozenFrustum = false;
     bool bPrevFreezeKeyDown = false;
+    bool bPrevKeyHDown = false;
     bool bPrevKey1Down = false;
     bool bPrevKey2Down = false;
     bool bPrevKey3Down = false;
+    bool bPrevKey4Down = false;
+    bool bPrevKey5Down = false;
+    bool bPrevKey6Down = false;
+    bool bPrevKeyMDown = false;
+    bool bPrevKeyVDown = false;
+    bool bPrevKeyLDown = false;
     bool bPrevBracketLeftDown = false;
     bool bPrevBracketRightDown = false;
     bool bPrevF12Down = false;
+    ERenderPipelineMode ActivePipelineMode = ERenderPipelineMode::Indirect;
+    ERenderPath ActiveRenderPath = ERenderPath::Forward;
     EDebugVizMode ActiveVizMode = EDebugVizMode::Shaded;
     uint32_t HiZDebugMipLevel = 0;
 

@@ -32,9 +32,10 @@ public:
     virtual void UploadTextureData(FRHITexture* InTexture, const void* InData, uint64_t InDataSize, uint32_t InMipLevel = 0) = 0;
     virtual void UploadTextureWithMipmaps(FRHITexture* InTexture, const void* InMip0Data, uint64_t InMip0Size) = 0;
 
-    // Bindless 描述符管理接口
+    // Bindless 描述符与硬件特性查询接口
     virtual ERHIDescriptorMode GetDescriptorMode() const = 0;
     virtual bool SupportsDescriptorBuffer() const = 0;
+    virtual bool SupportsMeshShader() const = 0;
     virtual uint32_t RegisterBindlessSampler(FRHISampler* InSampler) = 0;
     virtual uint32_t RegisterBindlessTexture(FRHITextureView* InView) = 0;
     virtual void UpdateBindlessTexture(uint32_t InSlot, FRHITextureView* InView) = 0;
