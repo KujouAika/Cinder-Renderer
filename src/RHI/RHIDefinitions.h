@@ -1,132 +1,388 @@
 ﻿#pragma once
 
-class FRHITextureView;
+#include <cstdint>
+#include <string>
+#include <vector>
 
-enum class ERHIBackend {
+class FRHIBuffer;
+class FRHITexture;
+class FRHITextureView;
+class FRHISampler;
+class FRHIPipeline;
+
+enum class ERHIBackend : uint8_t
+{
     Vulkan,
     DirectX12,
     Metal
 };
 
-enum class ERHIFormat {
+// Bindless 描述符绑定后端模式
+enum class ERHIDescriptorMode : uint8_t
+{
+    DescriptorBuffer, // VK_EXT_descriptor_buffer (现代 GPU 显存描述符缓冲)
+    DescriptorSet     // Vulkan 1.2 descriptorIndexing UpdateAfterBind 回退模式
+};
+
+// 像素与深度格式
+enum class ERHIFormat : uint8_t
+{
+    Undefined = 0,
     R8G8B8A8_UNORM,
+    R8G8B8A8_SRGB,
     B8G8R8A8_UNORM,
+    B8G8R8A8_SRGB,
+    R16G16B16A16_SFLOAT,
+    R32_SFLOAT,
+    D32_SFLOAT,
 };
 
 // Buffer 使用标志
-enum class ERHIBufferUsage : uint32_t {
+enum class ERHIBufferUsage : uint32_t
+{
     None = 0,
     VertexBuffer = 1 << 0,
     IndexBuffer = 1 << 1,
     UniformBuffer = 1 << 2,
-    TransferSrc = 1 << 3,  // 用于 Staging Buffer
-    TransferDst = 1 << 4,  // 用于目标 Buffer
+    TransferSrc = 1 << 3,
+    TransferDst = 1 << 4,
+    StorageBuffer = 1 << 5,
+    IndirectBuffer = 1 << 6,
+    ShaderDeviceAddress = 1 << 7,
+    ResourceDescriptorBuffer = 1 << 8,
+    SamplerDescriptorBuffer = 1 << 9,
 };
 
-inline ERHIBufferUsage operator|(ERHIBufferUsage a, ERHIBufferUsage b) {
-    return static_cast<ERHIBufferUsage>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+inline ERHIBufferUsage operator|(ERHIBufferUsage InA, ERHIBufferUsage InB)
+{
+    return static_cast<ERHIBufferUsage>(static_cast<uint32_t>(InA) | static_cast<uint32_t>(InB));
 }
 
-inline bool operator&(ERHIBufferUsage a, ERHIBufferUsage b) {
-    return (static_cast<uint32_t>(a) & static_cast<uint32_t>(b)) != 0;
+inline ERHIBufferUsage& operator|=(ERHIBufferUsage& InOutA, ERHIBufferUsage InB)
+{
+    InOutA = InOutA | InB;
+    return InOutA;
+}
+
+inline bool operator&(ERHIBufferUsage InA, ERHIBufferUsage InB)
+{
+    return (static_cast<uint32_t>(InA) & static_cast<uint32_t>(InB)) != 0;
 }
 
 // 内存使用类型
-enum class ERHIMemoryUsage {
-    GPUOnly,        // 仅 GPU 可访问 (最快，用于顶点/索引缓冲)
-    CPUToGPU,       // CPU 可写，GPU 可读 (用于 Staging Buffer)
-    GPUToCPU,       // GPU 可写，CPU 可读 (用于回读)
+enum class ERHIMemoryUsage : uint8_t
+{
+    GPUOnly,        // 仅 GPU 可访问 (最快，用于顶点/索引/存储缓冲)
+    CPUToGPU,       // CPU 可写，GPU 可读 (用于 Staging / Uniform Buffer)
+    GPUToCPU,       // GPU 可写，CPU 可读 (用于回读与截图)
 };
 
-struct FRHIExtent2D {
-    uint32_t Width;
-    uint32_t Height;
+// Texture 使用标志
+enum class ERHITextureUsage : uint32_t
+{
+    None = 0,
+    RenderTarget = 1 << 0,        // 用作渲染目标
+    DepthStencil = 1 << 1,        // 用作深度/模板缓冲
+    ShaderResource = 1 << 2,      // 用作着色器采样资源
+    TransientAttachment = 1 << 3, // 瞬态附件 (仅在 GPU 片上内存存在)
+    Storage = 1 << 4,             // 用作存储图像 (UAV / RWTexture)
+    TransferSrc = 1 << 5,         // 传输源
+    TransferDst = 1 << 6,         // 传输目标
 };
 
-struct FRHIBufferDesc {
-    uint64_t Size;
+inline ERHITextureUsage operator|(ERHITextureUsage InA, ERHITextureUsage InB)
+{
+    return static_cast<ERHITextureUsage>(static_cast<uint32_t>(InA) | static_cast<uint32_t>(InB));
+}
+
+inline ERHITextureUsage& operator|=(ERHITextureUsage& InOutA, ERHITextureUsage InB)
+{
+    InOutA = InOutA | InB;
+    return InOutA;
+}
+
+inline bool operator&(ERHITextureUsage InA, ERHITextureUsage InB)
+{
+    return (static_cast<uint32_t>(InA) & static_cast<uint32_t>(InB)) != 0;
+}
+
+// 资源同步状态 (映射至 Vulkan Sync2 精确管线阶段与访问掩码)
+enum class ERHIResourceState : uint8_t
+{
+    Undefined = 0,
+    ColorAttachment,
+    DepthStencilWrite,
+    DepthStencilRead,
+    ShaderResource,
+    ComputeShaderResource,
+    ComputeAndFragmentResource,
+    UnorderedAccess,
+    TransferSrc,
+    TransferDst,
+    Present,
+    IndirectArgument,
+    IndirectAndTransferSrc,
+    VertexBuffer,
+    IndexBuffer,
+};
+
+// 着色器阶段位掩码
+enum class ERHIShaderStage : uint32_t
+{
+    None = 0,
+    Vertex = 1 << 0,
+    Fragment = 1 << 1,
+    Compute = 1 << 2,
+    AllGraphics = Vertex | Fragment,
+    All = Vertex | Fragment | Compute,
+};
+
+inline ERHIShaderStage operator|(ERHIShaderStage InA, ERHIShaderStage InB)
+{
+    return static_cast<ERHIShaderStage>(static_cast<uint32_t>(InA) | static_cast<uint32_t>(InB));
+}
+
+inline ERHIShaderStage& operator|=(ERHIShaderStage& InOutA, ERHIShaderStage InB)
+{
+    InOutA = InOutA | InB;
+    return InOutA;
+}
+
+inline bool operator&(ERHIShaderStage InA, ERHIShaderStage InB)
+{
+    return (static_cast<uint32_t>(InA) & static_cast<uint32_t>(InB)) != 0;
+}
+
+// 比较操作
+enum class ERHICompareOp : uint8_t
+{
+    Never,
+    Less,
+    Equal,
+    LessOrEqual,
+    Greater,
+    NotEqual,
+    GreaterOrEqual,
+    Always,
+};
+
+// 面剔除模式
+enum class ERHICullMode : uint8_t
+{
+    None,
+    Front,
+    Back,
+    FrontAndBack,
+};
+
+// 正面绕序
+enum class ERHIFrontFace : uint8_t
+{
+    CounterClockwise,
+    Clockwise,
+};
+
+// 采样器过滤模式
+enum class ERHISamplerFilter : uint8_t
+{
+    Nearest,
+    Linear,
+};
+
+// 采样器寻址模式
+enum class ERHISamplerAddressMode : uint8_t
+{
+    Repeat,
+    MirroredRepeat,
+    ClampToEdge,
+    ClampToBorder,
+};
+
+// 采样器归约模式 (用于 Hi-Z Min/Max 降采样)
+enum class ERHISamplerReductionMode : uint8_t
+{
+    Standard,
+    Min,
+    Max,
+};
+
+// 索引缓冲类型
+enum class ERHIIndexType : uint8_t
+{
+    UInt16,
+    UInt32,
+};
+
+enum class ERHILoadOp : uint8_t
+{
+    Load,
+    Clear,
+    DontCare
+};
+
+enum class ERHIStoreOp : uint8_t
+{
+    Store,
+    DontCare
+};
+
+struct FRHIExtent2D
+{
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+};
+
+struct FRHIBufferDesc
+{
+    uint64_t Size = 0;
     ERHIBufferUsage Usage = ERHIBufferUsage::None;
     ERHIMemoryUsage MemoryUsage = ERHIMemoryUsage::GPUOnly;
 };
 
-// Texture 使用标志
-enum class ERHITextureUsage : uint32_t {
-    None = 0,
-    RenderTarget = 1 << 0,      // 用作渲染目标
-    DepthStencil = 1 << 1,      // 用作深度/模板缓冲
-    ShaderResource = 1 << 2,    // 用作着色器资源
-    TransientAttachment = 1 << 3, // 瞬态附件 (仅在 GPU 片上内存存在)
-};
-
-inline ERHITextureUsage operator|(ERHITextureUsage a, ERHITextureUsage b) {
-    return static_cast<ERHITextureUsage>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
-}
-
-inline bool operator&(ERHITextureUsage a, ERHITextureUsage b) {
-    return (static_cast<uint32_t>(a) & static_cast<uint32_t>(b)) != 0;
-}
-
-struct FRHITextureDesc {
-    uint32_t Width;
-    uint32_t Height;
-    uint32_t MipLevels;
-    ERHIFormat Format;
+struct FRHITextureDesc
+{
+    uint32_t Width = 1;
+    uint32_t Height = 1;
+    uint32_t MipLevels = 1;
+    ERHIFormat Format = ERHIFormat::Undefined;
     ERHITextureUsage Usage = ERHITextureUsage::None;
-    bool bTransient = false;  // 是否为瞬态附件 (Transient Attachment)
+    bool bTransient = false;
 };
 
-struct FRHIPipelineDesc {
-    // ... Shader, BlendState, DepthState ...
+struct FRHISamplerDesc
+{
+    ERHISamplerFilter MagFilter = ERHISamplerFilter::Linear;
+    ERHISamplerFilter MinFilter = ERHISamplerFilter::Linear;
+    ERHISamplerFilter MipmapMode = ERHISamplerFilter::Linear;
+    ERHISamplerAddressMode AddressModeU = ERHISamplerAddressMode::Repeat;
+    ERHISamplerAddressMode AddressModeV = ERHISamplerAddressMode::Repeat;
+    ERHISamplerAddressMode AddressModeW = ERHISamplerAddressMode::Repeat;
+    float MipLodBias = 0.0f;
+    float MinLod = 0.0f;
+    float MaxLod = 1000.0f;
+    bool bEnableAnisotropy = false;
+    float MaxAnisotropy = 1.0f;
+    bool bCompareEnable = false;
+    ERHICompareOp CompareOp = ERHICompareOp::Always;
+    ERHISamplerReductionMode ReductionMode = ERHISamplerReductionMode::Standard;
 };
 
-struct FRHIViewport {
-    float X, Y, Width, Height;
+struct FRHIGraphicsPipelineDesc
+{
+    std::string VertexShaderPath;
+    std::string VertexEntryPoint = "VSMain";
+    std::string FragmentShaderPath;
+    std::string FragmentEntryPoint = "PSMain";
+
+    std::vector<ERHIFormat> ColorAttachmentFormats;
+    ERHIFormat DepthAttachmentFormat = ERHIFormat::Undefined;
+
+    ERHICullMode CullMode = ERHICullMode::Back;
+    ERHIFrontFace FrontFace = ERHIFrontFace::Clockwise;
+
+    bool bDepthTest = true;
+    bool bDepthWrite = true;
+    ERHICompareOp DepthCompareOp = ERHICompareOp::Less;
+    bool bBlendEnable = false;
+
+    uint32_t PushConstantSize = 0;
+    ERHIShaderStage PushConstantStages = ERHIShaderStage::AllGraphics;
+
+    // 是否使用全局共享的 Bindless 管线布局 (Set 0=Samplers, Set 1=SampledImages, Set 2=StorageImages)
+    bool bUseBindlessLayout = false;
+
+    // 可选：外部管理的原生管线布局句柄（如 Bindless 共享布局）；为空时自动创建并拥有
+    void* NativePipelineLayout = nullptr;
+    std::string DebugName;
+};
+
+struct FRHIComputePipelineDesc
+{
+    std::string ComputeShaderPath;
+    std::string EntryPoint = "CSMain";
+    uint32_t PushConstantSize = 0;
+    bool bUseBindlessLayout = false;
+    void* NativePipelineLayout = nullptr;
+    std::string DebugName;
+};
+
+struct FRHIViewport
+{
+    float X = 0.0f;
+    float Y = 0.0f;
+    float Width = 0.0f;
+    float Height = 0.0f;
     float MinDepth = 0.0f;
     float MaxDepth = 1.0f;
 };
 
 // 裁剪矩形
-struct FRHIScissor {
-    int32_t X, Y;
-    uint32_t Width, Height;
+struct FRHIScissor
+{
+    int32_t X = 0;
+    int32_t Y = 0;
+    uint32_t Width = 0;
+    uint32_t Height = 0;
 };
 
-struct FRHIRect {
-    int32_t OffsetX;
-    int32_t OffsetY;
-    uint32_t Width;
-    uint32_t Height;
+struct FRHIRect
+{
+    int32_t OffsetX = 0;
+    int32_t OffsetY = 0;
+    uint32_t Width = 0;
+    uint32_t Height = 0;
 };
 
-enum class ERHIResourceState : uint8_t {
-    Undefined,
-    ColorAttachment,
-    Present,
-    TransferDst,
-    ShaderResource,
-    // ...
-};
-
-enum class ERHILoadOp { Load, Clear, DontCare };
-enum class ERHIStoreOp { Store, DontCare };
-
-struct FRHIColorAttachment {
+struct FRHIColorAttachment
+{
     FRHITextureView* TextureView = nullptr;
     ERHILoadOp LoadOp = ERHILoadOp::Clear;
     ERHIStoreOp StoreOp = ERHIStoreOp::Store;
     float ClearValue[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 };
 
-struct FRHIRenderingInfo {
-    FRHIScissor RenderArea;
+struct FRHIDepthAttachment
+{
+    FRHITextureView* TextureView = nullptr;
+    ERHILoadOp LoadOp = ERHILoadOp::Clear;
+    ERHIStoreOp StoreOp = ERHIStoreOp::Store;
+    float ClearDepth = 1.0f;
+    uint32_t ClearStencil = 0;
+    bool bReadOnly = false;
+};
+
+struct FRHIRenderingInfo
+{
+    FRHIScissor RenderArea{};
     uint32_t LayerCount = 1;
     const FRHIColorAttachment* ColorAttachments = nullptr;
     uint32_t ColorAttachmentCount = 0;
+    const FRHIDepthAttachment* DepthAttachment = nullptr;
 };
 
-// 资源屏障描述 (Sync2 核心)
-struct FRHITextureBarrier {
-    class FRHITexture* Texture;
-    ERHIResourceState OldState; // 自定义枚举: Undefined, ColorAttachment, Present...
-    ERHIResourceState NewState;
+// 纹理资源屏障描述 (Sync2)
+struct FRHITextureBarrier
+{
+    FRHITexture* Texture = nullptr;
+    ERHIResourceState OldState = ERHIResourceState::Undefined;
+    ERHIResourceState NewState = ERHIResourceState::Undefined;
+    uint32_t BaseMipLevel = 0;
+    uint32_t MipCount = UINT32_MAX;
+};
+
+// 缓冲资源屏障描述 (Sync2)
+struct FRHIBufferBarrier
+{
+    FRHIBuffer* Buffer = nullptr;
+    ERHIResourceState OldState = ERHIResourceState::Undefined;
+    ERHIResourceState NewState = ERHIResourceState::Undefined;
+    uint64_t Offset = 0;
+    uint64_t Size = UINT64_MAX;
+};
+
+// GPU 时间戳性能采样结果
+struct FGpuTimingResult
+{
+    std::string Name;
+    double DurationMs = 0.0;
 };

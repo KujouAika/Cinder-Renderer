@@ -3,68 +3,86 @@
 #include "RHI/Vulkan/VulkanHandle.h"
 #include "RHI/RHISwapchain.h"
 #include "RHI/RHIDefinitions.h"
+#include <memory>
+#include <span>
+#include <vector>
 
 class FVulkanDevice;
 class FWindow;
+class FVulkanTexture;
 class FVulkanTextureView;
 
 // 打包支持信息
 struct FSwapchainSupportDetails
 {
-    VkSurfaceCapabilitiesKHR Capabilities;      // 基础能力（宽高限制、图片数量限制）
+    VkSurfaceCapabilitiesKHR Capabilities{};    // 基础能力（宽高限制、图片数量限制）
     std::vector<VkSurfaceFormatKHR> Formats;    // 支持的像素格式（SRGB, Linear...）
     std::vector<VkPresentModeKHR> PresentModes; // 支持的呈现模式（FIFO, Mailbox...）
 };
 
-class FVulkanSwapchain: public FRHISwapchain
+class FVulkanSwapchain : public FRHISwapchain
 {
 public:
-    FVulkanSwapchain(VkInstance& InstanceRef, uint32_t InWidth, uint32_t InHeight, FVulkanDevice& InDeviceRef, FWindow& InWindowRef);
-    virtual ~FVulkanSwapchain();
+    FVulkanSwapchain(
+        VkInstance& InInstanceRef,
+        uint32_t InWidth,
+        uint32_t InHeight,
+        FVulkanDevice& InDeviceRef,
+        FWindow& InWindowRef);
+    virtual ~FVulkanSwapchain() override;
 
-    virtual void Resize(uint32_t Width, uint32_t Height) override;
+    virtual void Resize(uint32_t InWidth, uint32_t InHeight) override;
     virtual bool GetNextImage(uint32_t& OutImageIndex, void* InSignalSemaphore) override;
-    virtual bool Present(uint32_t ImageIndex, void* InWaitSemaphore) override;
+    virtual bool Present(uint32_t InImageIndex, void* InWaitSemaphore) override;
 
-    void Create(VkInstance& InstanceRef, uint32_t Width, uint32_t Height);
+    void Create(VkInstance& InInstanceRef, uint32_t InWidth, uint32_t InHeight);
     void Cleanup();
 
     virtual ERHIFormat GetFormat() const override
     {
-        return ERHIFormat::R8G8B8A8_UNORM; // TODO: ERHIFormat 需匹配 SwapchainImageFormat
+        return VulkanUtils::FromVkFormat(ImageFormat);
     }
+
     virtual uint32_t GetImageCount() const override
     {
         return static_cast<uint32_t>(Images.size());
     }
-    virtual FRHIExtent2D GetExtent() const override { return { Extent.width, Extent.height }; }
+
+    virtual FRHIExtent2D GetExtent() const override
+    {
+        return { Extent.width, Extent.height };
+    }
 
     VkSwapchainKHR GetHandle() const { check(Swapchain != VK_NULL_HANDLE); return Swapchain; }
     VkFormat GetVkFormat() const { return ImageFormat; }
     VkExtent2D GetVkExtent() const { return Extent; }
+    bool SupportsTransferSrc() const { return bSupportsTransferSrc; }
 
     const std::vector<VkImage>& GetImages() const { return Images; }
     const std::vector<TVulkanHandle<VkImageView>>& GetImageViews() const { return ImageViews; }
     virtual FRHITexture* GetCurrentTexture() override;
     virtual FRHITextureView* GetCurrentTextureView() override;
 
-    static FSwapchainSupportDetails QuerySwapChainSupport(VkPhysicalDevice PhysicalDevice, VkSurfaceKHR Surface);
-    static VkSurfaceFormatKHR ChooseSwapSurfaceFormat(std::span<const VkSurfaceFormatKHR> AvailableFormats);
-    static VkPresentModeKHR ChooseSwapPresentMode(std::span<const VkPresentModeKHR> AvailablePresentModes);
-    static VkExtent2D ChooseSwapExtent(const VkSurfaceCapabilitiesKHR& Capabilities, FWindow& Window, int Width, int Height);
+    static FSwapchainSupportDetails QuerySwapChainSupport(VkPhysicalDevice InPhysicalDevice, VkSurfaceKHR InSurface);
+    static VkSurfaceFormatKHR ChooseSwapSurfaceFormat(std::span<const VkSurfaceFormatKHR> InAvailableFormats);
+    static VkPresentModeKHR ChooseSwapPresentMode(std::span<const VkPresentModeKHR> InAvailablePresentModes);
+    static VkExtent2D ChooseSwapExtent(const VkSurfaceCapabilitiesKHR& InCapabilities, FWindow& InWindow, int InWidth, int InHeight);
 
 private:
     FVulkanDevice& DeviceRef;
     FWindow& WindowRef;
     VkInstance& InstanceRef;
 
-    VkDevice LogicalDevice;
-    VkPhysicalDevice PhysicalDevice;
+    VkDevice LogicalDevice = VK_NULL_HANDLE;
+    VkPhysicalDevice PhysicalDevice = VK_NULL_HANDLE;
 
-    VkFormat ImageFormat;
-    VkExtent2D Extent;
+    VkFormat ImageFormat = VK_FORMAT_UNDEFINED;
+    VkExtent2D Extent{};
     VkSwapchainKHR Swapchain = VK_NULL_HANDLE;
+    bool bSupportsTransferSrc = false;
+
     std::vector<VkImage> Images;
     std::vector<TVulkanHandle<VkImageView>> ImageViews;
-    std::vector<std::unique_ptr<FVulkanTextureView>> TextureViewWrappers;  // 用于 RHI 抽象
+    std::vector<std::unique_ptr<FVulkanTextureView>> TextureViewWrappers;
+    std::vector<std::unique_ptr<FVulkanTexture>> TextureWrappers;
 };

@@ -1,23 +1,26 @@
 ﻿#include "Application/Window.h"
-#include <vector>
+#include <stdexcept>
 
 FWindow::FWindow(const std::string& InTitle, int InWidth, int InHeight)
-    : Width(InWidth), Height(InHeight), bIsRunning(true), bFramebufferResized(false)
+    : Width(InWidth)
+    , Height(InHeight)
+    , bIsRunning(true)
+    , bFramebufferResized(false)
 {
     uint32_t Flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
 
     AppWindow = SDL_CreateWindow(
-        InTitle.c_str(),          // 标题
-        SDL_WINDOWPOS_CENTERED, // X 位置 (居中)
-        SDL_WINDOWPOS_CENTERED, // Y 位置 (居中)
-        InWidth,                  // 宽
-        InHeight,                 // 高
-        Flags                   // 标志位
+        InTitle.c_str(),
+        SDL_WINDOWPOS_CENTERED,
+        SDL_WINDOWPOS_CENTERED,
+        InWidth,
+        InHeight,
+        Flags
     );
 
     if (!AppWindow)
     {
-        throw std::runtime_error("Failed to create SDL Window: " + std::string(SDL_GetError()));
+        throw std::runtime_error("错误：创建 SDL 窗口失败: " + std::string(SDL_GetError()));
     }
 }
 
@@ -26,25 +29,22 @@ FWindow::~FWindow()
     if (AppWindow)
     {
         SDL_DestroyWindow(AppWindow);
+        AppWindow = nullptr;
     }
 }
 
 std::vector<const char*> FWindow::GetVulkanExtensions() const
 {
     unsigned int Count = 0;
-
-    // 参数说明：窗口句柄, 数量指针, 名称数组(传nullptr表示只查数量)
     if (!SDL_Vulkan_GetInstanceExtensions(AppWindow, &Count, nullptr))
     {
-        throw std::runtime_error("Failed to get Vulkan extensions count");
+        throw std::runtime_error("错误：获取 SDL Vulkan 扩展数量失败！");
     }
 
     std::vector<const char*> Extensions(Count);
-
-    // 3. 获取扩展名称
     if (!SDL_Vulkan_GetInstanceExtensions(AppWindow, &Count, Extensions.data()))
     {
-        throw std::runtime_error("Failed to get Vulkan extensions names");
+        throw std::runtime_error("错误：获取 SDL Vulkan 扩展列表失败！");
     }
 
     return Extensions;
@@ -56,17 +56,65 @@ void FWindow::GetSize(int& OutWidth, int& OutHeight) const
     SDL_GetWindowSize(AppWindow, &OutWidth, &OutHeight);
 }
 
+void FWindow::SetSize(int InWidth, int InHeight)
+{
+    check(AppWindow);
+    if (InWidth <= 0 || InHeight <= 0)
+    {
+        return;
+    }
+    SDL_SetWindowSize(AppWindow, InWidth, InHeight);
+    SDL_PumpEvents();
+    Width = InWidth;
+    Height = InHeight;
+}
+
+bool FWindow::IsKeyDown(SDL_Scancode InScancode) const
+{
+    int NumKeys = 0;
+    const uint8_t* KeyState = SDL_GetKeyboardState(&NumKeys);
+    const int Index = static_cast<int>(InScancode);
+    return (KeyState != nullptr && Index >= 0 && Index < NumKeys) ? (KeyState[Index] != 0) : false;
+}
+
+void FWindow::ConsumeMouseDelta(float& OutDeltaX, float& OutDeltaY)
+{
+    OutDeltaX = MouseDeltaX;
+    OutDeltaY = MouseDeltaY;
+    MouseDeltaX = 0.0f;
+    MouseDeltaY = 0.0f;
+}
+
 void FWindow::PollEvents()
 {
-    SDL_Event event;
-    while (SDL_PollEvent(&event)) {
-        if (event.type == SDL_QUIT) {
+    SDL_Event Event;
+    while (SDL_PollEvent(&Event))
+    {
+        if (Event.type == SDL_QUIT)
+        {
             bIsRunning = false;
         }
-        else if (event.type == SDL_WINDOWEVENT)
+        else if (Event.type == SDL_KEYDOWN && Event.key.keysym.sym == SDLK_ESCAPE)
         {
-            if (event.window.event == SDL_WINDOWEVENT_RESIZED ||
-                event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
+            bIsRunning = false;
+        }
+        else if (Event.type == SDL_MOUSEBUTTONDOWN && Event.button.button == SDL_BUTTON_RIGHT)
+        {
+            bRightMouseDown = true;
+        }
+        else if (Event.type == SDL_MOUSEBUTTONUP && Event.button.button == SDL_BUTTON_RIGHT)
+        {
+            bRightMouseDown = false;
+        }
+        else if (Event.type == SDL_MOUSEMOTION && bRightMouseDown)
+        {
+            MouseDeltaX += static_cast<float>(Event.motion.xrel);
+            MouseDeltaY += static_cast<float>(Event.motion.yrel);
+        }
+        else if (Event.type == SDL_WINDOWEVENT)
+        {
+            if (Event.window.event == SDL_WINDOWEVENT_RESIZED ||
+                Event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
             {
                 bFramebufferResized = true;
             }
@@ -75,19 +123,23 @@ void FWindow::PollEvents()
 
     if (bFramebufferResized)
     {
-        int NewWidth = 0, NewHeight = 0;
+        int NewWidth = 0;
+        int NewHeight = 0;
         GetSize(NewWidth, NewHeight);
 
-        // 最小化暂停渲染等待窗口恢复。
+        // 最小化时阻塞等待窗口恢复，降低 CPU 占用
         while (NewWidth == 0 || NewHeight == 0)
         {
-            SDL_WaitEvent(&event); // 阻塞等待新事件，降低 CPU 占用
-            if (event.type == SDL_QUIT)
+            SDL_WaitEvent(&Event);
+            if (Event.type == SDL_QUIT)
             {
                 bIsRunning = false;
                 break;
             }
             GetSize(NewWidth, NewHeight);
         }
+
+        Width = NewWidth;
+        Height = NewHeight;
     }
 }

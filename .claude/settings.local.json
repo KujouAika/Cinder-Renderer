@@ -1,9 +1,0 @@
-{
-  "permissions": {
-    "allow": [
-      "Bash(cmake --build:*)",
-      "Bash(grep:*)",
-      "Bash(./VulkanRenderer.exe:*)"
-    ]
-  }
-}

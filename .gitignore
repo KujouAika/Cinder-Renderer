@@ -2,3 +2,6 @@
 .history
 out
 build
+build-clang
+build-clang-release/
+.claude

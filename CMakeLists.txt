@@ -12,6 +12,7 @@ endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 # ==============================================================================
 # 2. 变量定义 (统一管理路径)
@@ -23,7 +24,7 @@ set(SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/Shaders")
 # ==============================================================================
 find_package(Vulkan REQUIRED)
 
-if (NOT DEFINED ENV{VULKAN_SDK})
+if(NOT DEFINED ENV{VULKAN_SDK})
     message(FATAL_ERROR "VULKAN_SDK environment variable is not set.")
 endif()
 
@@ -36,6 +37,15 @@ find_program(DXC_EXECUTABLE dxc
 )
 if(NOT DXC_EXECUTABLE)
     message(FATAL_ERROR "Could not find dxc.exe!")
+endif()
+
+# SPIR-V 验证器
+find_program(SPIRV_VAL_EXECUTABLE spirv-val
+    HINTS "${VULKAN_SDK_PATH}/Bin"
+    DOC "Path to SPIR-V Validator"
+)
+if(NOT SPIRV_VAL_EXECUTABLE)
+    message(FATAL_ERROR "Could not find spirv-val.exe!")
 endif()
 
 # ==============================================================================
@@ -52,10 +62,10 @@ function(compile_shader SHADER_SOURCE PROFILE ENTRY_POINT OUTPUT_FILENAME)
 
     add_custom_command(
         OUTPUT ${FULL_OUTPUT_PATH}
-        # 【关键】使用 -Fo 指定完整路径
-        COMMAND ${DXC_EXECUTABLE} -T ${PROFILE} -E ${ENTRY_POINT} -Fo ${FULL_OUTPUT_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE} -spirv
+        COMMAND ${DXC_EXECUTABLE} -T ${PROFILE} -E ${ENTRY_POINT} -spirv -fspv-target-env=vulkan1.3 -Fo ${FULL_OUTPUT_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE}
+        COMMAND ${SPIRV_VAL_EXECUTABLE} --target-env vulkan1.3 ${FULL_OUTPUT_PATH}
         MAIN_DEPENDENCY ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE}
-        COMMENT "Compiling HLSL: ${SHADER_SOURCE} -> ${OUTPUT_FILENAME}"
+        COMMENT "Compiling & Validating HLSL: ${SHADER_SOURCE} -> ${OUTPUT_FILENAME}"
     )
 
     # 将生成的完整路径添加到列表
@@ -66,40 +76,71 @@ endfunction()
 # ==============================================================================
 # 6. Shader 编译任务定义
 # ==============================================================================
-compile_shader("Shaders/Triangle.hlsl" "vs_6_0" "VSMain" "Triangle.vert.spv")
-compile_shader("Shaders/Triangle.hlsl" "ps_6_0" "PSMain" "Triangle.frag.spv")
+compile_shader("shaders/Triangle.hlsl"    "vs_6_0" "VSMain" "Triangle.vert.spv")
+compile_shader("shaders/Triangle.hlsl"    "ps_6_0" "PSMain" "Triangle.frag.spv")
+compile_shader("shaders/BdaMesh.hlsl"     "vs_6_6" "VSMain" "BdaMesh.vert.spv")
+compile_shader("shaders/BdaMesh.hlsl"     "ps_6_6" "PSMain" "BdaMesh.frag.spv")
+compile_shader("shaders/BindlessPbr.hlsl"  "vs_6_6" "VSMain"       "BindlessPbr.vert.spv")
+compile_shader("shaders/BindlessPbr.hlsl"  "ps_6_6" "PSMain"       "BindlessPbr.frag.spv")
+compile_shader("shaders/FrustumCull.hlsl"  "cs_6_6" "CSMain"       "FrustumCull.comp.spv")
+compile_shader("shaders/HiZBuild.hlsl"          "cs_6_6" "CSMain"          "HiZBuild.comp.spv")
+compile_shader("shaders/HiZBuild.hlsl"          "cs_6_6" "CSMainFused"     "HiZBuildFused.comp.spv")
+compile_shader("shaders/MeshBatchHelpers.hlsl"  "cs_6_6" "CSPrepareFrame"  "PrepareFrame.comp.spv")
+compile_shader("shaders/MeshBatchHelpers.hlsl"  "cs_6_6" "CSCompactPhase1" "CompactPhase1.comp.spv")
+compile_shader("shaders/MeshBatchHelpers.hlsl"  "cs_6_6" "CSCompactPhase2" "CompactPhase2.comp.spv")
+compile_shader("shaders/TwoPhaseCull.hlsl"      "cs_6_6" "CSMainPhase1"    "TwoPhaseCullPhase1.comp.spv")
+compile_shader("shaders/TwoPhaseCull.hlsl"      "cs_6_6" "CSMainPhase2"    "TwoPhaseCullPhase2.comp.spv")
+compile_shader("shaders/HiZDebug.hlsl"     "vs_6_6" "VSMain"       "HiZDebug.vert.spv")
+compile_shader("shaders/HiZDebug.hlsl"     "ps_6_6" "PSMain"       "HiZDebug.frag.spv")
 
 # Target 管理 Shader 任务
 add_custom_target(CompileShaders ALL DEPENDS ${ALL_GENERATED_SPV_FILES})
 
-# Core
-add_library(CinderCore INTERFACE
+# ==============================================================================
+# 7. Core 模块
+# ==============================================================================
+add_library(CinderCore STATIC
     src/Core/Utils.h
     src/Core/CoreMinimal.h
     src/Core/Macro.h
     src/Core/Config.h
+    src/Core/ImageWriter.h
+    src/Core/RenderDocCapture.cpp
+    src/Core/RenderDocCapture.h
 )
-target_include_directories(CinderCore INTERFACE src)
-target_compile_definitions(CinderCore INTERFACE NOMINMAX)
-target_compile_definitions(CinderCore INTERFACE
+target_include_directories(CinderCore PUBLIC src)
+target_include_directories(CinderCore SYSTEM PUBLIC "${VULKAN_SDK_PATH}/Include")
+target_compile_definitions(CinderCore PUBLIC
+    NOMINMAX
+    GLM_FORCE_DEPTH_ZERO_TO_ONE
+    GLM_FORCE_RADIANS
+    GLM_ENABLE_EXPERIMENTAL
     "SHADER_ROOT=\"${SHADER_OUTPUT_DIR}\""
 )
+if(NOT MSVC)
+    target_compile_options(CinderCore PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
 
-# RHI
+# ==============================================================================
+# 8. RHI 抽象层
+# ==============================================================================
 add_library(CinderRHI INTERFACE
     src/RHI/DynamicRHI.h
+    src/RHI/GpuPtr.h
     src/RHI/RHIDefinitions.h
     src/RHI/RHICommandList.h
     src/RHI/RHIDevice.h
     src/RHI/RHIResources.h
-    src/RHI/RHIGlobals.h
     src/RHI/RHISwapchain.h
 )
 target_link_libraries(CinderRHI INTERFACE CinderCore)
 
-# Vulkan RHI
+# ==============================================================================
+# 9. Vulkan RHI 实现
+# ==============================================================================
 add_library(CinderVulkanRHI STATIC
-    src/RHI/Vulkan/IVulkanDynamicRHI.h
+    src/RHI/Vulkan/VulkanBindlessManager.cpp
+    src/RHI/Vulkan/VulkanBindlessManager.h
     src/RHI/Vulkan/VulkanBuffer.h
     src/RHI/Vulkan/VulkanCommandBuffer.cpp
     src/RHI/Vulkan/VulkanCommandBuffer.h
@@ -108,37 +149,90 @@ add_library(CinderVulkanRHI STATIC
     src/RHI/Vulkan/VulkanDevice.h
     src/RHI/Vulkan/VulkanHandle.h
     src/RHI/Vulkan/VulkanPipeline.h
+    src/RHI/Vulkan/VulkanProfiler.cpp
+    src/RHI/Vulkan/VulkanProfiler.h
     src/RHI/Vulkan/VulkanQueue.cpp
     src/RHI/Vulkan/VulkanQueue.h
+    src/RHI/Vulkan/VulkanSampler.h
     src/RHI/Vulkan/VulkanSwapchain.cpp
     src/RHI/Vulkan/VulkanSwapchain.h
     src/RHI/Vulkan/VulkanTexture.h
 )
 target_link_libraries(CinderVulkanRHI PUBLIC CinderRHI PRIVATE Vulkan::Vulkan)
-target_include_directories(CinderVulkanRHI PUBLIC src PRIVATE src/ThirdParty/VMA)
+target_include_directories(CinderVulkanRHI PUBLIC src)
+target_include_directories(CinderVulkanRHI SYSTEM PRIVATE src/ThirdParty/VMA)
 target_precompile_headers(CinderVulkanRHI PRIVATE
     src/Core/CoreMinimal.h
     src/RHI/Vulkan/VulkanCommon.h
 )
 target_compile_definitions(CinderVulkanRHI PRIVATE VK_USE_PLATFORM_WIN32_KHR)
+if(NOT MSVC)
+    target_compile_options(CinderVulkanRHI PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
 
-# 主程序
+# ==============================================================================
+# 10. Scene 模块 (几何池、程序化网格、Reverse-Z 相机)
+# ==============================================================================
+add_library(CinderScene STATIC
+    src/Scene/Camera.cpp
+    src/Scene/Camera.h
+    src/Scene/GeometryPool.cpp
+    src/Scene/GeometryPool.h
+    src/Scene/GpuScene.cpp
+    src/Scene/GpuScene.h
+    src/Scene/HiZPyramid.cpp
+    src/Scene/HiZPyramid.h
+    src/Scene/Material.cpp
+    src/Scene/Material.h
+    src/Scene/Mesh.cpp
+    src/Scene/Mesh.h
+    src/Scene/SceneBuilder.cpp
+    src/Scene/SceneBuilder.h
+    src/Scene/TextureGenerator.cpp
+    src/Scene/TextureGenerator.h
+)
+target_link_libraries(CinderScene PUBLIC CinderRHI)
+target_include_directories(CinderScene PUBLIC src)
+if(NOT MSVC)
+    target_compile_options(CinderScene PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+# ==============================================================================
+# 11. 主程序
+# ==============================================================================
 add_executable(${PROJECT_NAME}
-    src/main.cpp 
+    src/main.cpp
     src/Application/Application.cpp
     src/Application/Window.cpp
 )
 add_dependencies(${PROJECT_NAME} CompileShaders)
-target_include_directories(${PROJECT_NAME} PRIVATE
-    src
-    "${VULKAN_SDK_PATH}/Include"
-)
-target_link_libraries(${PROJECT_NAME} PRIVATE 
-    CinderVulkanRHI 
-    CinderRHI 
+target_include_directories(${PROJECT_NAME} PRIVATE src)
+target_link_libraries(${PROJECT_NAME} PRIVATE
+    CinderScene
+    CinderVulkanRHI
+    CinderRHI
     "${VULKAN_SDK_PATH}/Lib/SDL2.lib"
-    "${VULKAN_SDK_PATH}/Lib/SDL2main.lib"
 )
+if(MSVC)
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+        "${VULKAN_SDK_PATH}/Lib/SDL2main.lib"
+    )
+else()
+    target_compile_definitions(${PROJECT_NAME} PRIVATE SDL_MAIN_HANDLED)
+    target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    if(MINGW)
+        target_link_options(${PROJECT_NAME} PRIVATE -static-libstdc++ -static-libgcc)
+    endif()
+endif()
+
 target_precompile_headers(${PROJECT_NAME} PRIVATE
     src/Core/CoreMinimal.h
+)
+
+# 复制 SDL2.dll 到可执行文件输出目录
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${VULKAN_SDK_PATH}/Bin/SDL2.dll"
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/SDL2.dll"
+    COMMENT "Copying SDL2.dll to output directory"
 )

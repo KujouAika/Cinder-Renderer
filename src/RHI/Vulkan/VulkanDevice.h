@@ -1,10 +1,19 @@
 ﻿#pragma once
 #include "RHI/Vulkan/VulkanCommandBuffer.h"
 #include "RHI/Vulkan/VulkanPipeline.h"
-#include "RHI/RHIDevice.h"
 #include "RHI/Vulkan/VulkanSwapchain.h"
+#include "RHI/RHIDevice.h"
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
+class FVulkanBindlessManager;
+class FVulkanProfiler;
 class FVulkanQueue;
+class FWindow;
 
 struct FQueueFamilyIndices
 {
@@ -18,7 +27,6 @@ struct FQueueFamilyIndices
     }
 };
 
-
 struct FSelectionResult
 {
     VkPhysicalDevice PhysicalDevice = VK_NULL_HANDLE;
@@ -26,62 +34,110 @@ struct FSelectionResult
     int Score = 0;
 };
 
-
-class FVulkanDevice: public FRHIDevice
+class FVulkanDevice : public FRHIDevice
 {
 public:
-    FVulkanDevice(FWindow& WindowObj);
-    ~FVulkanDevice();
+    explicit FVulkanDevice(
+        FWindow& InWindowObj,
+        bool bInEnableSyncValidation = false,
+        ERHIDescriptorMode InRequestedDescriptorMode = ERHIDescriptorMode::DescriptorBuffer);
+    virtual ~FVulkanDevice() override;
 
     virtual void Init() override;
     virtual void Destroy() override;
-    virtual void Resize(uint32_t Width, uint32_t Height) override;
+    virtual void Resize(uint32_t InWidth, uint32_t InHeight) override;
     virtual FRHICommandList* BeginFrame() override;
     virtual void EndFrame() override;
     virtual void WaitUntilIdle() override;
 
     virtual FRHISwapchain* GetSwapchain() override { check(Swapchain); return Swapchain.get(); }
     virtual FRHIPipeline* GetTrianglePipeline() override { return TrianglePipeline.get(); }
+    virtual uint32_t GetCurrentFrameIndex() const override { return static_cast<uint32_t>(CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT); }
 
     // 资源创建接口
-    virtual std::unique_ptr<FRHIBuffer> CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData = nullptr) override;
-    virtual std::unique_ptr<FRHITexture> CreateTexture(const FRHITextureDesc& Desc) override;
+    virtual std::unique_ptr<FRHIBuffer> CreateBuffer(const FRHIBufferDesc& InDesc, const void* InInitialData = nullptr) override;
+    virtual std::unique_ptr<FRHITexture> CreateTexture(const FRHITextureDesc& InDesc) override;
+    virtual std::unique_ptr<FRHITextureView> CreateTextureView(FRHITexture* InTexture, uint32_t InBaseMip = 0, uint32_t InMipCount = 1) override;
+    virtual std::unique_ptr<FRHISampler> CreateSampler(const FRHISamplerDesc& InDesc) override;
+    virtual std::unique_ptr<FRHIPipeline> CreateGraphicsPipeline(const FRHIGraphicsPipelineDesc& InDesc) override;
+    virtual std::unique_ptr<FRHIPipeline> CreateComputePipeline(const FRHIComputePipelineDesc& InDesc) override;
+    virtual void UploadTextureData(FRHITexture* InTexture, const void* InData, uint64_t InDataSize, uint32_t InMipLevel = 0) override;
+    virtual void UploadTextureWithMipmaps(FRHITexture* InTexture, const void* InMip0Data, uint64_t InMip0Size) override;
+
+    // Bindless 描述符管理接口
+    virtual ERHIDescriptorMode GetDescriptorMode() const override { return ActiveDescriptorMode; }
+    virtual bool SupportsDescriptorBuffer() const override { return bSupportsDescriptorBuffer; }
+    virtual uint32_t RegisterBindlessSampler(FRHISampler* InSampler) override;
+    virtual uint32_t RegisterBindlessTexture(FRHITextureView* InView) override;
+    virtual void UpdateBindlessTexture(uint32_t InSlot, FRHITextureView* InView) override;
+    virtual uint32_t RegisterBindlessStorageTexture(FRHITextureView* InView) override;
+    virtual void UpdateBindlessStorageTexture(uint32_t InSlot, FRHITextureView* InView) override;
+    virtual uint32_t RegisterBindlessStorageBuffer(FRHIBuffer* InBuffer) override;
+    virtual void UpdateBindlessStorageBuffer(uint32_t InSlot, FRHIBuffer* InBuffer) override;
+
+    // 调试对象命名与 GPU 时间戳性能分析接口
+    virtual void SetResourceName(FRHIResource* InResource, const char* InName) override;
+    virtual const std::vector<FGpuTimingResult>& GetLastFrameGpuTimings() const override;
+    virtual void ResolveFinalGpuTimings(uint32_t InFrameSlot) override;
+
+    // 自动化验证与截图接口
+    virtual void CaptureSwapchainToPNG(const std::string& InOutputPath) override;
+    virtual uint32_t GetValidationErrorCount() const override { return ValidationErrorCount.load(); }
+    virtual uint32_t GetValidationWarningCount() const override { return ValidationWarningCount.load(); }
+
+    void SetVulkanObjectName(VkObjectType InObjectType, uint64_t InHandle, const char* InName) const;
+
+    void IncrementValidationErrorCount() { ValidationErrorCount.fetch_add(1); }
+    void IncrementValidationWarningCount() { ValidationWarningCount.fetch_add(1); }
+
+    // 同步提交一次性命令缓冲 (基于 Sync2 + Fence + GraphicsQueue)
+    void ImmediateSubmit(const std::function<void(VkCommandBuffer)>& InRecordFunc);
 
     uint32_t GetCurrentImageIndex() const;
 
+    VkInstance GetInstance() const { check(Instance != VK_NULL_HANDLE); return Instance; }
     VkSurfaceKHR GetSurface() const { check(Surface != VK_NULL_HANDLE); return Surface; }
     VkPhysicalDevice GetPhysicalDevice() const { check(PhysicalDevice != VK_NULL_HANDLE); return PhysicalDevice; }
     VkDevice GetLogicalDevice() const { check(LogicalDevice != VK_NULL_HANDLE); return LogicalDevice; }
+    VmaAllocator GetAllocator() const { check(Allocator != VK_NULL_HANDLE); return Allocator; }
     FQueueFamilyIndices GetQueueFamilyIndices() const { return QueueIndices; }
     FVulkanSwapchain& GetVulkanSwapchain() const { check(Swapchain); return *Swapchain; }
+    FVulkanQueue* GetGraphicsQueue() const { return GraphicsQueue.get(); }
+    FVulkanQueue* GetComputeQueue() const { return ComputeQueue.get(); }
 
     // Imageless Framebuffer 支持查询
     bool SupportsImagelessFramebuffer() const { return bSupportsImagelessFramebuffer; }
 
-    static FSelectionResult Select(VkInstance Instance, VkSurfaceKHR Surface);
+    static FSelectionResult Select(VkInstance InInstance, VkSurfaceKHR InSurface);
 
 private:
-    static FQueueFamilyIndices FindQueueFamilies(VkPhysicalDevice Device, VkSurfaceKHR Surface);
-    static bool CheckDeviceExtensionSupport(VkPhysicalDevice Device);
-    static int RateDeviceSuitability(VkPhysicalDevice Device, VkSurfaceKHR Surface);
+    static FQueueFamilyIndices FindQueueFamilies(VkPhysicalDevice InDevice, VkSurfaceKHR InSurface);
+    static bool CheckDeviceExtensionSupport(VkPhysicalDevice InDevice);
+    static int RateDeviceSuitability(VkPhysicalDevice InDevice, VkSurfaceKHR InSurface);
 
     void CreateInstance();
     void SetupDebugMessenger();
     void CreateSurface();
     void PickPhysicalDevice();
     void CreateLogicalDevice();
-
     void CreateAllocator();
-    void TestVMA() const;
 
     VkShaderModule CreateShaderModule(const std::vector<char>& InCode) const;
-    void CreatePipelineLayout();
-    void CreateGraphicsPipeline();
-    void CreateCommandPool();
+    void CreateTrianglePipeline();
+    void CreateCommandPools();
     void CreateCommandBuffers();
     void CreateSyncObjects();
+    void RecreatePresentSemaphores();
 
     FWindow& WindowRef;
+    bool bEnableSyncValidation = false;
+    bool bValidationActive = false;
+    bool bIsDestroyed = false;
+
+    ERHIDescriptorMode RequestedDescriptorMode = ERHIDescriptorMode::DescriptorBuffer;
+    ERHIDescriptorMode ActiveDescriptorMode = ERHIDescriptorMode::DescriptorSet;
+    bool bSupportsDescriptorBuffer = false;
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT DescriptorBufferProps{};
 
     VkInstance Instance = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT DebugMessenger = VK_NULL_HANDLE;
@@ -91,9 +147,9 @@ private:
     FQueueFamilyIndices QueueIndices;
     VmaAllocator Allocator = VK_NULL_HANDLE;
 
-    VkPipelineLayout PipelineLayout = VK_NULL_HANDLE;
-    VkPipeline GraphicsPipeline = VK_NULL_HANDLE;
-    std::unique_ptr<FVulkanPipeline> TrianglePipeline;
+    std::unique_ptr<FVulkanBindlessManager> BindlessManager;
+    std::unique_ptr<FVulkanProfiler> Profiler;
+    std::unique_ptr<FRHIPipeline> TrianglePipeline;
 
     std::unique_ptr<FVulkanQueue> GraphicsQueue;
     std::unique_ptr<FVulkanQueue> PresentQueue;
@@ -103,14 +159,21 @@ private:
 
     uint32_t CurrentImageIndex = 0;
     VkCommandPool CommandPool = VK_NULL_HANDLE;
+    VkCommandPool ImmediateCommandPool = VK_NULL_HANDLE;
+    VkFence ImmediateFence = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> CommandBuffers;
 
     std::vector<VkSemaphore> ImageAvailableSemaphores;
     std::vector<VkSemaphore> PresentSemaphores;
     VkSemaphore GraphicsTimelineSemaphore = VK_NULL_HANDLE;
     uint64_t CurrentCpuFrame = 0;
-    uint64_t CurrentGpuFrame = 0;
 
-    // Imageless Framebuffer 扩展支持
     bool bSupportsImagelessFramebuffer = false;
+    bool bFrameInProgress = false;
+    bool bDebugUtilsEnabled = false;
+    PFN_vkSetDebugUtilsObjectNameEXT SetDebugUtilsObjectNameFn = nullptr;
+    std::string PendingScreenshotPath;
+
+    std::atomic<uint32_t> ValidationErrorCount{ 0 };
+    std::atomic<uint32_t> ValidationWarningCount{ 0 };
 };

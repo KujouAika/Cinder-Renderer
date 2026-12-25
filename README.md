@@ -5,7 +5,67 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows-lightgrey?style=flat&logo=windows)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-Experiments with Vulkan1.3.
+Modern **Vulkan 1.3+ GPU-Driven Renderer** built with C++20, featuring **Buffer Device Address (BDA)**, **Dual-Mode Bindless Descriptors (`VK_EXT_descriptor_buffer` + `descriptorIndexing`)**, **Reverse-Z Two-Phase Hi-Z Occlusion Culling**, **Synchronization2**, **Dynamic Rendering**, and **Zero-Stall GPU Timestamp Profiling**.
+
+---
+
+## 🏗️ Architecture Overview
+
+- **Modern RHI Abstraction (`CinderRHI` / `CinderVulkanRHI`)**: Backend-agnostic `FRHIDevice`, `FRHICommandList`, `FRHISwapchain`, and typed BDA handle `TGpuPtr<T>` / `TGpuBuffer<T>`.
+- **Zero-Legacy Vulkan 1.3 Core**: Dynamic Rendering (`vkCmdBeginRendering`), Synchronization2 (`vkCmdPipelineBarrier2`, `VkSubmitInfo2`, `vkCmdWriteTimestamp2`), Timeline Semaphores, VMA memory allocation, and zero `VkRenderPass` / `VkFramebuffer` objects.
+- **Dual-Mode Global 4-Set Bindless Layout**:
+  - **Primary**: `VK_EXT_descriptor_buffer` (explicit GPU-mapped `SamplerDescriptorBuffer` + `ResourceDescriptorBuffer` via BDA).
+  - **Fallback**: Vulkan 1.2 `descriptorIndexing` (`UPDATE_AFTER_BIND` + `PARTIALLY_BOUND` `VkDescriptorSet`).
+  - Unified Shader ABI across both modes: `Set 0` Samplers (64), `Set 1` Sampled Textures (4,096), `Set 2` Storage Images (128), `Set 3` Storage Buffers (128), plus 128-byte Push Constants.
+- **GPU-Driven Two-Phase Hi-Z Occlusion Culling (`CinderScene`)**:
+  - Unified Mega-Buffer (`MegaVertexBuffer` via BDA + `MegaIndexBuffer`) & Texture-ID Bindless PBR Material System (`Albedo` / `Normal` / `ORM` with GPU-generated 10-level Mipmaps).
+  - **GPU-Side Mesh-Batched Multi-Instance Compaction (`TwoPhaseCull.hlsl` + `MeshBatchHelpers.hlsl`)**: Wave-scalarized per-`MeshId` atomic batching compacts 10k–100k+ visible instances into **≤ 5 hardware-instanced draw calls** (`vkCmdDrawIndexedIndirectCount`, 100 B command buffer) with zero extra `VisibleInstanceIdBuffer` memory via prefix-sum `BaseInstanceSlot` partitioning.
+  - **Fused Multi-Mip LDS Mid-Frame Hi-Z (`HiZBuild.hlsl::CSMainFused`)**: Dynamically detects `EvenMipSteps` (`0..4`) per resolution (`1280×720 → EvenMipSteps=4`, writing Mips `0..4` = 99.92% of pixels in 1 ping-pong LDS dispatch + 1 Sync2 barrier) with exact odd-dimension 3×3 conservative Reverse-Z `min` fallback for remaining coarse mips & odd resolutions (`801×601`).
+  - **Phase 2 Disocclusion & GPU-Driven `vkCmdDispatchIndirect` Post-HiZ Skip**: Exact current-frame Hi-Z re-test + `LoadOp::Load` disocclusion draw (zero-frame popping); `CSCompactPhase2` autonomously writes `{0, 0, 0}` into `PostHiZDispatchBuffer` when `Phase2DrawnInstances == 0`, skipping Post-Frame Hi-Z with **0 GPU warps and 0 CPU readback**.
+- **Diagnostics & Profiling**:
+  - Zero-stall `FVulkanProfiler` (`vkCmdWriteTimestamp2`, per-pass steady-state ms telemetry).
+  - Full `vkSetDebugUtilsObjectNameEXT` resource labeling & `vkCmdBeginDebugUtilsLabelEXT` pass markers.
+  - Self-contained RenderDoc In-Application API 1.x integration (`FRenderDocCapture`, `--renderdoc-capture` & `F12`).
+
+---
+
+## 📊 Real-GPU Benchmarks (RTX 4070 Ti SUPER)
+
+Measured on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×720`, Release build, `VK_EXT_descriptor_buffer`, `vkCmdWriteTimestamp2` averaged over 58 steady-state frames out of 60) with **Stage 7 Mesh-Batched Multi-Instance Compaction (≤ 5 draw calls)**, **Fused 5-Mip LDS Hi-Z**, and **GPU-Driven `DispatchIndirect` Post-HiZ Skip**:
+
+### 10,000 Instances
+| Camera | Two-Phase Hi-Z | Frustum Passed | Total Drawn | Occlusion Culled | DrawCalls | FrameTotal (ms) | Phase1Cull | Phase1Draw | MidHiZ | Phase2Cull | Phase2Draw | PostHiZ | Speedup vs OFF | vs Stage 6 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `occluder` | **ON** | 4,699 | 11 | 4,688 (99.8%) | **3** | **0.109** | 0.012 | 0.053 | 0.022 | 0.008 | 0.002 | 0.006 | **2.12×** | **1.68×** (0.183 ms) |
+| `occluder` | OFF | 4,699 | 4,699 | 0 (0.0%) | 5 | 0.231 | 0.013 | 0.215 | — | — | — | — | 1.00× | — |
+| `street` | **ON** | 6,499 | 679 | 5,820 (89.6%) | **5** | **0.127** | 0.013 | 0.068 | 0.023 | 0.008 | 0.002 | 0.006 | **1.96×** | **1.42×** (0.180 ms) |
+| `street` | OFF | 6,499 | 6,499 | 0 (0.0%) | 5 | 0.249 | 0.012 | 0.223 | — | — | — | — | 1.00× | — |
+| `overview` | **ON** | 5,799 | 3,621 | 2,178 (37.6%) | **5** | **0.198** | 0.014 | 0.131 | 0.023 | 0.016 | 0.002 | 0.006 | **1.18×** | **1.30×** (0.257 ms) |
+| `overview` | OFF | 5,799 | 5,799 | 0 (0.0%) | 5 | 0.234 | 0.012 | 0.219 | — | — | — | — | 1.00× | — |
+
+### 50,000 Instances
+| Camera | Two-Phase Hi-Z | Frustum Passed | Total Drawn | Occlusion Culled | DrawCalls | FrameTotal (ms) | Phase1Cull | Phase1Draw | MidHiZ | Phase2Cull | Phase2Draw | PostHiZ | Speedup vs OFF | vs Stage 6 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `occluder` | **ON** | 22,067 | 11 | 22,056 (100.0%) | **3** | **0.115** | 0.015 | 0.055 | 0.023 | 0.009 | 0.002 | 0.006 | **7.42×** | **1.41×** (0.162 ms) |
+| `occluder` | OFF | 22,067 | 22,067 | 0 (0.0%) | 5 | 0.853 | 0.024 | 0.825 | — | — | — | — | 1.00× | — |
+| `street` | **ON** | 29,320 | 2,994 | 26,326 (89.8%) | **5** | **0.131** | 0.015 | 0.071 | 0.022 | 0.009 | 0.002 | 0.006 | **6.69×** | **1.26×** (0.165 ms) |
+| `street` | OFF | 29,320 | 29,320 | 0 (0.0%) | 5 | 0.877 | 0.019 | 0.855 | — | — | — | — | 1.00× | — |
+| `overview` | **ON** | 22,657 | 7,869 | 14,788 (65.3%) | **5** | **0.313** | 0.017 | 0.248 | 0.025 | 0.009 | 0.002 | 0.006 | **2.70×** | **1.23×** (0.384 ms) |
+| `overview` | OFF | 22,657 | 22,657 | 0 (0.0%) | 5 | 0.846 | 0.016 | 0.820 | — | — | — | — | 1.00× | — |
+
+### 100,000 Instances
+| Camera | Two-Phase Hi-Z | Frustum Passed | Total Drawn | Occlusion Culled | DrawCalls | FrameTotal (ms) | Phase1Cull | Phase1Draw | MidHiZ | Phase2Cull | Phase2Draw | PostHiZ | Speedup vs OFF |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `occluder` | **ON** | 38,923 | 11 | 38,912 (100.0%) | **3** | **0.114** | 0.015 | 0.054 | 0.022 | 0.009 | 0.002 | 0.006 | **14.95×** |
+| `occluder` | OFF | 38,923 | 38,923 | 0 (0.0%) | 5 | 1.704 | 0.022 | 1.678 | — | — | — | — | 1.00× |
+| `street` | **ON** | 47,713 | 3,030 | 44,683 (93.6%) | **3** | **0.139** | 0.016 | 0.077 | 0.022 | 0.010 | 0.002 | 0.007 | **12.99×** |
+| `street` | OFF | 47,713 | 47,713 | 0 (0.0%) | 5 | 1.805 | 0.025 | 1.756 | — | — | — | — | 1.00× |
+| `overview` | **ON** | 40,143 | 11,500 | 28,643 (71.4%) | **5** | **0.474** | 0.017 | 0.405 | 0.022 | 0.016 | 0.002 | 0.006 | **3.67×** |
+| `overview` | OFF | 40,143 | 40,143 | 0 (0.0%) | 5 | 1.740 | 0.050 | 1.681 | — | — | — | — | 1.00× |
+
+> **Key Stage 7 Optimization Wins**:
+> - Combined Hi-Z pyramid cost (`MidHiZ + PostHiZ`) dropped from `0.074–0.108 ms` (Stage 6, 22 dispatches) down to **`0.028–0.031 ms`** (**2.6×–3.8× faster**), flipping even 10k `overview` from `0.92×` overhead into a **`1.18×` net speedup**.
+> - At **100,000 instances**, Two-Phase Hi-Z renders `occluder` in **0.114 ms** (**14.95× faster**) and `street` in **0.139 ms** (**12.99× faster**) using only **3–5 hardware-instanced draw calls**.
 
 ---
 
@@ -17,66 +77,108 @@ Experiments with Vulkan1.3.
 - [x] **Context Initialization**: Setup Instance, Physical Device, Logical Device, and Queue families.
 - [x] **Swapchain Architecture**: Implement Swapchain, Image Views, and Frame Presentation logic.
 - [x] **Hello Triangle**: Render the first triangle using Legacy RenderPass/Framebuffer compatibility path.
-- [ ] **Basic RHI**: Abstract the main loop, implement Staging Buffers, and basic Camera (MVP) logic.
+- [x] **Basic RHI**: Abstract the main loop, implement Staging Buffers, and basic Camera (MVP) logic.
 
 ### Phase II: RHI Modernization
 *Transition from legacy Vulkan 1.0 constructs to modern 1.3+ standards.*
 
 - [x] **Dynamic Rendering**: Remove all `VkRenderPass` and `VkFramebuffer` objects; migrate to `VK_KHR_dynamic_rendering`.
 - [x] **Synchronization 2**: Replace binary semaphores with **Timeline Semaphores** and implement `vkCmdPipelineBarrier2`.
-- [ ] **Imageless Framebuffers**: Implement fallback architecture for mobile tile-based rendering optimizations.
-- [ ] **RHI Abstraction layer**: Finalize the separation between high-level rendering logic and low-level Vulkan calls.
+- [x] **Imageless Framebuffers**: Implement fallback architecture for mobile tile-based rendering optimizations.
+- [x] **RHI Abstraction layer**: Finalize the separation between high-level rendering logic and low-level Vulkan calls.
 
 ### Phase III: The Bindless Revolution
 *Overhaul resource management to enable "Bindless" workflows.*
 
-- [ ] **Buffer Device Address (BDA)**: Implement `GpuPtr<T>` to access vertex/index buffers via physical GPU pointers.
-- [ ] **Bindless Textures**: Implement `descriptorIndexing` (UpdateAfterBind) for global texture arrays.
-- [ ] **Material System**: Design a Texture-ID based material system utilizing the bindless heap.
-- [ ] **Descriptor Buffers**: Integrate `VK_EXT_descriptor_buffer` for manual descriptor memory management.
+- [x] **Buffer Device Address (BDA)**: Implement `TGpuPtr<T>` / `TGpuBuffer<T>` to access vertex/scene/material buffers via 64-bit physical GPU pointers.
+- [x] **Bindless Textures**: Implement `descriptorIndexing` (`UpdateAfterBind` + `PartiallyBound`) for global texture/sampler/storage arrays.
+- [x] **Material System**: Design a Texture-ID based PBR material system (`Albedo`/`Normal`/`ORM` + GPU Mipmaps) utilizing the bindless heap.
+- [x] **Descriptor Buffers**: Integrate `VK_EXT_descriptor_buffer` for manual GPU descriptor memory management with automatic fallback.
 
-### Phase IV: Shader Infrastructure (Slang)
-*Integrate Slang language to manage complexity and compile times.*
+~~### Phase IV: Shader Infrastructure (Slang)~~
+<!-- *Integrate Slang language to manage complexity and compile times.*
 
 - [ ] **Graphics Pipeline Library (GPL)**: Implement fast pipeline linking to solve PSO compilation stuttering.
 - [ ] **Slang Integration**: Embed the Slang compiler and replace HLSL build chain.
 - [ ] **Modern Shader Interface**: Wrap BDA and Bindless resources into Slang `Parameter Blocks`.
-- [ ] **Shader Modularization**: Refactor core generic logic using Slang Interfaces (`IGeometry`, `IMaterial`).
+- [ ] **Shader Modularization**: Refactor core generic logic using Slang Interfaces (`IGeometry`, `IMaterial`). -->
 
 ### Phase V: GPU-Driven Rendering
 *Move scene management and culling from CPU to GPU.*
 
-- [ ] **Indirect Drawing**: Implement `vkCmdDrawIndexedIndirect` with GPU-generated commands.
-- [ ] **Compute Culling (Basic)**: Implement Frustum Culling and Instance Culling using Compute Shaders.
-- [ ] **Two-Phase Culling**: Implement Hi-Z Occlusion Culling with temporal reprojection.
-- [ ] **Scene Management**: Support high-density instance rendering with GPU-side compaction.
-- [ ] **Performance Polish**: Final profiling (Nsight/RGP) and memory barrier tuning.
+- [x] **Indirect Drawing**: Implement `vkCmdDrawIndexedIndirectCount` with GPU-side Wave-scalarized mesh-batched multi-instance compaction (`<= 5` draw calls for 10k–100k+ instances).
+- [x] **Compute Culling (Basic)**: Implement Frustum Culling and Instance Culling using Compute Shaders (`TwoPhaseCull.hlsl` + `MeshBatchHelpers.hlsl`).
+- [x] **Two-Phase Culling**: Implement Fused Multi-Mip LDS + odd-dimension-safe Reverse-Z Hi-Z Occlusion Culling with temporal reprojection, disocclusion re-draw, and GPU-driven `vkCmdDispatchIndirect` Post-HiZ skip.
+- [x] **Scene Management**: Support 10,000–100,000+ high-density instance rendering with GPU-side mesh-batched compaction and dynamic resize support.
+- [x] **Performance Polish**: Vulkan 1.3 `vkCmdWriteTimestamp2` GPU Profiler, `VK_EXT_debug_utils` object naming, Synchronization Validation verification, and real-GPU 10k/50k/100k benchmarks.
 
 ### Phase X: Next-Gen Others
-- [ ] **Asset Pipeline**: Custom binary mesh loader.
-- [ ] **Visuals**: Disney PBR lighting & CSM with PCF & LUT based **Sky Atmosphere**.
-- [ ] **Profiling**: **ImGui** & **RenderDoc API**.
-- [ ] **Mesh Shaders**: Hardware pipeline implementation.
 - [ ] **VisBuffer**: ID Buffer rendering & Material reconstruction.
-- [ ] **Software Rasterizer**: Compute Shader rasterizer (64-bit Atomics).
-- [ ] **Hybrid Pipeline**: Dynamic switching between HW/SW Rasterization.
-- [ ] **Streaming**: Error-metric based LOD selection (DAG).
-- [ ] **SDF**: Mesh Distance Field & Global Clipmap generation.
-- [ ] **SWRT**: Software Ray Tracing (Sphere Tracing).
-- [ ] **Radiance Cache**: Probe hierarchy update.
-- [ ] **Hybrid Shadows**: Blending CSM + SDF Shadows.
-- [ ] **RTX 40**: Integration of **SER** and **OMM**.
-- [ ] **Denoising**: Separate Temporal/Spatial filter chain.
-- [ ] **Runtime Config**: Full ImGui-based feature toggling system.
-- [ ] **HDR**: 10-bit Output & Tone Mapping.
-- [ ] **DLSS 4**: Streamline SDK integration (SR + FG).
 - [ ] **Optimization**: TaskGraph load balancing & LRU streaming.
+- [ ] **Mesh Shaders**: Hardware pipeline implementation.
+- [ ] **DLSS 4**: Streamline SDK integration (SR + FG).
+- [ ] **Hybrid Shadows**: Blending CSM + SDF Shadows.
+- [x] **RenderDoc In-App API**: Self-contained RenderDoc 1.x integration (`--renderdoc-capture` & `F12`) with full resource labeling.
+- [ ] **Profiling UI**: **ImGui** real-time overlay & runtime feature toggles.
+- [ ] ~~**HDR**: 10-bit Output & Tone Mapping.~~
+- [ ] ~~**Asset Pipeline**: Custom binary mesh loader.~~
+- [ ] ~~**Visuals**: Disney PBR lighting & CSM with PCF & LUT based **Sky Atmosphere**.~~
+- [ ] ~~**Software Rasterizer**: Compute Shader rasterizer (64-bit Atomics).~~
+- [ ] ~~**Hybrid Pipeline**: Dynamic switching between HW/SW Rasterization.~~
+- [ ] **Streaming**: Error-metric based LOD selection (DAG).
+- [ ] ~~**SDF**: Mesh Distance Field & Global Clipmap generation.~~
+- [ ] ~~**SWRT**: Software Ray Tracing (Sphere Tracing).~~
+- [ ] ~~**Radiance Cache**: Probe hierarchy update.~~
+- [ ] ~~**RTX 40**: Integration of **SER** and **OMM**.~~
+- [ ] ~~**Denoising**: Separate Temporal/Spatial filter chain.~~
+- [ ] ~~**Runtime Config**: Full ImGui-based feature toggling system.~~
 
 ---
 
 ## 🚀 Getting Started
 
 ### Prerequisites
-* **Visual Studio 2022** (C++ Desktop Development)
-* **Vulkan SDK** (Vulkan 1.3+ with SDL2, GLM)
+* **Compiler**: Visual Studio 2022 (MSVC C++20) or LLVM-MinGW Clang (C++20) + Ninja
+* **Vulkan SDK** (1.3+ with `dxc`, `spirv-val`, SDL2, GLM; `VULKAN_SDK` env var set)
 * **CMake** (3.25+)
+
+### Build (Clang + Ninja)
+```powershell
+# Debug build
+cmake -B build-clang -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++
+cmake --build build-clang -j
+
+# Release build (for GPU benchmarks)
+cmake -B build-clang-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+cmake --build build-clang-release -j
+```
+
+### CLI Options
+| Flag | Description |
+|---|---|
+| `--width <W>` / `--height <H>` | Initial window resolution (default `1280×720`) |
+| `--frames <N>` | Run `N` deterministic frames and exit (`0` = interactive mode) |
+| `--instances <N>` | Scene instance count (default `10000`, benchmarked up to `100000`) |
+| `--camera <preset>` | Camera preset: `overview` \| `street` \| `occluder` \| `closeup` \| `side` |
+| `--descriptor-mode=<mode>` | Bindless backend: `buffer` (`VK_EXT_descriptor_buffer`) \| `set` (`descriptorIndexing`) |
+| `--viz <mode>` | Debug visualization: `shaded` \| `phase` (Phase 1 vs Phase 2) \| `hiz` (Hi-Z depth heatmap) |
+| `--hiz-mip <N>` | Hi-Z mip level to inspect in `--viz hiz` mode (default `0`) |
+| `--disable-frustum-cull` | Disable GPU frustum culling |
+| `--disable-occlusion-cull` | Disable Two-Phase Hi-Z occlusion culling (baseline comparison) |
+| `--disable-post-hiz-skip` | Force Post-Frame Hi-Z execution even when `Phase2Drawn == 0` |
+| `--freeze-cull` | Freeze frustum culling planes at initial camera |
+| `--verify-frustum` | Cross-check GPU frustum culling counts against CPU reference |
+| `--test-disocclusion` | Stress-test Phase 2 zero-delay disocclusion (`occluder` -> `overview` snap) |
+| `--test-resize` | Stress-test dynamic `1280×720` -> `960×540` swapchain/depth/Hi-Z resize after frame 2 |
+| `--validation-sync` | Enable Vulkan Synchronization Validation layer |
+| `--screenshot <path.png>` | Capture final swapchain frame to PNG |
+| `--renderdoc-capture` | Capture final frame via RenderDoc In-App API when launched under RenderDoc |
+
+### Interactive Controls (`--frames 0`)
+* **`W / A / S / D` + `Q / E` + `LShift`**: Free-fly camera movement (hold `LShift` for fast speed)
+* **Right Mouse Drag**: Look around
+* **`1` / `2` / `3`**: Switch visualization mode (`Shaded` / `Phase 1 vs 2` / `Hi-Z Depth Pyramid`)
+* **`[` / `]`**: Step Hi-Z debug mip level down / up
+* **`F`**: Toggle frustum culling freeze
+* **`F12`**: Trigger RenderDoc frame capture (when attached)
+* **`ESC`**: Exit

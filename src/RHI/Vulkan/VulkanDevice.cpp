@@ -1,13 +1,29 @@
 ﻿#define VMA_IMPLEMENTATION
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnullability-completeness"
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wmissing-field-initializers"
+#endif
 #include "ThirdParty/VMA/vk_mem_alloc.h"
-#include "RHI/Vulkan/VulkanSwapchain.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
 #include "RHI/Vulkan/VulkanDevice.h"
-#include "RHI/Vulkan/VulkanQueue.h"
+#include "RHI/Vulkan/VulkanBindlessManager.h"
 #include "RHI/Vulkan/VulkanBuffer.h"
+#include "RHI/Vulkan/VulkanProfiler.h"
+#include "RHI/Vulkan/VulkanQueue.h"
+#include "RHI/Vulkan/VulkanSampler.h"
+#include "RHI/Vulkan/VulkanSwapchain.h"
 #include "RHI/Vulkan/VulkanTexture.h"
 #include "Application/Window.h"
+#include "Core/ImageWriter.h"
 
-namespace { // 匿名命名空间，相当于 C 语言的 static 全局变量，只在当前文件可见
+namespace
+{
     const std::vector<const char*> ValidationLayers =
     {
         "VK_LAYER_KHRONOS_validation",
@@ -18,145 +34,274 @@ namespace { // 匿名命名空间，相当于 C 语言的 static 全局变量，
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
     };
 
-    // 1. 代理函数 (Proxy Functions)
-    VkResult CreateDebugUtilsMessengerEXT(VkInstance Ininstance, const VkDebugUtilsMessengerCreateInfoEXT* InCreateInfo, const VkAllocationCallbacks* InAllocator, VkDebugUtilsMessengerEXT* InDebugMessenger)
+    VkResult CreateDebugUtilsMessengerEXT(
+        VkInstance InInstance,
+        const VkDebugUtilsMessengerCreateInfoEXT* InCreateInfo,
+        const VkAllocationCallbacks* InAllocator,
+        VkDebugUtilsMessengerEXT* OutDebugMessenger)
     {
-        auto func = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(Ininstance, "vkCreateDebugUtilsMessengerEXT");
-        if (func != nullptr)
+        auto Func = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(InInstance, "vkCreateDebugUtilsMessengerEXT"));
+        if (Func != nullptr)
         {
-            return func(Ininstance, InCreateInfo, InAllocator, InDebugMessenger);
+            return Func(InInstance, InCreateInfo, InAllocator, OutDebugMessenger);
         }
-        else
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+
+    void DestroyDebugUtilsMessengerEXT(
+        VkInstance InInstance,
+        VkDebugUtilsMessengerEXT InDebugMessenger,
+        const VkAllocationCallbacks* InAllocator)
+    {
+        auto Func = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(InInstance, "vkDestroyDebugUtilsMessengerEXT"));
+        if (Func != nullptr)
         {
-            return VK_ERROR_EXTENSION_NOT_PRESENT;
+            Func(InInstance, InDebugMessenger, InAllocator);
         }
     }
 
-    void DestroyDebugUtilsMessengerEXT(VkInstance InInstance, VkDebugUtilsMessengerEXT InDebugMessenger, const VkAllocationCallbacks* InAllocator)
-    {
-        auto func = (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(InInstance, "vkDestroyDebugUtilsMessengerEXT");
-        if (func != nullptr)
-        {
-            func(InInstance, InDebugMessenger, InAllocator);
-        }
-    }
-
-    // 2. 调试回调函数
+    // 调试回调函数：统计 Validation Error/Warning 计数并输出日志
     VKAPI_ATTR VkBool32 VKAPI_CALL DebugCallback(
         VkDebugUtilsMessageSeverityFlagBitsEXT InMessageSeverity,
         VkDebugUtilsMessageTypeFlagsEXT InMessageType,
         const VkDebugUtilsMessengerCallbackDataEXT* InCallbackData,
-        void* pUserData)
+        void* InUserData)
     {
+        auto* Device = static_cast<FVulkanDevice*>(InUserData);
+        if (Device != nullptr)
+        {
+            if (InMessageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
+            {
+                Device->IncrementValidationErrorCount();
+            }
+            else if (InMessageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
+            {
+                Device->IncrementValidationWarningCount();
+            }
+        }
 
         if (InMessageSeverity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
         {
-            std::cerr << "validation layer: " << InCallbackData->pMessage << std::endl;
+            const char* SeverityTag = (InMessageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
+                ? "[VULKAN ERROR]"
+                : "[VULKAN WARNING]";
+            std::cerr << SeverityTag << " " << InCallbackData->pMessage << std::endl;
         }
         return VK_FALSE;
     }
 
-    void PopulateDebugMessengerCreateInfo(VkDebugUtilsMessengerCreateInfoEXT& InCreateInfo)
+    void PopulateDebugMessengerCreateInfo(VkDebugUtilsMessengerCreateInfoEXT& OutCreateInfo, void* InUserData)
     {
-        ZeroVulkanStruct(InCreateInfo, VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT);
-        InCreateInfo.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT |
+        ZeroVulkanStruct(OutCreateInfo, VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT);
+        OutCreateInfo.messageSeverity =
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT |
             VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
             VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
-        InCreateInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+        OutCreateInfo.messageType =
+            VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
             VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
             VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+        OutCreateInfo.pfnUserCallback = DebugCallback;
+        OutCreateInfo.pUserData = InUserData;
+    }
 
-        InCreateInfo.pfnUserCallback = DebugCallback;
+    VkCompareOp ToVkCompareOp(ERHICompareOp InOp)
+    {
+        switch (InOp)
+        {
+        case ERHICompareOp::Never:          return VK_COMPARE_OP_NEVER;
+        case ERHICompareOp::Less:           return VK_COMPARE_OP_LESS;
+        case ERHICompareOp::Equal:          return VK_COMPARE_OP_EQUAL;
+        case ERHICompareOp::LessOrEqual:    return VK_COMPARE_OP_LESS_OR_EQUAL;
+        case ERHICompareOp::Greater:        return VK_COMPARE_OP_GREATER;
+        case ERHICompareOp::NotEqual:       return VK_COMPARE_OP_NOT_EQUAL;
+        case ERHICompareOp::GreaterOrEqual: return VK_COMPARE_OP_GREATER_OR_EQUAL;
+        case ERHICompareOp::Always:         return VK_COMPARE_OP_ALWAYS;
+        default:                            return VK_COMPARE_OP_LESS;
+        }
+    }
+
+    VkCullModeFlags ToVkCullMode(ERHICullMode InMode)
+    {
+        switch (InMode)
+        {
+        case ERHICullMode::None:         return VK_CULL_MODE_NONE;
+        case ERHICullMode::Front:        return VK_CULL_MODE_FRONT_BIT;
+        case ERHICullMode::Back:         return VK_CULL_MODE_BACK_BIT;
+        case ERHICullMode::FrontAndBack: return VK_CULL_MODE_FRONT_AND_BACK;
+        default:                         return VK_CULL_MODE_BACK_BIT;
+        }
+    }
+
+    VkFrontFace ToVkFrontFace(ERHIFrontFace InFace)
+    {
+        switch (InFace)
+        {
+        case ERHIFrontFace::CounterClockwise: return VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        case ERHIFrontFace::Clockwise:        return VK_FRONT_FACE_CLOCKWISE;
+        default:                              return VK_FRONT_FACE_CLOCKWISE;
+        }
+    }
+
+    VkFilter ToVkFilter(ERHISamplerFilter InFilter)
+    {
+        switch (InFilter)
+        {
+        case ERHISamplerFilter::Nearest: return VK_FILTER_NEAREST;
+        case ERHISamplerFilter::Linear:  return VK_FILTER_LINEAR;
+        default:                         return VK_FILTER_LINEAR;
+        }
+    }
+
+    VkSamplerMipmapMode ToVkMipmapMode(ERHISamplerFilter InFilter)
+    {
+        switch (InFilter)
+        {
+        case ERHISamplerFilter::Nearest: return VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        case ERHISamplerFilter::Linear:  return VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        default:                         return VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        }
+    }
+
+    VkSamplerAddressMode ToVkAddressMode(ERHISamplerAddressMode InMode)
+    {
+        switch (InMode)
+        {
+        case ERHISamplerAddressMode::Repeat:         return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        case ERHISamplerAddressMode::MirroredRepeat: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+        case ERHISamplerAddressMode::ClampToEdge:    return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        case ERHISamplerAddressMode::ClampToBorder:  return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        default:                                     return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        }
     }
 }
 
-FVulkanDevice::FVulkanDevice(FWindow& WindowObj) : WindowRef(WindowObj) {}
+FVulkanDevice::FVulkanDevice(
+    FWindow& InWindowObj,
+    bool bInEnableSyncValidation,
+    ERHIDescriptorMode InRequestedDescriptorMode)
+    : WindowRef(InWindowObj)
+    , bEnableSyncValidation(bInEnableSyncValidation)
+    , bValidationActive(bEnableRHIValidation || bInEnableSyncValidation)
+    , RequestedDescriptorMode(InRequestedDescriptorMode)
+{
+}
+
+FVulkanDevice::~FVulkanDevice()
+{
+    Destroy();
+}
 
 void FVulkanDevice::Init()
 {
+    bIsDestroyed = false;
+
     CreateInstance();
     SetupDebugMessenger();
     CreateSurface();
     PickPhysicalDevice();
     CreateLogicalDevice();
-
     CreateAllocator();
 
-    Swapchain = std::make_unique<FVulkanSwapchain>(Instance, WINDOW_DEFAULT_WIDTH, WINDOW_DEFAULT_HEIGHT, *this, WindowRef);
+    BindlessManager = std::make_unique<FVulkanBindlessManager>(*this, ActiveDescriptorMode, DescriptorBufferProps);
+    BindlessManager->Init();
 
-    CreatePipelineLayout();
-    CreateGraphicsPipeline();
-    CreateCommandPool();
-    CreateCommandBuffers();  // 创建命令缓冲区
+    Profiler = std::make_unique<FVulkanProfiler>();
+    Profiler->Init(PhysicalDevice, LogicalDevice, QueueIndices.GraphicsFamily.value());
 
+    int InitWidth = WINDOW_DEFAULT_WIDTH;
+    int InitHeight = WINDOW_DEFAULT_HEIGHT;
+    WindowRef.GetSize(InitWidth, InitHeight);
+
+    Swapchain = std::make_unique<FVulkanSwapchain>(
+        Instance,
+        static_cast<uint32_t>(std::max(InitWidth, 1)),
+        static_cast<uint32_t>(std::max(InitHeight, 1)),
+        *this,
+        WindowRef);
+
+    CreateTrianglePipeline();
+    CreateCommandPools();
+    CreateCommandBuffers();
     CreateSyncObjects();
 
-    CurrentFrameCmdList = std::make_unique<FVulkanCommandBuffer>(LogicalDevice, VK_NULL_HANDLE);
+    CurrentFrameCmdList = std::make_unique<FVulkanCommandBuffer>(
+        LogicalDevice,
+        Instance,
+        VK_NULL_HANDLE,
+        BindlessManager.get(),
+        Profiler.get());
 }
 
 void FVulkanDevice::Destroy()
 {
-}
-
-void FVulkanDevice::Resize(const uint32_t& InWidth, const uint32_t& InHeight)
-{
-    vkDeviceWaitIdle(LogicalDevice);
-
-    // 释放旧的命令缓冲区
-    if (!CommandBuffers.empty())
+    if (bIsDestroyed)
     {
-        vkFreeCommandBuffers(LogicalDevice, CommandPool, static_cast<uint32_t>(CommandBuffers.size()), CommandBuffers.data());
-        CommandBuffers.clear();
+        return;
     }
+    bIsDestroyed = true;
 
-    // 重新创建交换链
-    Swapchain->Resize(InWidth, InHeight);
-
-    // 重新创建命令缓冲区（数量可能已改变）
-    CreateCommandBuffers();
-
-    std::cout << "窗口大小调整完成: " << InWidth << "x" << InHeight << std::endl;
-}
-
-FVulkanDevice::~FVulkanDevice()
-{
     if (LogicalDevice != VK_NULL_HANDLE)
     {
         vkDeviceWaitIdle(LogicalDevice);
     }
 
+    CurrentFrameCmdList.reset();
+
+    if (ImmediateFence != VK_NULL_HANDLE)
+    {
+        vkDestroyFence(LogicalDevice, ImmediateFence, nullptr);
+        ImmediateFence = VK_NULL_HANDLE;
+    }
+
     if (GraphicsTimelineSemaphore != VK_NULL_HANDLE)
     {
         vkDestroySemaphore(LogicalDevice, GraphicsTimelineSemaphore, nullptr);
+        GraphicsTimelineSemaphore = VK_NULL_HANDLE;
     }
 
     for (VkSemaphore Semaphore : PresentSemaphores)
     {
         vkDestroySemaphore(LogicalDevice, Semaphore, nullptr);
     }
+    PresentSemaphores.clear();
 
     for (VkSemaphore Semaphore : ImageAvailableSemaphores)
     {
         vkDestroySemaphore(LogicalDevice, Semaphore, nullptr);
     }
+    ImageAvailableSemaphores.clear();
+
+    if (ImmediateCommandPool != VK_NULL_HANDLE)
+    {
+        vkDestroyCommandPool(LogicalDevice, ImmediateCommandPool, nullptr);
+        ImmediateCommandPool = VK_NULL_HANDLE;
+    }
 
     if (CommandPool != VK_NULL_HANDLE)
     {
         vkDestroyCommandPool(LogicalDevice, CommandPool, nullptr);
+        CommandPool = VK_NULL_HANDLE;
     }
+    CommandBuffers.clear();
 
-    // Reset pipeline wrapper (will destroy pipeline and layout)
-    if (TrianglePipeline)
+    TrianglePipeline.reset();
+    if (Profiler)
     {
-        TrianglePipeline.reset();
-        GraphicsPipeline = VK_NULL_HANDLE;
-        PipelineLayout = VK_NULL_HANDLE;
+        Profiler->Destroy();
+        Profiler.reset();
     }
-
-    if (Swapchain)
+    if (BindlessManager)
     {
-        Swapchain.reset();
+        BindlessManager->Destroy();
+        BindlessManager.reset();
     }
+    Swapchain.reset();
+    GraphicsQueue.reset();
+    PresentQueue.reset();
+    ComputeQueue.reset();
 
     if (Allocator != VK_NULL_HANDLE)
     {
@@ -176,12 +321,32 @@ FVulkanDevice::~FVulkanDevice()
         Surface = VK_NULL_HANDLE;
     }
 
-    if (bEnableRHIValidation)
+    if (bValidationActive && DebugMessenger != VK_NULL_HANDLE)
     {
         DestroyDebugUtilsMessengerEXT(Instance, DebugMessenger, nullptr);
+        DebugMessenger = VK_NULL_HANDLE;
     }
 
-    vkDestroyInstance(Instance, nullptr);
+    if (Instance != VK_NULL_HANDLE)
+    {
+        vkDestroyInstance(Instance, nullptr);
+        Instance = VK_NULL_HANDLE;
+    }
+}
+
+void FVulkanDevice::Resize(uint32_t InWidth, uint32_t InHeight)
+{
+    if (InWidth == 0 || InHeight == 0)
+    {
+        return;
+    }
+
+    vkDeviceWaitIdle(LogicalDevice);
+
+    Swapchain->Resize(InWidth, InHeight);
+    RecreatePresentSemaphores();
+
+    std::cout << "窗口大小调整完成: " << InWidth << "x" << InHeight << std::endl;
 }
 
 void FVulkanDevice::CreateInstance()
@@ -201,18 +366,57 @@ void FVulkanDevice::CreateInstance()
     auto Extensions = WindowRef.GetVulkanExtensions();
     Extensions.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
 
+    // 检测实例是否支持 VK_EXT_debug_utils（用于验证层、RenderDoc、Nsight 的对象命名与调试标记）
+    uint32_t AvailExtCount = 0;
+    vkEnumerateInstanceExtensionProperties(nullptr, &AvailExtCount, nullptr);
+    std::vector<VkExtensionProperties> AvailExtensions(AvailExtCount);
+    if (AvailExtCount > 0)
+    {
+        vkEnumerateInstanceExtensionProperties(nullptr, &AvailExtCount, AvailExtensions.data());
+    }
+
+    bDebugUtilsEnabled = false;
+    for (const auto& Ext : AvailExtensions)
+    {
+        if (std::strcmp(Ext.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0)
+        {
+            bDebugUtilsEnabled = true;
+            break;
+        }
+    }
+
     VkDebugUtilsMessengerCreateInfoEXT DebugCreateInfo{};
-    if (bEnableRHIValidation)
+    VkValidationFeaturesEXT ValidationFeatures{};
+    VkValidationFeatureEnableEXT EnabledValidationFeatures[] =
+    {
+        VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+    };
+
+    if (bValidationActive)
     {
         Extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        bDebugUtilsEnabled = true;
         CreateInfo.enabledLayerCount = static_cast<uint32_t>(ValidationLayers.size());
         CreateInfo.ppEnabledLayerNames = ValidationLayers.data();
 
-        PopulateDebugMessengerCreateInfo(DebugCreateInfo);
-        CreateInfo.pNext = (VkDebugUtilsMessengerCreateInfoEXT*)&DebugCreateInfo;
+        PopulateDebugMessengerCreateInfo(DebugCreateInfo, this);
+        CreateInfo.pNext = &DebugCreateInfo;
+
+        if (bEnableSyncValidation)
+        {
+            ZeroVulkanStruct(ValidationFeatures, VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT);
+            ValidationFeatures.enabledValidationFeatureCount = 1;
+            ValidationFeatures.pEnabledValidationFeatures = EnabledValidationFeatures;
+            DebugCreateInfo.pNext = &ValidationFeatures;
+            std::cout << "已启用 Vulkan Synchronization Validation 同步验证层" << std::endl;
+        }
     }
     else
     {
+        if (bDebugUtilsEnabled)
+        {
+            Extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        }
         CreateInfo.enabledLayerCount = 0;
         CreateInfo.pNext = nullptr;
     }
@@ -220,25 +424,27 @@ void FVulkanDevice::CreateInstance()
     CreateInfo.enabledExtensionCount = static_cast<uint32_t>(Extensions.size());
     CreateInfo.ppEnabledExtensionNames = Extensions.data();
 
-    std::cout << "Creating Vulkan Instance..." << std::endl;
+    std::cout << "正在创建 Vulkan Instance..." << std::endl;
     if (vkCreateInstance(&CreateInfo, nullptr, &Instance) != VK_SUCCESS)
     {
-        throw std::runtime_error("failed to create instance!");
+        throw std::runtime_error("错误：创建 Vulkan Instance 失败！");
     }
-    std::cout << "Vulkan Instance created successfully!" << std::endl;
+    std::cout << "Vulkan Instance 创建成功！" << std::endl;
 }
 
 void FVulkanDevice::SetupDebugMessenger()
 {
-    if (!bEnableRHIValidation) return;
+    if (!bValidationActive)
+    {
+        return;
+    }
 
     VkDebugUtilsMessengerCreateInfoEXT CreateInfo{};
-    // 复用填充逻辑
-    PopulateDebugMessengerCreateInfo(CreateInfo);
+    PopulateDebugMessengerCreateInfo(CreateInfo, this);
 
     if (CreateDebugUtilsMessengerEXT(Instance, &CreateInfo, nullptr, &DebugMessenger) != VK_SUCCESS)
     {
-        throw std::runtime_error("failed to set up debug messenger!");
+        throw std::runtime_error("错误：创建 Debug Messenger 失败！");
     }
 }
 
@@ -246,7 +452,7 @@ void FVulkanDevice::CreateSurface()
 {
     if (!SDL_Vulkan_CreateSurface(WindowRef.GetNativeWindow(), Instance, &Surface))
     {
-        throw std::runtime_error("failed to create window surface!");
+        throw std::runtime_error("错误：创建窗口 Surface 失败！");
     }
 }
 
@@ -256,26 +462,125 @@ void FVulkanDevice::PickPhysicalDevice()
     PhysicalDevice = Result.PhysicalDevice;
     QueueIndices = Result.Indices;
 
-    VkPhysicalDeviceProperties Props;
+    VkPhysicalDeviceProperties Props{};
     vkGetPhysicalDeviceProperties(PhysicalDevice, &Props);
-    std::cout << "Selected GPU: " << Props.deviceName << std::endl;
-
-    std::cout << "Graphics Family Index: " << QueueIndices.GraphicsFamily.value() << std::endl;
-    std::cout << "Present Family Index: " << QueueIndices.PresentFamily.value() << std::endl;
-    std::cout << "Compute Family Index:  " << QueueIndices.ComputeFamily.value() << std::endl;
+    std::cout << "已选择 GPU: " << Props.deviceName << std::endl;
+    std::cout << "  - Graphics Family: " << QueueIndices.GraphicsFamily.value() << std::endl;
+    std::cout << "  - Present Family:  " << QueueIndices.PresentFamily.value() << std::endl;
+    std::cout << "  - Compute Family:  " << QueueIndices.ComputeFamily.value() << std::endl;
 
     if (QueueIndices.GraphicsFamily.value() != QueueIndices.ComputeFamily.value())
     {
-        std::cout << ">> Dedicated Async Compute Queue Found! (True Async)" << std::endl;
+        std::cout << "  >> 检测到独立异步计算队列 (Async Compute)" << std::endl;
     }
     else
     {
-        std::cout << ">> Shared Graphics/Compute Queue. (Fallback)" << std::endl;
+        std::cout << "  >> 使用共享图形/计算队列" << std::endl;
     }
 }
 
 void FVulkanDevice::CreateLogicalDevice()
 {
+    // 0. 查询物理设备扩展列表，检测 VK_EXT_descriptor_buffer 支持情况
+    uint32_t ExtensionCount = 0;
+    vkEnumerateDeviceExtensionProperties(PhysicalDevice, nullptr, &ExtensionCount, nullptr);
+    std::vector<VkExtensionProperties> AvailableExtensions(ExtensionCount);
+    vkEnumerateDeviceExtensionProperties(PhysicalDevice, nullptr, &ExtensionCount, AvailableExtensions.data());
+
+    bool bHasDescriptorBufferExt = false;
+    for (const auto& Ext : AvailableExtensions)
+    {
+        if (std::strcmp(Ext.extensionName, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME) == 0)
+        {
+            bHasDescriptorBufferExt = true;
+            break;
+        }
+    }
+
+    // 1. 先查询物理设备支持的全部 1.0 / 1.2 / 1.3 及 Descriptor Buffer 特性
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT SupportedDescBufferFeatures{};
+    ZeroVulkanStruct(SupportedDescBufferFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT);
+
+    VkPhysicalDeviceVulkan13Features SupportedVulkan13{};
+    ZeroVulkanStruct(SupportedVulkan13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    if (bHasDescriptorBufferExt)
+    {
+        SupportedVulkan13.pNext = &SupportedDescBufferFeatures;
+    }
+
+    VkPhysicalDeviceVulkan12Features SupportedVulkan12{};
+    ZeroVulkanStruct(SupportedVulkan12, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+    SupportedVulkan12.pNext = &SupportedVulkan13;
+
+    VkPhysicalDeviceFeatures2 SupportedFeatures2{};
+    ZeroVulkanStruct(SupportedFeatures2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+    SupportedFeatures2.pNext = &SupportedVulkan12;
+
+    vkGetPhysicalDeviceFeatures2(PhysicalDevice, &SupportedFeatures2);
+
+    // 查询 Descriptor Buffer 属性
+    ZeroVulkanStruct(DescriptorBufferProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT);
+    if (bHasDescriptorBufferExt)
+    {
+        VkPhysicalDeviceProperties2 SupportedProps2{};
+        ZeroVulkanStruct(SupportedProps2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+        SupportedProps2.pNext = &DescriptorBufferProps;
+        vkGetPhysicalDeviceProperties2(PhysicalDevice, &SupportedProps2);
+    }
+
+    bSupportsDescriptorBuffer =
+        bHasDescriptorBufferExt &&
+        (SupportedDescBufferFeatures.descriptorBuffer == VK_TRUE) &&
+        (DescriptorBufferProps.maxSamplerDescriptorBufferBindings >= 1) &&
+        (DescriptorBufferProps.maxResourceDescriptorBufferBindings >= 1) &&
+        (DescriptorBufferProps.maxDescriptorBufferBindings >= 2);
+
+    if (RequestedDescriptorMode == ERHIDescriptorMode::DescriptorBuffer && bSupportsDescriptorBuffer)
+    {
+        ActiveDescriptorMode = ERHIDescriptorMode::DescriptorBuffer;
+    }
+    else
+    {
+        if (RequestedDescriptorMode == ERHIDescriptorMode::DescriptorBuffer && !bSupportsDescriptorBuffer)
+        {
+            std::cout << "提示：当前 GPU 不支持 VK_EXT_descriptor_buffer，自动回退至 descriptorIndexing UpdateAfterBind 模式" << std::endl;
+        }
+        ActiveDescriptorMode = ERHIDescriptorMode::DescriptorSet;
+    }
+
+    auto RequireFeature = [](VkBool32 bSupported, const char* InName)
+    {
+        if (bSupported != VK_TRUE)
+        {
+            throw std::runtime_error(std::string("错误：当前 GPU 不支持必需的 Vulkan 特性: ") + InName);
+        }
+    };
+
+    RequireFeature(SupportedFeatures2.features.samplerAnisotropy, "samplerAnisotropy");
+    RequireFeature(SupportedFeatures2.features.shaderInt64, "shaderInt64");
+    RequireFeature(SupportedFeatures2.features.multiDrawIndirect, "multiDrawIndirect");
+
+    RequireFeature(SupportedVulkan12.bufferDeviceAddress, "bufferDeviceAddress");
+    RequireFeature(SupportedVulkan12.descriptorIndexing, "descriptorIndexing");
+    RequireFeature(SupportedVulkan12.runtimeDescriptorArray, "runtimeDescriptorArray");
+    RequireFeature(SupportedVulkan12.descriptorBindingPartiallyBound, "descriptorBindingPartiallyBound");
+    RequireFeature(SupportedVulkan12.descriptorBindingSampledImageUpdateAfterBind, "descriptorBindingSampledImageUpdateAfterBind");
+    RequireFeature(SupportedVulkan12.descriptorBindingStorageImageUpdateAfterBind, "descriptorBindingStorageImageUpdateAfterBind");
+    RequireFeature(SupportedVulkan12.descriptorBindingStorageBufferUpdateAfterBind, "descriptorBindingStorageBufferUpdateAfterBind");
+    RequireFeature(SupportedVulkan12.shaderSampledImageArrayNonUniformIndexing, "shaderSampledImageArrayNonUniformIndexing");
+    RequireFeature(SupportedVulkan12.shaderStorageBufferArrayNonUniformIndexing, "shaderStorageBufferArrayNonUniformIndexing");
+    RequireFeature(SupportedVulkan12.descriptorBindingVariableDescriptorCount, "descriptorBindingVariableDescriptorCount");
+    RequireFeature(SupportedVulkan12.drawIndirectCount, "drawIndirectCount");
+    RequireFeature(SupportedVulkan12.samplerFilterMinmax, "samplerFilterMinmax");
+    RequireFeature(SupportedVulkan12.scalarBlockLayout, "scalarBlockLayout");
+    RequireFeature(SupportedVulkan12.timelineSemaphore, "timelineSemaphore");
+
+    RequireFeature(SupportedVulkan13.dynamicRendering, "dynamicRendering");
+    RequireFeature(SupportedVulkan13.synchronization2, "synchronization2");
+
+    bSupportsImagelessFramebuffer = (SupportedVulkan12.imagelessFramebuffer == VK_TRUE);
+
+    // 2. 配置队列创建信息
     std::vector<VkDeviceQueueCreateInfo> QueueCreateInfos;
     float QueuePriority = 1.0f;
     std::set<uint32_t> UniqueQueueFamilies =
@@ -290,67 +595,79 @@ void FVulkanDevice::CreateLogicalDevice()
         VkDeviceQueueCreateInfo QueueCreateInfo{};
         ZeroVulkanStruct(QueueCreateInfo, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
         QueueCreateInfo.queueFamilyIndex = QueueFamily;
-        QueueCreateInfo.queueCount = 1; // 每个族我们只需要 1 个队列句柄
+        QueueCreateInfo.queueCount = 1;
         QueueCreateInfo.pQueuePriorities = &QueuePriority;
-
         QueueCreateInfos.push_back(QueueCreateInfo);
     }
+
+    // 3. 启用已验证支持的现代 Vulkan 1.2 / 1.3 及扩展特性
+    std::vector<const char*> EnabledExtensions = DeviceExtensions;
+
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT EnabledDescBufferFeatures{};
+    ZeroVulkanStruct(EnabledDescBufferFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT);
+
+    VkPhysicalDeviceVulkan13Features EnabledVulkan13{};
+    ZeroVulkanStruct(EnabledVulkan13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    EnabledVulkan13.dynamicRendering = VK_TRUE;
+    EnabledVulkan13.synchronization2 = VK_TRUE;
+
+    if (ActiveDescriptorMode == ERHIDescriptorMode::DescriptorBuffer)
+    {
+        EnabledExtensions.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+        EnabledDescBufferFeatures.descriptorBuffer = VK_TRUE;
+        EnabledVulkan13.pNext = &EnabledDescBufferFeatures;
+    }
+
+    VkPhysicalDeviceVulkan12Features EnabledVulkan12{};
+    ZeroVulkanStruct(EnabledVulkan12, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+    EnabledVulkan12.bufferDeviceAddress = VK_TRUE;
+    EnabledVulkan12.descriptorIndexing = VK_TRUE;
+    EnabledVulkan12.runtimeDescriptorArray = VK_TRUE;
+    EnabledVulkan12.descriptorBindingPartiallyBound = VK_TRUE;
+    EnabledVulkan12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+    EnabledVulkan12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+    EnabledVulkan12.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+    EnabledVulkan12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+    EnabledVulkan12.shaderStorageImageArrayNonUniformIndexing = SupportedVulkan12.shaderStorageImageArrayNonUniformIndexing;
+    EnabledVulkan12.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+    EnabledVulkan12.descriptorBindingVariableDescriptorCount = VK_TRUE;
+    EnabledVulkan12.drawIndirectCount = VK_TRUE;
+    EnabledVulkan12.samplerFilterMinmax = VK_TRUE;
+    EnabledVulkan12.scalarBlockLayout = VK_TRUE;
+    EnabledVulkan12.timelineSemaphore = VK_TRUE;
+    EnabledVulkan12.imagelessFramebuffer = bSupportsImagelessFramebuffer ? VK_TRUE : VK_FALSE;
+    EnabledVulkan12.pNext = &EnabledVulkan13;
+
+    VkPhysicalDeviceFeatures2 EnabledFeatures2{};
+    ZeroVulkanStruct(EnabledFeatures2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+    EnabledFeatures2.features.samplerAnisotropy = VK_TRUE;
+    EnabledFeatures2.features.geometryShader = SupportedFeatures2.features.geometryShader;
+    EnabledFeatures2.features.shaderInt64 = VK_TRUE;
+    EnabledFeatures2.features.multiDrawIndirect = VK_TRUE;
+    EnabledFeatures2.pNext = &EnabledVulkan12;
 
     VkDeviceCreateInfo CreateInfo{};
     ZeroVulkanStruct(CreateInfo, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
     CreateInfo.queueCreateInfoCount = static_cast<uint32_t>(QueueCreateInfos.size());
     CreateInfo.pQueueCreateInfos = QueueCreateInfos.data();
-    CreateInfo.enabledExtensionCount = static_cast<uint32_t>(DeviceExtensions.size());
-    CreateInfo.ppEnabledExtensionNames = DeviceExtensions.data();
-
-    VkPhysicalDeviceVulkan12Features vulkan12Features{};
-    ZeroVulkanStruct(vulkan12Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
-    vulkan12Features.bufferDeviceAddress = VK_TRUE; // BDA
-    vulkan12Features.descriptorIndexing = VK_TRUE; // Bindless
-    vulkan12Features.timelineSemaphore = VK_TRUE; // Timeline Semaphore
-    vulkan12Features.imagelessFramebuffer = VK_TRUE; // Imageless Framebuffer
-
-    VkPhysicalDeviceVulkan13Features vulkan13Features{};
-    ZeroVulkanStruct(vulkan13Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
-    vulkan13Features.dynamicRendering = VK_TRUE;
-    vulkan13Features.synchronization2 = VK_TRUE;
-    vulkan12Features.pNext = &vulkan13Features;
-
-    VkPhysicalDeviceFeatures DeviceFeatures{};
-    DeviceFeatures.samplerAnisotropy = VK_TRUE;
-    DeviceFeatures.geometryShader = VK_TRUE;
-    
-    VkPhysicalDeviceFeatures2 physicalDeviceFeatures2{};
-    ZeroVulkanStruct(physicalDeviceFeatures2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
-    physicalDeviceFeatures2.features = DeviceFeatures;
-    physicalDeviceFeatures2.pNext = &vulkan12Features;
-
-    CreateInfo.pNext = &physicalDeviceFeatures2;
+    CreateInfo.enabledExtensionCount = static_cast<uint32_t>(EnabledExtensions.size());
+    CreateInfo.ppEnabledExtensionNames = EnabledExtensions.data();
+    CreateInfo.pNext = &EnabledFeatures2;
 
     if (vkCreateDevice(PhysicalDevice, &CreateInfo, nullptr, &LogicalDevice) != VK_SUCCESS)
     {
-        throw std::runtime_error("failed to create logical device!");
+        throw std::runtime_error("错误：创建逻辑设备 (VkDevice) 失败！");
     }
 
-    // 检测 Imageless Framebuffer 支持
-    VkPhysicalDeviceVulkan12Features SupportedVulkan12Features{};
-    ZeroVulkanStruct(SupportedVulkan12Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
-
-    VkPhysicalDeviceFeatures2 SupportedFeatures{};
-    ZeroVulkanStruct(SupportedFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
-    SupportedFeatures.pNext = &SupportedVulkan12Features;
-
-    vkGetPhysicalDeviceFeatures2(PhysicalDevice, &SupportedFeatures);
-    bSupportsImagelessFramebuffer = (SupportedVulkan12Features.imagelessFramebuffer == VK_TRUE);
-
-    if (bSupportsImagelessFramebuffer)
+    if (bDebugUtilsEnabled)
     {
-        std::cout << "✓ Imageless Framebuffer 支持已启用" << std::endl;
+        SetDebugUtilsObjectNameFn = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
+            vkGetInstanceProcAddr(Instance, "vkSetDebugUtilsObjectNameEXT"));
     }
-    else
-    {
-        std::cout << "⚠ Imageless Framebuffer 不支持" << std::endl;
-    }
+
+    std::cout << "逻辑设备创建成功 (Vulkan 1.3 Dynamic Rendering + Sync2 + BDA + Bindless"
+              << (ActiveDescriptorMode == ERHIDescriptorMode::DescriptorBuffer ? " [VK_EXT_descriptor_buffer]" : " [DescriptorSet]")
+              << ")" << std::endl;
 
     GraphicsQueue = std::make_unique<FVulkanQueue>(*this, QueueIndices.GraphicsFamily.value(), EVulkanQueueType::Graphics);
     PresentQueue = std::make_unique<FVulkanQueue>(*this, QueueIndices.PresentFamily.value(), EVulkanQueueType::Present);
@@ -360,50 +677,18 @@ void FVulkanDevice::CreateLogicalDevice()
 void FVulkanDevice::CreateAllocator()
 {
     VmaAllocatorCreateInfo AllocatorInfo{};
-
     AllocatorInfo.physicalDevice = PhysicalDevice;
     AllocatorInfo.device = LogicalDevice;
     AllocatorInfo.instance = Instance;
-
     AllocatorInfo.vulkanApiVersion = VK_API_VERSION;
-    AllocatorInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT; // Buffer Device Address (BDA)
+    AllocatorInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 
     if (vmaCreateAllocator(&AllocatorInfo, &Allocator) != VK_SUCCESS)
     {
-        throw std::runtime_error("failed to create VMA allocator!");
+        throw std::runtime_error("错误：创建 VMA 分配器失败！");
     }
 
-    std::cout << "VMA Initialized Successfully." << std::endl;
-}
-
-void FVulkanDevice::TestVMA() const
-{
-    // 1. 定义 Buffer 信息 (创建一个 1KB 的顶点缓冲区)
-    VkBufferCreateInfo bufferInfo {};
-    ZeroVulkanStruct(bufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-    bufferInfo.size = 1024; // 1KB
-    bufferInfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-    VmaAllocationCreateInfo allocInfo = {};
-    allocInfo.usage = VMA_MEMORY_USAGE_AUTO; // VMA 3.0+ 推荐的用法
-    // 如果希望这块内存可以被 CPU 写入 (比如 Staging Buffer)，加上：
-    // allocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
-
-    VkBuffer testBuffer;
-    VmaAllocation testAlloc;
-
-    check(Allocator != VK_NULL_HANDLE);
-    VkResult result = vmaCreateBuffer(Allocator, &bufferInfo, &allocInfo, &testBuffer, &testAlloc, nullptr);
-
-    if (result == VK_SUCCESS)
-    {
-        std::cout << "[VMA Test] Buffer created successfully via VMA!" << std::endl;
-        vmaDestroyBuffer(Allocator, testBuffer, testAlloc);
-    }
-    else
-    {
-        throw std::runtime_error("[VMA Test] Failed to create buffer!");
-    }
+    std::cout << "VMA 显存分配器初始化成功" << std::endl;
 }
 
 VkShaderModule FVulkanDevice::CreateShaderModule(const std::vector<char>& InCode) const
@@ -416,46 +701,974 @@ VkShaderModule FVulkanDevice::CreateShaderModule(const std::vector<char>& InCode
     VkShaderModule ShaderModule = VK_NULL_HANDLE;
     if (vkCreateShaderModule(LogicalDevice, &CreateInfo, nullptr, &ShaderModule) != VK_SUCCESS)
     {
-        throw std::runtime_error("Failed to create shader module!");
+        throw std::runtime_error("错误：创建 Shader Module 失败！");
     }
     return ShaderModule;
 }
 
-void FVulkanDevice::CreatePipelineLayout()
+void FVulkanDevice::CreateTrianglePipeline()
 {
-    // Define push constant range for time
-    VkPushConstantRange PushConstantRange{};
-    PushConstantRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    PushConstantRange.offset = 0;
-    PushConstantRange.size = sizeof(float); // Just time value
+    FRHIGraphicsPipelineDesc Desc{};
+    Desc.VertexShaderPath = "Triangle.vert.spv";
+    Desc.VertexEntryPoint = "VSMain";
+    Desc.FragmentShaderPath = "Triangle.frag.spv";
+    Desc.FragmentEntryPoint = "PSMain";
+    Desc.ColorAttachmentFormats = { Swapchain->GetFormat() };
+    Desc.DepthAttachmentFormat = ERHIFormat::Undefined;
+    Desc.CullMode = ERHICullMode::Back;
+    Desc.FrontFace = ERHIFrontFace::Clockwise;
+    Desc.bDepthTest = false;
+    Desc.bDepthWrite = false;
+    Desc.bBlendEnable = false;
+    Desc.PushConstantSize = sizeof(float);
+    Desc.PushConstantStages = ERHIShaderStage::Fragment;
+    Desc.DebugName = "TriangleBaselinePipeline";
 
-    VkPipelineLayoutCreateInfo PipelineLayoutInfo{};
-    ZeroVulkanStruct(PipelineLayoutInfo, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
-    PipelineLayoutInfo.setLayoutCount = 0;
-    PipelineLayoutInfo.pSetLayouts = nullptr;
-    PipelineLayoutInfo.pushConstantRangeCount = 1;
-    PipelineLayoutInfo.pPushConstantRanges = &PushConstantRange;
+    TrianglePipeline = CreateGraphicsPipeline(Desc);
+}
 
-    if (vkCreatePipelineLayout(LogicalDevice, &PipelineLayoutInfo, nullptr, &PipelineLayout) != VK_SUCCESS) {
-        throw std::runtime_error("failed to create pipeline layout!");
+void FVulkanDevice::CreateCommandPools()
+{
+    VkCommandPoolCreateInfo PoolInfo{};
+    ZeroVulkanStruct(PoolInfo, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+    PoolInfo.queueFamilyIndex = QueueIndices.GraphicsFamily.value();
+    PoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+
+    if (vkCreateCommandPool(LogicalDevice, &PoolInfo, nullptr, &CommandPool) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：创建主帧命令池失败！");
+    }
+
+    VkCommandPoolCreateInfo ImmediatePoolInfo{};
+    ZeroVulkanStruct(ImmediatePoolInfo, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+    ImmediatePoolInfo.queueFamilyIndex = QueueIndices.GraphicsFamily.value();
+    ImmediatePoolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+
+    if (vkCreateCommandPool(LogicalDevice, &ImmediatePoolInfo, nullptr, &ImmediateCommandPool) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：创建即时提交命令池失败！");
     }
 }
 
-void FVulkanDevice::CreateGraphicsPipeline()
+void FVulkanDevice::CreateCommandBuffers()
 {
-    VkPipelineShaderStageCreateInfo VertexShaderStageInfo{};
-    ZeroVulkanStruct(VertexShaderStageInfo, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
-    VertexShaderStageInfo.stage = VK_SHADER_STAGE_VERTEX_BIT;
-    VkShaderModule vertexShaderModule = CreateShaderModule(Utils::ReadSPV("Triangle.vert.spv"));
-    VertexShaderStageInfo.module = vertexShaderModule;
-    VertexShaderStageInfo.pName = "VSMain";
+    CommandBuffers.resize(MAX_FRAMES_IN_FLIGHT);
 
-    VkPipelineShaderStageCreateInfo FragmentShaderStageInfo{};
-    ZeroVulkanStruct(FragmentShaderStageInfo, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
-    FragmentShaderStageInfo.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    VkShaderModule fragmentShaderModule = CreateShaderModule(Utils::ReadSPV("Triangle.frag.spv"));
-    FragmentShaderStageInfo.module = fragmentShaderModule;
-    FragmentShaderStageInfo.pName = "PSMain";
+    VkCommandBufferAllocateInfo AllocInfo{};
+    ZeroVulkanStruct(AllocInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+    AllocInfo.commandPool = CommandPool;
+    AllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    AllocInfo.commandBufferCount = static_cast<uint32_t>(CommandBuffers.size());
+
+    if (vkAllocateCommandBuffers(LogicalDevice, &AllocInfo, CommandBuffers.data()) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：分配帧命令缓冲失败！");
+    }
+}
+
+void FVulkanDevice::CreateSyncObjects()
+{
+    ImageAvailableSemaphores.resize(MAX_FRAMES_IN_FLIGHT);
+    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i)
+    {
+        VkSemaphoreCreateInfo SemaphoreInfo{};
+        ZeroVulkanStruct(SemaphoreInfo, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+        if (vkCreateSemaphore(LogicalDevice, &SemaphoreInfo, nullptr, &ImageAvailableSemaphores[i]) != VK_SUCCESS)
+        {
+            throw std::runtime_error("错误：创建 ImageAvailable 信号量失败！");
+        }
+    }
+
+    RecreatePresentSemaphores();
+
+    VkSemaphoreTypeCreateInfo TimelineCreateInfo{};
+    ZeroVulkanStruct(TimelineCreateInfo, VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
+    TimelineCreateInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    TimelineCreateInfo.initialValue = 0;
+
+    VkSemaphoreCreateInfo SemaphoreInfo{};
+    ZeroVulkanStruct(SemaphoreInfo, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+    SemaphoreInfo.pNext = &TimelineCreateInfo;
+    if (vkCreateSemaphore(LogicalDevice, &SemaphoreInfo, nullptr, &GraphicsTimelineSemaphore) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：创建 Timeline 信号量失败！");
+    }
+
+    VkFenceCreateInfo FenceInfo{};
+    ZeroVulkanStruct(FenceInfo, VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+    if (vkCreateFence(LogicalDevice, &FenceInfo, nullptr, &ImmediateFence) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：创建即时提交 Fence 失败！");
+    }
+}
+
+void FVulkanDevice::RecreatePresentSemaphores()
+{
+    for (VkSemaphore Semaphore : PresentSemaphores)
+    {
+        vkDestroySemaphore(LogicalDevice, Semaphore, nullptr);
+    }
+    PresentSemaphores.clear();
+
+    const size_t ImageCount = Swapchain->GetImages().size();
+    PresentSemaphores.resize(ImageCount);
+
+    VkSemaphoreCreateInfo PresentSemaphoreInfo{};
+    ZeroVulkanStruct(PresentSemaphoreInfo, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+
+    for (size_t i = 0; i < ImageCount; ++i)
+    {
+        if (vkCreateSemaphore(LogicalDevice, &PresentSemaphoreInfo, nullptr, &PresentSemaphores[i]) != VK_SUCCESS)
+        {
+            throw std::runtime_error("错误：创建 Present 信号量失败！");
+        }
+    }
+}
+
+void FVulkanDevice::ImmediateSubmit(const std::function<void(VkCommandBuffer)>& InRecordFunc)
+{
+    VkCommandBufferAllocateInfo AllocInfo{};
+    ZeroVulkanStruct(AllocInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+    AllocInfo.commandPool = ImmediateCommandPool;
+    AllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    AllocInfo.commandBufferCount = 1;
+
+    VkCommandBuffer CmdBuffer = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(LogicalDevice, &AllocInfo, &CmdBuffer) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：ImmediateSubmit 分配命令缓冲失败！");
+    }
+
+    VkCommandBufferBeginInfo BeginInfo{};
+    ZeroVulkanStruct(BeginInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+    BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(CmdBuffer, &BeginInfo) != VK_SUCCESS)
+    {
+        vkFreeCommandBuffers(LogicalDevice, ImmediateCommandPool, 1, &CmdBuffer);
+        throw std::runtime_error("错误：ImmediateSubmit 开始录制失败！");
+    }
+
+    InRecordFunc(CmdBuffer);
+
+    if (vkEndCommandBuffer(CmdBuffer) != VK_SUCCESS)
+    {
+        vkFreeCommandBuffers(LogicalDevice, ImmediateCommandPool, 1, &CmdBuffer);
+        throw std::runtime_error("错误：ImmediateSubmit 结束录制失败！");
+    }
+
+    VkCommandBufferSubmitInfo CmdSubmitInfo{};
+    ZeroVulkanStruct(CmdSubmitInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
+    CmdSubmitInfo.commandBuffer = CmdBuffer;
+
+    VkSubmitInfo2 SubmitInfo{};
+    ZeroVulkanStruct(SubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
+    SubmitInfo.commandBufferInfoCount = 1;
+    SubmitInfo.pCommandBufferInfos = &CmdSubmitInfo;
+
+    GraphicsQueue->Submit(SubmitInfo, ImmediateFence);
+
+    if (vkWaitForFences(LogicalDevice, 1, &ImmediateFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+    {
+        vkFreeCommandBuffers(LogicalDevice, ImmediateCommandPool, 1, &CmdBuffer);
+        throw std::runtime_error("错误：ImmediateSubmit 等待 Fence 超时或失败！");
+    }
+    vkResetFences(LogicalDevice, 1, &ImmediateFence);
+
+    vkFreeCommandBuffers(LogicalDevice, ImmediateCommandPool, 1, &CmdBuffer);
+}
+
+FRHICommandList* FVulkanDevice::BeginFrame()
+{
+    if (CurrentCpuFrame >= static_cast<uint64_t>(MAX_FRAMES_IN_FLIGHT))
+    {
+        uint64_t WaitValue = CurrentCpuFrame - MAX_FRAMES_IN_FLIGHT + 1;
+        VkSemaphoreWaitInfo WaitInfo{};
+        ZeroVulkanStruct(WaitInfo, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO);
+        WaitInfo.semaphoreCount = 1;
+        WaitInfo.pSemaphores = &GraphicsTimelineSemaphore;
+        WaitInfo.pValues = &WaitValue;
+        vkWaitSemaphores(LogicalDevice, &WaitInfo, UINT64_MAX);
+    }
+
+    const uint32_t FrameIndex = static_cast<uint32_t>(CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT);
+    VkResult Result = vkAcquireNextImageKHR(
+        LogicalDevice,
+        Swapchain->GetHandle(),
+        UINT64_MAX,
+        ImageAvailableSemaphores[FrameIndex],
+        VK_NULL_HANDLE,
+        &CurrentImageIndex);
+
+    if (Result == VK_ERROR_OUT_OF_DATE_KHR)
+    {
+        int Width = 0;
+        int Height = 0;
+        WindowRef.GetSize(Width, Height);
+        if (Width > 0 && Height > 0)
+        {
+            Resize(static_cast<uint32_t>(Width), static_cast<uint32_t>(Height));
+        }
+        return nullptr;
+    }
+    else if (Result != VK_SUCCESS && Result != VK_SUBOPTIMAL_KHR)
+    {
+        throw std::runtime_error("错误：获取交换链图像 (vkAcquireNextImageKHR) 失败！");
+    }
+
+    VkCommandBuffer CurrentCmdBuffer = CommandBuffers[FrameIndex];
+    vkResetCommandBuffer(CurrentCmdBuffer, 0);
+
+    CurrentFrameCmdList->SetHandle(CurrentCmdBuffer);
+    CurrentFrameCmdList->Begin();
+    bFrameInProgress = true;
+
+    // 在 Timeline Semaphore 等待完成后解析上一周期同槽位时间戳，并重置本帧查询池
+    if (Profiler)
+    {
+        Profiler->BeginFrameQuery(CurrentCmdBuffer, FrameIndex);
+    }
+
+    // 使用精确 Sync2 屏障将交换链图像从 UNDEFINED 转换为 COLOR_ATTACHMENT_OPTIMAL
+    CurrentFrameCmdList->ResourceBarrier({
+        { Swapchain->GetCurrentTexture(), ERHIResourceState::Undefined, ERHIResourceState::ColorAttachment }
+    });
+
+    return CurrentFrameCmdList.get();
+}
+
+void FVulkanDevice::CaptureSwapchainToPNG(const std::string& InOutputPath)
+{
+    PendingScreenshotPath = InOutputPath;
+}
+
+void FVulkanDevice::EndFrame()
+{
+    const uint32_t FrameIndex = static_cast<uint32_t>(CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT);
+    const bool bCaptureScreenshot = !PendingScreenshotPath.empty();
+    std::string CapturePath;
+    std::unique_ptr<FRHIBuffer> ReadbackBuffer;
+    const FRHIExtent2D Extent = Swapchain->GetExtent();
+
+    if (bCaptureScreenshot)
+    {
+        CapturePath = PendingScreenshotPath;
+        PendingScreenshotPath.clear();
+
+        if (!Swapchain->SupportsTransferSrc())
+        {
+            throw std::runtime_error("错误：当前交换链不支持 VK_IMAGE_USAGE_TRANSFER_SRC_BIT，无法截屏！");
+        }
+
+        const uint64_t ImageByteSize = static_cast<uint64_t>(Extent.Width) * Extent.Height * 4;
+        FRHIBufferDesc ReadbackDesc{};
+        ReadbackDesc.Size = ImageByteSize;
+        ReadbackDesc.Usage = ERHIBufferUsage::TransferDst;
+        ReadbackDesc.MemoryUsage = ERHIMemoryUsage::GPUToCPU;
+        ReadbackBuffer = CreateBuffer(ReadbackDesc);
+
+        // 1. 交换链图像: COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_SRC_OPTIMAL
+        CurrentFrameCmdList->ResourceBarrier({
+            { Swapchain->GetCurrentTexture(), ERHIResourceState::ColorAttachment, ERHIResourceState::TransferSrc }
+        });
+
+        // 2. 将当前已渲染的交换链图像拷贝到 CPU 可读 Staging Buffer
+        auto* VulkanReadback = static_cast<FVulkanBuffer*>(ReadbackBuffer.get());
+        VkBufferImageCopy CopyRegion{};
+        CopyRegion.bufferOffset = 0;
+        CopyRegion.bufferRowLength = 0;
+        CopyRegion.bufferImageHeight = 0;
+        CopyRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        CopyRegion.imageSubresource.mipLevel = 0;
+        CopyRegion.imageSubresource.baseArrayLayer = 0;
+        CopyRegion.imageSubresource.layerCount = 1;
+        CopyRegion.imageOffset = { 0, 0, 0 };
+        CopyRegion.imageExtent = { Extent.Width, Extent.Height, 1 };
+
+        vkCmdCopyImageToBuffer(
+            CurrentFrameCmdList->GetHandle(),
+            Swapchain->GetImages()[CurrentImageIndex],
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VulkanReadback->GetHandle(),
+            1,
+            &CopyRegion);
+
+        // 3. 交换链图像: TRANSFER_SRC_OPTIMAL -> PRESENT_SRC_KHR
+        CurrentFrameCmdList->ResourceBarrier({
+            { Swapchain->GetCurrentTexture(), ERHIResourceState::TransferSrc, ERHIResourceState::Present }
+        });
+    }
+    else
+    {
+        // 普通帧：COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC_KHR
+        CurrentFrameCmdList->ResourceBarrier({
+            { Swapchain->GetCurrentTexture(), ERHIResourceState::ColorAttachment, ERHIResourceState::Present }
+        });
+    }
+
+    CurrentFrameCmdList->End();
+    bFrameInProgress = false;
+
+    CurrentCpuFrame++;
+
+    VkSemaphoreSubmitInfo WaitBinary{};
+    ZeroVulkanStruct(WaitBinary, VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
+    WaitBinary.semaphore = ImageAvailableSemaphores[FrameIndex];
+    WaitBinary.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+    VkSemaphoreSubmitInfo SignalInfos[2];
+    ZeroVulkanStruct(SignalInfos[0], VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
+    SignalInfos[0].semaphore = GraphicsTimelineSemaphore;
+    SignalInfos[0].value = CurrentCpuFrame;
+    SignalInfos[0].stageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+
+    ZeroVulkanStruct(SignalInfos[1], VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
+    SignalInfos[1].semaphore = PresentSemaphores[CurrentImageIndex];
+    SignalInfos[1].value = 0;
+    SignalInfos[1].stageMask = bCaptureScreenshot
+        ? VK_PIPELINE_STAGE_2_COPY_BIT
+        : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+    VkCommandBufferSubmitInfo CommandBufferInfo{};
+    ZeroVulkanStruct(CommandBufferInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
+    CommandBufferInfo.commandBuffer = CommandBuffers[FrameIndex];
+
+    VkSubmitInfo2 SubmitInfo{};
+    ZeroVulkanStruct(SubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
+    SubmitInfo.waitSemaphoreInfoCount = 1;
+    SubmitInfo.pWaitSemaphoreInfos = &WaitBinary;
+    SubmitInfo.commandBufferInfoCount = 1;
+    SubmitInfo.pCommandBufferInfos = &CommandBufferInfo;
+    SubmitInfo.signalSemaphoreInfoCount = 2;
+    SubmitInfo.pSignalSemaphoreInfos = SignalInfos;
+
+    GraphicsQueue->Submit(SubmitInfo, VK_NULL_HANDLE);
+
+    // 若本帧请求了截屏，等待本帧 Timeline 完成后在 CPU 侧写出 PNG
+    if (bCaptureScreenshot && ReadbackBuffer)
+    {
+        VkSemaphoreWaitInfo WaitInfo{};
+        ZeroVulkanStruct(WaitInfo, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO);
+        WaitInfo.semaphoreCount = 1;
+        WaitInfo.pSemaphores = &GraphicsTimelineSemaphore;
+        WaitInfo.pValues = &CurrentCpuFrame;
+        vkWaitSemaphores(LogicalDevice, &WaitInfo, UINT64_MAX);
+
+        auto* VulkanReadback = static_cast<FVulkanBuffer*>(ReadbackBuffer.get());
+        VulkanReadback->Invalidate();
+
+        const auto* SrcBytes = static_cast<const uint8_t*>(VulkanReadback->Map());
+        const size_t PixelCount = static_cast<size_t>(Extent.Width) * Extent.Height;
+        std::vector<uint8_t> RgbaBytes(PixelCount * 4);
+
+        const VkFormat VkFmt = Swapchain->GetVkFormat();
+        const bool bNeedsBgraSwizzle = (VkFmt == VK_FORMAT_B8G8R8A8_SRGB || VkFmt == VK_FORMAT_B8G8R8A8_UNORM);
+
+        if (bNeedsBgraSwizzle)
+        {
+            for (size_t i = 0; i < PixelCount; ++i)
+            {
+                RgbaBytes[i * 4 + 0] = SrcBytes[i * 4 + 2]; // R
+                RgbaBytes[i * 4 + 1] = SrcBytes[i * 4 + 1]; // G
+                RgbaBytes[i * 4 + 2] = SrcBytes[i * 4 + 0]; // B
+                RgbaBytes[i * 4 + 3] = SrcBytes[i * 4 + 3]; // A
+            }
+        }
+        else
+        {
+            std::memcpy(RgbaBytes.data(), SrcBytes, PixelCount * 4);
+        }
+
+        VulkanReadback->Unmap();
+
+        if (!Utils::SavePNG(CapturePath, Extent.Width, Extent.Height, RgbaBytes.data()))
+        {
+            throw std::runtime_error("错误：写入截图 PNG 文件失败: " + CapturePath);
+        }
+        std::cout << "截图已保存: " << CapturePath << " (" << Extent.Width << "x" << Extent.Height << ")" << std::endl;
+    }
+
+    // Present
+    VkPresentInfoKHR PresentInfo{};
+    ZeroVulkanStruct(PresentInfo, VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
+    PresentInfo.waitSemaphoreCount = 1;
+    PresentInfo.pWaitSemaphores = &PresentSemaphores[CurrentImageIndex];
+
+    VkSwapchainKHR Swapchains[] = { Swapchain->GetHandle() };
+    PresentInfo.swapchainCount = 1;
+    PresentInfo.pSwapchains = Swapchains;
+    PresentInfo.pImageIndices = &CurrentImageIndex;
+
+    VkResult Result = PresentQueue->Present(PresentInfo);
+
+    if (Result == VK_ERROR_OUT_OF_DATE_KHR || Result == VK_SUBOPTIMAL_KHR)
+    {
+        int Width = 0;
+        int Height = 0;
+        WindowRef.GetSize(Width, Height);
+        if (Width > 0 && Height > 0)
+        {
+            Resize(static_cast<uint32_t>(Width), static_cast<uint32_t>(Height));
+        }
+    }
+    else if (Result != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：呈现交换链图像 (vkQueuePresentKHR) 失败！");
+    }
+}
+
+void FVulkanDevice::WaitUntilIdle()
+{
+    if (LogicalDevice != VK_NULL_HANDLE)
+    {
+        vkDeviceWaitIdle(LogicalDevice);
+    }
+}
+
+uint32_t FVulkanDevice::GetCurrentImageIndex() const
+{
+    return CurrentImageIndex;
+}
+
+FSelectionResult FVulkanDevice::Select(VkInstance InInstance, VkSurfaceKHR InSurface)
+{
+    uint32_t DeviceCount = 0;
+    vkEnumeratePhysicalDevices(InInstance, &DeviceCount, nullptr);
+    if (DeviceCount == 0)
+    {
+        throw std::runtime_error("错误：未检测到支持 Vulkan 的 GPU！");
+    }
+
+    std::vector<VkPhysicalDevice> Devices(DeviceCount);
+    vkEnumeratePhysicalDevices(InInstance, &DeviceCount, Devices.data());
+
+    std::multimap<int, VkPhysicalDevice> Candidates;
+    for (const auto& Device : Devices)
+    {
+        int Score = RateDeviceSuitability(Device, InSurface);
+        Candidates.insert(std::make_pair(Score, Device));
+    }
+
+    if (Candidates.rbegin()->first > 0)
+    {
+        VkPhysicalDevice BestDevice = Candidates.rbegin()->second;
+
+        FSelectionResult Result;
+        Result.PhysicalDevice = BestDevice;
+        Result.Score = Candidates.rbegin()->first;
+        Result.Indices = FindQueueFamilies(BestDevice, InSurface);
+        return Result;
+    }
+
+    throw std::runtime_error("错误：未找到满足要求的物理设备！");
+}
+
+FQueueFamilyIndices FVulkanDevice::FindQueueFamilies(VkPhysicalDevice InDevice, VkSurfaceKHR InSurface)
+{
+    FQueueFamilyIndices Indices;
+
+    uint32_t QueueFamilyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(InDevice, &QueueFamilyCount, nullptr);
+    if (QueueFamilyCount == 0)
+    {
+        throw std::runtime_error("错误：未找到任何队列族 (Queue Family)！");
+    }
+
+    std::vector<VkQueueFamilyProperties> QueueFamilies(QueueFamilyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(InDevice, &QueueFamilyCount, QueueFamilies.data());
+
+    for (uint32_t i = 0; i < QueueFamilyCount; ++i)
+    {
+        const auto& QueueFamily = QueueFamilies[i];
+        VkBool32 bPresentSupport = VK_FALSE;
+        vkGetPhysicalDeviceSurfaceSupportKHR(InDevice, i, InSurface, &bPresentSupport);
+
+        if (QueueFamily.queueFlags & VK_QUEUE_GRAPHICS_BIT)
+        {
+            if (!Indices.GraphicsFamily.has_value())
+            {
+                Indices.GraphicsFamily = i;
+            }
+            // 优先选择与 Graphics 同一队列族的 Present 队列（独占模式性能最佳）
+            if (bPresentSupport && Indices.GraphicsFamily.value() == i)
+            {
+                Indices.PresentFamily = i;
+            }
+        }
+
+        if (bPresentSupport && !Indices.PresentFamily.has_value())
+        {
+            Indices.PresentFamily = i;
+        }
+    }
+
+    // 优先查找独立计算队列族
+    for (uint32_t i = 0; i < QueueFamilyCount; ++i)
+    {
+        const auto& QueueFamily = QueueFamilies[i];
+        if ((QueueFamily.queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+            !(QueueFamily.queueFlags & VK_QUEUE_GRAPHICS_BIT))
+        {
+            Indices.ComputeFamily = i;
+            break;
+        }
+    }
+
+    // 回退到通用计算队列族
+    if (!Indices.ComputeFamily.has_value())
+    {
+        for (uint32_t i = 0; i < QueueFamilyCount; ++i)
+        {
+            if (QueueFamilies[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
+            {
+                Indices.ComputeFamily = i;
+                break;
+            }
+        }
+    }
+
+    return Indices;
+}
+
+bool FVulkanDevice::CheckDeviceExtensionSupport(VkPhysicalDevice InDevice)
+{
+    uint32_t ExtensionCount = 0;
+    vkEnumerateDeviceExtensionProperties(InDevice, nullptr, &ExtensionCount, nullptr);
+
+    std::vector<VkExtensionProperties> AvailableExtensions(ExtensionCount);
+    vkEnumerateDeviceExtensionProperties(InDevice, nullptr, &ExtensionCount, AvailableExtensions.data());
+
+    std::set<std::string> RequiredExtensions(DeviceExtensions.begin(), DeviceExtensions.end());
+    for (const auto& Extension : AvailableExtensions)
+    {
+        RequiredExtensions.erase(Extension.extensionName);
+    }
+
+    return RequiredExtensions.empty();
+}
+
+int FVulkanDevice::RateDeviceSuitability(VkPhysicalDevice InDevice, VkSurfaceKHR InSurface)
+{
+    VkPhysicalDeviceProperties DeviceProperties{};
+    vkGetPhysicalDeviceProperties(InDevice, &DeviceProperties);
+
+    VkPhysicalDeviceFeatures DeviceFeatures{};
+    vkGetPhysicalDeviceFeatures(InDevice, &DeviceFeatures);
+
+    int Score = 0;
+    FQueueFamilyIndices Indices = FindQueueFamilies(InDevice, InSurface);
+    if (!Indices.IsComplete())
+    {
+        return 0;
+    }
+    if (!CheckDeviceExtensionSupport(InDevice))
+    {
+        return 0;
+    }
+    if (!DeviceFeatures.samplerAnisotropy)
+    {
+        return 0;
+    }
+    if (DeviceProperties.apiVersion < VK_API_VERSION_1_3)
+    {
+        return 0;
+    }
+
+    if (DeviceProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+    {
+        Score += 10000;
+    }
+
+    Score += static_cast<int>(DeviceProperties.limits.maxImageDimension2D);
+
+    std::cout << "检测到 GPU: " << DeviceProperties.deviceName
+              << " | 评分: " << Score << std::endl;
+
+    return Score;
+}
+
+std::unique_ptr<FRHIBuffer> FVulkanDevice::CreateBuffer(const FRHIBufferDesc& InDesc, const void* InInitialData)
+{
+    VkBufferUsageFlags VkUsage = 0;
+    if (InDesc.Usage & ERHIBufferUsage::VertexBuffer)
+    {
+        VkUsage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    }
+    if (InDesc.Usage & ERHIBufferUsage::IndexBuffer)
+    {
+        VkUsage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    }
+    if (InDesc.Usage & ERHIBufferUsage::UniformBuffer)
+    {
+        VkUsage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    }
+    if (InDesc.Usage & ERHIBufferUsage::TransferSrc)
+    {
+        VkUsage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    }
+    if (InDesc.Usage & ERHIBufferUsage::TransferDst)
+    {
+        VkUsage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    }
+    if (InDesc.Usage & ERHIBufferUsage::StorageBuffer)
+    {
+        VkUsage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    }
+    if (InDesc.Usage & ERHIBufferUsage::IndirectBuffer)
+    {
+        VkUsage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    }
+    if (InDesc.Usage & ERHIBufferUsage::ShaderDeviceAddress)
+    {
+        VkUsage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
+#ifdef VK_EXT_descriptor_buffer
+    if (InDesc.Usage & ERHIBufferUsage::ResourceDescriptorBuffer)
+    {
+        VkUsage |= VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+    }
+    if (InDesc.Usage & ERHIBufferUsage::SamplerDescriptorBuffer)
+    {
+        VkUsage |= VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+    }
+#endif
+
+    // GPUOnly 且提供初始数据时，通过 Staging Buffer + ImmediateSubmit 上传
+    if (InInitialData != nullptr && InDesc.MemoryUsage == ERHIMemoryUsage::GPUOnly)
+    {
+        VkBufferCreateInfo StagingBufferInfo{};
+        ZeroVulkanStruct(StagingBufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+        StagingBufferInfo.size = InDesc.Size;
+        StagingBufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+
+        VmaAllocationCreateInfo StagingAllocInfo{};
+        StagingAllocInfo.usage = VMA_MEMORY_USAGE_AUTO;
+        StagingAllocInfo.flags =
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+            VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+        VkBuffer StagingBuffer = VK_NULL_HANDLE;
+        VmaAllocation StagingAllocation = VK_NULL_HANDLE;
+        VmaAllocationInfo StagingAllocResult{};
+
+        if (vmaCreateBuffer(Allocator, &StagingBufferInfo, &StagingAllocInfo,
+            &StagingBuffer, &StagingAllocation, &StagingAllocResult) != VK_SUCCESS)
+        {
+            throw std::runtime_error("错误：创建 Staging Buffer 失败！");
+        }
+
+        std::memcpy(StagingAllocResult.pMappedData, InInitialData, InDesc.Size);
+        vmaFlushAllocation(Allocator, StagingAllocation, 0, InDesc.Size);
+
+        VkBufferCreateInfo BufferInfo{};
+        ZeroVulkanStruct(BufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+        BufferInfo.size = InDesc.Size;
+        BufferInfo.usage = VkUsage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+        VmaAllocationCreateInfo AllocInfo{};
+        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+
+        VkBuffer Buffer = VK_NULL_HANDLE;
+        VmaAllocation Allocation = VK_NULL_HANDLE;
+        VmaAllocationInfo AllocResult{};
+
+        if (vmaCreateBuffer(Allocator, &BufferInfo, &AllocInfo, &Buffer, &Allocation, &AllocResult) != VK_SUCCESS)
+        {
+            vmaDestroyBuffer(Allocator, StagingBuffer, StagingAllocation);
+            throw std::runtime_error("错误：创建 GPU Buffer 失败！");
+        }
+
+        ImmediateSubmit([StagingBuffer, Buffer, Size = InDesc.Size](VkCommandBuffer InCmd)
+        {
+            VkBufferCopy CopyRegion{};
+            CopyRegion.srcOffset = 0;
+            CopyRegion.dstOffset = 0;
+            CopyRegion.size = Size;
+            vkCmdCopyBuffer(InCmd, StagingBuffer, Buffer, 1, &CopyRegion);
+        });
+
+        vmaDestroyBuffer(Allocator, StagingBuffer, StagingAllocation);
+
+        return std::make_unique<FVulkanBuffer>(Buffer, Allocation, Allocator, LogicalDevice, InDesc, AllocResult);
+    }
+
+    VkBufferCreateInfo BufferInfo{};
+    ZeroVulkanStruct(BufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+    BufferInfo.size = InDesc.Size;
+    BufferInfo.usage = VkUsage;
+
+    VmaAllocationCreateInfo AllocInfo{};
+    if (InDesc.MemoryUsage == ERHIMemoryUsage::CPUToGPU)
+    {
+        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO;
+        AllocInfo.flags =
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+            VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    }
+    else if (InDesc.MemoryUsage == ERHIMemoryUsage::GPUToCPU)
+    {
+        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO;
+        AllocInfo.flags =
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
+            VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    }
+    else
+    {
+        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    }
+
+    VkBuffer Buffer = VK_NULL_HANDLE;
+    VmaAllocation Allocation = VK_NULL_HANDLE;
+    VmaAllocationInfo AllocResult{};
+
+    if (vmaCreateBuffer(Allocator, &BufferInfo, &AllocInfo, &Buffer, &Allocation, &AllocResult) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：创建 Buffer 失败！");
+    }
+
+    if (InInitialData != nullptr && AllocResult.pMappedData != nullptr)
+    {
+        std::memcpy(AllocResult.pMappedData, InInitialData, InDesc.Size);
+        vmaFlushAllocation(Allocator, Allocation, 0, InDesc.Size);
+    }
+
+    return std::make_unique<FVulkanBuffer>(Buffer, Allocation, Allocator, LogicalDevice, InDesc, AllocResult);
+}
+
+std::unique_ptr<FRHITexture> FVulkanDevice::CreateTexture(const FRHITextureDesc& InDesc)
+{
+    const VkFormat VkFmt = VulkanUtils::ToVkFormat(InDesc.Format);
+    if (VkFmt == VK_FORMAT_UNDEFINED)
+    {
+        throw std::runtime_error("错误：不支持的纹理格式 (ERHIFormat::Undefined)！");
+    }
+
+    VkImageUsageFlags VkUsage = 0;
+    if (InDesc.Usage & ERHITextureUsage::RenderTarget)
+    {
+        VkUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
+    if (InDesc.Usage & ERHITextureUsage::DepthStencil)
+    {
+        VkUsage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    }
+    if (InDesc.Usage & ERHITextureUsage::ShaderResource)
+    {
+        VkUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    }
+    if (InDesc.Usage & ERHITextureUsage::TransientAttachment)
+    {
+        VkUsage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    }
+    if (InDesc.Usage & ERHITextureUsage::Storage)
+    {
+        VkUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
+    if (InDesc.Usage & ERHITextureUsage::TransferSrc)
+    {
+        VkUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+    if (InDesc.Usage & ERHITextureUsage::TransferDst)
+    {
+        VkUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
+
+    VkImageCreateInfo ImageInfo{};
+    ZeroVulkanStruct(ImageInfo, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    ImageInfo.imageType = VK_IMAGE_TYPE_2D;
+    ImageInfo.format = VkFmt;
+    ImageInfo.extent.width = InDesc.Width;
+    ImageInfo.extent.height = InDesc.Height;
+    ImageInfo.extent.depth = 1;
+    ImageInfo.mipLevels = std::max(InDesc.MipLevels, 1U);
+    ImageInfo.arrayLayers = 1;
+    ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    ImageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ImageInfo.usage = VkUsage;
+    ImageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo AllocInfo{};
+    if (InDesc.bTransient || (InDesc.Usage & ERHITextureUsage::TransientAttachment))
+    {
+        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        AllocInfo.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        AllocInfo.priority = 1.0f;
+        AllocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        AllocInfo.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+    }
+    else
+    {
+        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    }
+
+    VkImage Image = VK_NULL_HANDLE;
+    VmaAllocation Allocation = VK_NULL_HANDLE;
+    VmaAllocationInfo AllocationInfo{};
+
+    if (vmaCreateImage(Allocator, &ImageInfo, &AllocInfo, &Image, &Allocation, &AllocationInfo) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：创建纹理 (vmaCreateImage) 失败！");
+    }
+
+    auto Texture = std::make_unique<FVulkanTexture>(Image, Allocation, Allocator, InDesc);
+
+    // 为每个创建的纹理自动建立覆盖全部 Mip 的默认 ImageView
+    VkImageViewCreateInfo ViewInfo{};
+    ZeroVulkanStruct(ViewInfo, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    ViewInfo.image = Image;
+    ViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ViewInfo.format = VkFmt;
+    ViewInfo.subresourceRange.aspectMask = VulkanUtils::GetImageAspectFlags(InDesc.Format);
+    ViewInfo.subresourceRange.baseMipLevel = 0;
+    ViewInfo.subresourceRange.levelCount = ImageInfo.mipLevels;
+    ViewInfo.subresourceRange.baseArrayLayer = 0;
+    ViewInfo.subresourceRange.layerCount = 1;
+
+    VkImageView DefaultViewHandle = VK_NULL_HANDLE;
+    if (vkCreateImageView(LogicalDevice, &ViewInfo, nullptr, &DefaultViewHandle) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：创建纹理默认 ImageView 失败！");
+    }
+    Texture->SetOwnedDefaultView(std::make_unique<FVulkanTextureView>(DefaultViewHandle, LogicalDevice, true));
+
+    return Texture;
+}
+
+std::unique_ptr<FRHITextureView> FVulkanDevice::CreateTextureView(
+    FRHITexture* InTexture,
+    uint32_t InBaseMip,
+    uint32_t InMipCount)
+{
+    check(InTexture != nullptr);
+    auto* VulkanTex = static_cast<FVulkanTexture*>(InTexture);
+    const FRHITextureDesc& TexDesc = VulkanTex->GetDesc();
+
+    VkImageViewCreateInfo ViewInfo{};
+    ZeroVulkanStruct(ViewInfo, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    ViewInfo.image = VulkanTex->GetImageHandle();
+    ViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ViewInfo.format = VulkanUtils::ToVkFormat(TexDesc.Format);
+    ViewInfo.subresourceRange.aspectMask = VulkanUtils::GetImageAspectFlags(TexDesc.Format);
+    ViewInfo.subresourceRange.baseMipLevel = InBaseMip;
+    ViewInfo.subresourceRange.levelCount = (InMipCount == UINT32_MAX) ? VK_REMAINING_MIP_LEVELS : InMipCount;
+    ViewInfo.subresourceRange.baseArrayLayer = 0;
+    ViewInfo.subresourceRange.layerCount = 1;
+
+    VkImageView ViewHandle = VK_NULL_HANDLE;
+    if (vkCreateImageView(LogicalDevice, &ViewInfo, nullptr, &ViewHandle) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：创建自定义 TextureView 失败！");
+    }
+
+    return std::make_unique<FVulkanTextureView>(ViewHandle, LogicalDevice, true);
+}
+
+std::unique_ptr<FRHISampler> FVulkanDevice::CreateSampler(const FRHISamplerDesc& InDesc)
+{
+    VkSamplerCreateInfo SamplerInfo{};
+    ZeroVulkanStruct(SamplerInfo, VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+    SamplerInfo.magFilter = ToVkFilter(InDesc.MagFilter);
+    SamplerInfo.minFilter = ToVkFilter(InDesc.MinFilter);
+    SamplerInfo.mipmapMode = ToVkMipmapMode(InDesc.MipmapMode);
+    SamplerInfo.addressModeU = ToVkAddressMode(InDesc.AddressModeU);
+    SamplerInfo.addressModeV = ToVkAddressMode(InDesc.AddressModeV);
+    SamplerInfo.addressModeW = ToVkAddressMode(InDesc.AddressModeW);
+    SamplerInfo.mipLodBias = InDesc.MipLodBias;
+    SamplerInfo.anisotropyEnable = InDesc.bEnableAnisotropy ? VK_TRUE : VK_FALSE;
+    SamplerInfo.maxAnisotropy = InDesc.MaxAnisotropy;
+    SamplerInfo.compareEnable = InDesc.bCompareEnable ? VK_TRUE : VK_FALSE;
+    SamplerInfo.compareOp = ToVkCompareOp(InDesc.CompareOp);
+    SamplerInfo.minLod = InDesc.MinLod;
+    SamplerInfo.maxLod = InDesc.MaxLod;
+    SamplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+    SamplerInfo.unnormalizedCoordinates = VK_FALSE;
+
+    VkSamplerReductionModeCreateInfo ReductionInfo{};
+    if (InDesc.ReductionMode != ERHISamplerReductionMode::Standard)
+    {
+        ZeroVulkanStruct(ReductionInfo, VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO);
+        ReductionInfo.reductionMode = (InDesc.ReductionMode == ERHISamplerReductionMode::Min)
+            ? VK_SAMPLER_REDUCTION_MODE_MIN
+            : VK_SAMPLER_REDUCTION_MODE_MAX;
+        SamplerInfo.pNext = &ReductionInfo;
+    }
+
+    VkSampler SamplerHandle = VK_NULL_HANDLE;
+    if (vkCreateSampler(LogicalDevice, &SamplerInfo, nullptr, &SamplerHandle) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：创建采样器 (VkSampler) 失败！");
+    }
+
+    return std::make_unique<FVulkanSampler>(SamplerHandle, LogicalDevice, InDesc);
+}
+
+std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateGraphicsPipeline(const FRHIGraphicsPipelineDesc& InDesc)
+{
+    std::vector<VkPipelineShaderStageCreateInfo> ShaderStages;
+    VkShaderModule VertexShaderModule = VK_NULL_HANDLE;
+    VkShaderModule FragmentShaderModule = VK_NULL_HANDLE;
+
+    if (!InDesc.VertexShaderPath.empty())
+    {
+        VertexShaderModule = CreateShaderModule(Utils::ReadSPV(InDesc.VertexShaderPath));
+        VkPipelineShaderStageCreateInfo VertexStage{};
+        ZeroVulkanStruct(VertexStage, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+        VertexStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+        VertexStage.module = VertexShaderModule;
+        VertexStage.pName = InDesc.VertexEntryPoint.c_str();
+        ShaderStages.push_back(VertexStage);
+    }
+
+    if (!InDesc.FragmentShaderPath.empty())
+    {
+        FragmentShaderModule = CreateShaderModule(Utils::ReadSPV(InDesc.FragmentShaderPath));
+        VkPipelineShaderStageCreateInfo FragmentStage{};
+        ZeroVulkanStruct(FragmentStage, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+        FragmentStage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        FragmentStage.module = FragmentShaderModule;
+        FragmentStage.pName = InDesc.FragmentEntryPoint.c_str();
+        ShaderStages.push_back(FragmentStage);
+    }
+
+    VkShaderStageFlags PushConstantStageFlags = VulkanUtils::ToVkShaderStageFlags(InDesc.PushConstantStages);
+
+    VkPipelineLayout Layout = VK_NULL_HANDLE;
+    bool bOwnsLayout = false;
+    if (InDesc.bUseBindlessLayout)
+    {
+        check(BindlessManager != nullptr);
+        Layout = BindlessManager->GetPipelineLayout();
+        PushConstantStageFlags = BindlessManager->GetPushConstantStages();
+        bOwnsLayout = false;
+    }
+    else if (InDesc.NativePipelineLayout != nullptr)
+    {
+        Layout = static_cast<VkPipelineLayout>(InDesc.NativePipelineLayout);
+        bOwnsLayout = false;
+    }
+    else
+    {
+        VkPushConstantRange PushConstantRange{};
+        PushConstantRange.stageFlags = PushConstantStageFlags;
+        PushConstantRange.offset = 0;
+        PushConstantRange.size = InDesc.PushConstantSize;
+
+        VkPipelineLayoutCreateInfo LayoutInfo{};
+        ZeroVulkanStruct(LayoutInfo, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+        if (InDesc.PushConstantSize > 0 && PushConstantStageFlags != 0)
+        {
+            LayoutInfo.pushConstantRangeCount = 1;
+            LayoutInfo.pPushConstantRanges = &PushConstantRange;
+        }
+
+        if (vkCreatePipelineLayout(LogicalDevice, &LayoutInfo, nullptr, &Layout) != VK_SUCCESS)
+        {
+            if (VertexShaderModule != VK_NULL_HANDLE) vkDestroyShaderModule(LogicalDevice, VertexShaderModule, nullptr);
+            if (FragmentShaderModule != VK_NULL_HANDLE) vkDestroyShaderModule(LogicalDevice, FragmentShaderModule, nullptr);
+            throw std::runtime_error("错误：创建图形管线布局失败！");
+        }
+        bOwnsLayout = true;
+    }
 
     VkPipelineVertexInputStateCreateInfo VertexInputInfo{};
     ZeroVulkanStruct(VertexInputInfo, VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
@@ -476,8 +1689,8 @@ void FVulkanDevice::CreateGraphicsPipeline()
     Rasterizer.rasterizerDiscardEnable = VK_FALSE;
     Rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
     Rasterizer.lineWidth = 1.0f;
-    Rasterizer.cullMode = VK_CULL_MODE_BACK_BIT;
-    Rasterizer.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    Rasterizer.cullMode = ToVkCullMode(InDesc.CullMode);
+    Rasterizer.frontFace = ToVkFrontFace(InDesc.FrontFace);
     Rasterizer.depthBiasEnable = VK_FALSE;
 
     VkPipelineMultisampleStateCreateInfo Multisampling{};
@@ -487,756 +1700,585 @@ void FVulkanDevice::CreateGraphicsPipeline()
 
     VkPipelineDepthStencilStateCreateInfo DepthStencil{};
     ZeroVulkanStruct(DepthStencil, VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
-    DepthStencil.depthTestEnable = VK_TRUE;
-    DepthStencil.depthWriteEnable = VK_TRUE;
-    DepthStencil.depthCompareOp = VK_COMPARE_OP_LESS;
+    DepthStencil.depthTestEnable = InDesc.bDepthTest ? VK_TRUE : VK_FALSE;
+    DepthStencil.depthWriteEnable = InDesc.bDepthWrite ? VK_TRUE : VK_FALSE;
+    DepthStencil.depthCompareOp = ToVkCompareOp(InDesc.DepthCompareOp);
     DepthStencil.depthBoundsTestEnable = VK_FALSE;
     DepthStencil.stencilTestEnable = VK_FALSE;
+
+    std::vector<VkFormat> VkColorFormats;
+    VkColorFormats.reserve(InDesc.ColorAttachmentFormats.size());
+    for (ERHIFormat Format : InDesc.ColorAttachmentFormats)
+    {
+        VkColorFormats.push_back(VulkanUtils::ToVkFormat(Format));
+    }
+
+    std::vector<VkPipelineColorBlendAttachmentState> BlendAttachments(VkColorFormats.size());
+    for (auto& BlendAtt : BlendAttachments)
+    {
+        BlendAtt = {};
+        BlendAtt.colorWriteMask =
+            VK_COLOR_COMPONENT_R_BIT |
+            VK_COLOR_COMPONENT_G_BIT |
+            VK_COLOR_COMPONENT_B_BIT |
+            VK_COLOR_COMPONENT_A_BIT;
+        BlendAtt.blendEnable = InDesc.bBlendEnable ? VK_TRUE : VK_FALSE;
+        if (InDesc.bBlendEnable)
+        {
+            BlendAtt.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            BlendAtt.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            BlendAtt.colorBlendOp = VK_BLEND_OP_ADD;
+            BlendAtt.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            BlendAtt.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+            BlendAtt.alphaBlendOp = VK_BLEND_OP_ADD;
+        }
+    }
 
     VkPipelineColorBlendStateCreateInfo ColorBlending{};
     ZeroVulkanStruct(ColorBlending, VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
     ColorBlending.logicOpEnable = VK_FALSE;
-    ColorBlending.attachmentCount = 1;
-    
-    VkPipelineColorBlendAttachmentState colorBlendAttachment{};
-    colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    colorBlendAttachment.blendEnable = VK_FALSE;
-    ColorBlending.pAttachments = &colorBlendAttachment;
+    ColorBlending.attachmentCount = static_cast<uint32_t>(BlendAttachments.size());
+    ColorBlending.pAttachments = BlendAttachments.empty() ? nullptr : BlendAttachments.data();
 
-    VkPipelineDynamicStateCreateInfo DynamicState{};
-    ZeroVulkanStruct(DynamicState, VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
-    std::vector<VkDynamicState> dynamicStates = {
+    const VkDynamicState DynamicStates[] =
+    {
         VK_DYNAMIC_STATE_VIEWPORT,
         VK_DYNAMIC_STATE_SCISSOR
     };
-    DynamicState.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size());
-    DynamicState.pDynamicStates = dynamicStates.data();
-    VkPipelineShaderStageCreateInfo shaderStages[] = { VertexShaderStageInfo, FragmentShaderStageInfo };
+    VkPipelineDynamicStateCreateInfo DynamicState{};
+    ZeroVulkanStruct(DynamicState, VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
+    DynamicState.dynamicStateCount = 2;
+    DynamicState.pDynamicStates = DynamicStates;
 
-    VkFormat colorAttachmentFormat = Swapchain->GetVkFormat();
-    VkFormat depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
-    VkPipelineRenderingCreateInfo pipelineRenderingInfo{};
-    ZeroVulkanStruct(pipelineRenderingInfo, VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
-    pipelineRenderingInfo.colorAttachmentCount = 1;
-    pipelineRenderingInfo.pColorAttachmentFormats = &colorAttachmentFormat;
-    pipelineRenderingInfo.depthAttachmentFormat = depthAttachmentFormat;
+    VkPipelineRenderingCreateInfo PipelineRenderingInfo{};
+    ZeroVulkanStruct(PipelineRenderingInfo, VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
+    PipelineRenderingInfo.colorAttachmentCount = static_cast<uint32_t>(VkColorFormats.size());
+    PipelineRenderingInfo.pColorAttachmentFormats = VkColorFormats.empty() ? nullptr : VkColorFormats.data();
+    PipelineRenderingInfo.depthAttachmentFormat = VulkanUtils::ToVkFormat(InDesc.DepthAttachmentFormat);
 
-    VkGraphicsPipelineCreateInfo pipelineInfo{};
-    ZeroVulkanStruct(pipelineInfo, VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
-    pipelineInfo.stageCount = 2;
-    pipelineInfo.pStages = shaderStages;
-    pipelineInfo.pVertexInputState = &VertexInputInfo;
-    pipelineInfo.pInputAssemblyState = &InputAssembly;
-    pipelineInfo.pViewportState = &ViewportState;
-    pipelineInfo.pRasterizationState = &Rasterizer;
-    pipelineInfo.pMultisampleState = &Multisampling;
-    pipelineInfo.pDepthStencilState = &DepthStencil;
-    pipelineInfo.pColorBlendState = &ColorBlending;
-    pipelineInfo.pDynamicState = &DynamicState;
-    pipelineInfo.layout = PipelineLayout;
-    pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
-    pipelineInfo.basePipelineIndex = -1;
-    pipelineInfo.pNext = &pipelineRenderingInfo;
-    
-    if (vkCreateGraphicsPipelines(LogicalDevice, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &GraphicsPipeline) != VK_SUCCESS)
+    VkGraphicsPipelineCreateInfo PipelineInfo{};
+    ZeroVulkanStruct(PipelineInfo, VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+    if (InDesc.bUseBindlessLayout && ActiveDescriptorMode == ERHIDescriptorMode::DescriptorBuffer)
     {
-        throw std::runtime_error("failed to create graphics pipeline!");
+        PipelineInfo.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
     }
+    PipelineInfo.stageCount = static_cast<uint32_t>(ShaderStages.size());
+    PipelineInfo.pStages = ShaderStages.data();
+    PipelineInfo.pVertexInputState = &VertexInputInfo;
+    PipelineInfo.pInputAssemblyState = &InputAssembly;
+    PipelineInfo.pViewportState = &ViewportState;
+    PipelineInfo.pRasterizationState = &Rasterizer;
+    PipelineInfo.pMultisampleState = &Multisampling;
+    PipelineInfo.pDepthStencilState = &DepthStencil;
+    PipelineInfo.pColorBlendState = &ColorBlending;
+    PipelineInfo.pDynamicState = &DynamicState;
+    PipelineInfo.layout = Layout;
+    PipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
+    PipelineInfo.basePipelineIndex = -1;
+    PipelineInfo.pNext = &PipelineRenderingInfo;
 
-    // Wrap in FVulkanPipeline
-    TrianglePipeline = std::make_unique<FVulkanPipeline>(GraphicsPipeline, PipelineLayout, LogicalDevice);
+    VkPipeline PipelineHandle = VK_NULL_HANDLE;
+    VkResult Result = vkCreateGraphicsPipelines(LogicalDevice, VK_NULL_HANDLE, 1, &PipelineInfo, nullptr, &PipelineHandle);
 
-    vkDestroyShaderModule(LogicalDevice, vertexShaderModule, nullptr);
-    vkDestroyShaderModule(LogicalDevice, fragmentShaderModule, nullptr);
-}
-
-void FVulkanDevice::CreateCommandPool()
-{
-    VkCommandPoolCreateInfo PoolInfo{};
-    ZeroVulkanStruct(PoolInfo, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
-    PoolInfo.queueFamilyIndex = QueueIndices.GraphicsFamily.value();
-    PoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    if (vkCreateCommandPool(LogicalDevice, &PoolInfo, nullptr, &CommandPool) != VK_SUCCESS)
+    if (VertexShaderModule != VK_NULL_HANDLE)
     {
-        throw std::runtime_error("failed to create command pool!");
+        vkDestroyShaderModule(LogicalDevice, VertexShaderModule, nullptr);
     }
-}
-
-void FVulkanDevice::CreateCommandBuffers()
-{
-    CommandBuffers.resize(Swapchain->GetImages().size());
-    VkCommandBufferAllocateInfo AllocInfo{};
-    ZeroVulkanStruct(AllocInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
-    AllocInfo.commandPool = CommandPool;
-    AllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    AllocInfo.commandBufferCount = static_cast<uint32_t>(CommandBuffers.size());
-    if (vkAllocateCommandBuffers(LogicalDevice, &AllocInfo, CommandBuffers.data()) != VK_SUCCESS)
+    if (FragmentShaderModule != VK_NULL_HANDLE)
     {
-        throw std::runtime_error("failed to allocate command buffers!");
-    }
-}
-
-void FVulkanDevice::CreateSyncObjects()
-{
-    ImageAvailableSemaphores.clear();
-    ImageAvailableSemaphores.resize(MAX_FRAMES_IN_FLIGHT);
-
-    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-    {
-        VkSemaphoreCreateInfo SemaphoreInfo{};
-        ZeroVulkanStruct(SemaphoreInfo, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-        if (vkCreateSemaphore(LogicalDevice, &SemaphoreInfo, nullptr, &ImageAvailableSemaphores[i]) != VK_SUCCESS)
-        {
-            throw std::runtime_error("failed to create synchronization objects for a frame!");
-        }
+        vkDestroyShaderModule(LogicalDevice, FragmentShaderModule, nullptr);
     }
 
-    size_t ImageCount = Swapchain->GetImages().size();
-    PresentSemaphores.resize(ImageCount);
-
-    VkSemaphoreCreateInfo PresentSemaphoreInfo{};
-    ZeroVulkanStruct(PresentSemaphoreInfo, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-
-    for (size_t i = 0; i < ImageCount; i++) {
-        if (vkCreateSemaphore(LogicalDevice, &PresentSemaphoreInfo, nullptr, &PresentSemaphores[i]) != VK_SUCCESS) {
-            throw std::runtime_error("failed to create present semaphore!");
-        }
-    }
-
-    VkSemaphoreTypeCreateInfo TimelineCreateInfo{};
-    ZeroVulkanStruct(TimelineCreateInfo, VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
-    TimelineCreateInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-    TimelineCreateInfo.initialValue = 0;
-
-    VkSemaphoreCreateInfo SemaphoreInfo{};
-    ZeroVulkanStruct(SemaphoreInfo, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-    SemaphoreInfo.pNext = &TimelineCreateInfo;
-    if (vkCreateSemaphore(LogicalDevice, &SemaphoreInfo, nullptr, &GraphicsTimelineSemaphore) != VK_SUCCESS)
-    {
-        throw std::runtime_error("failed to create timeline semaphore!");
-    }
-}
-
-//bool FVulkanDevice::RenderFrame()
-//{
-//    uint64_t WaitValue = 0;
-//    if (CurrentCpuFrame >= MAX_FRAMES_IN_FLIGHT) {
-//        WaitValue = CurrentCpuFrame + 1 - MAX_FRAMES_IN_FLIGHT; // 当前帧数减去最大帧数，得到需要等待的值
-//
-//        VkSemaphoreWaitInfo WaitInfo{};
-//        ZeroVulkanStruct(WaitInfo, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO);
-//        WaitInfo.semaphoreCount = 1;
-//        WaitInfo.pSemaphores = &GraphicsTimelineSemaphore;
-//        WaitInfo.pValues = &WaitValue;
-//
-//        vkWaitSemaphores(LogicalDevice, &WaitInfo, UINT64_MAX);
-//    }
-//
-//    uint32_t FrameIndex = CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT;
-//    uint32_t ImageIndex;
-//    
-//    VkResult result = vkAcquireNextImageKHR(LogicalDevice, Swapchain->GetHandle(), UINT64_MAX,
-//        ImageAvailableSemaphores[FrameIndex], VK_NULL_HANDLE, &ImageIndex);
-//
-//    if (result == VK_ERROR_OUT_OF_DATE_KHR)
-//    {
-//        return false;
-//    }
-//    else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
-//    {
-//        throw std::runtime_error("failed to acquire swap chain image!");
-//        return false;
-//    }
-//
-//    vkResetCommandBuffer(CommandBuffers[ImageIndex], 0);
-//    RecordCommandBuffers(CommandBuffers[ImageIndex], ImageIndex);
-//
-//    if (CommandBuffers[ImageIndex] == VK_NULL_HANDLE) {
-//        throw std::runtime_error("Command Buffer is NULL! Check CreateCommandBuffers.");
-//    }
-//
-//    CurrentCpuFrame++;
-//
-//    VkSemaphoreSubmitInfo WaitBinary{};
-//    ZeroVulkanStruct(WaitBinary, VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
-//    WaitBinary.semaphore = ImageAvailableSemaphores[FrameIndex];
-//    WaitBinary.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-//
-//    VkSemaphoreSubmitInfo SignalInfos[2];
-//    ZeroVulkanStruct(SignalInfos[0], VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
-//    SignalInfos[0].semaphore = GraphicsTimelineSemaphore;
-//    SignalInfos[0].value = CurrentCpuFrame;
-//    SignalInfos[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-//
-//    ZeroVulkanStruct(SignalInfos[1], VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
-//    SignalInfos[1].semaphore = PresentSemaphores[ImageIndex]; // 当前图片的信号量
-//    SignalInfos[1].value = 0;
-//    SignalInfos[1].stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-//
-//    VkCommandBufferSubmitInfo CommandBufferInfo{};
-//    ZeroVulkanStruct(CommandBufferInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
-//    CommandBufferInfo.commandBuffer = CommandBuffers[ImageIndex];
-//    
-//    VkSubmitInfo2 SubmitInfo{};
-//    ZeroVulkanStruct(SubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
-//    SubmitInfo.waitSemaphoreInfoCount = 1;
-//    SubmitInfo.pWaitSemaphoreInfos = &WaitBinary;
-//    SubmitInfo.commandBufferInfoCount = 1;
-//    SubmitInfo.pCommandBufferInfos = &CommandBufferInfo;
-//    SubmitInfo.signalSemaphoreInfoCount = 2;
-//    SubmitInfo.pSignalSemaphoreInfos = SignalInfos;
-//
-//    if (vkQueueSubmit2(GraphicsQueue, 1, &SubmitInfo, VK_NULL_HANDLE) != VK_SUCCESS)
-//    {
-//        throw std::runtime_error("failed to submit draw command buffer!");
-//    }
-//    
-//    VkPresentInfoKHR PresentInfo{};
-//    ZeroVulkanStruct(PresentInfo, VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
-//    PresentInfo.waitSemaphoreCount = 1;
-//    PresentInfo.pWaitSemaphores = &PresentSemaphores[ImageIndex];
-//    
-//    VkSwapchainKHR Swapchains[] = { Swapchain->GetHandle() };
-//    PresentInfo.swapchainCount = 1;
-//    PresentInfo.pSwapchains = Swapchains;
-//    PresentInfo.pImageIndices = &ImageIndex;
-//
-//    result = vkQueuePresentKHR(PresentQueue, &PresentInfo);
-//
-//    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
-//    {
-//        return false;
-//    }
-//    else if (result != VK_SUCCESS)
-//    {
-//        throw std::runtime_error("failed to present swap chain image!");
-//        return false;
-//    }
-//
-//    return true;
-//}
-
-FRHICommandList* FVulkanDevice::BeginFrame()
-{
-    if (CurrentCpuFrame >= MAX_FRAMES_IN_FLIGHT) {
-        uint64_t WaitValue = CurrentCpuFrame - MAX_FRAMES_IN_FLIGHT + 1;
-        VkSemaphoreWaitInfo WaitInfo{};
-        ZeroVulkanStruct(WaitInfo, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO);
-        WaitInfo.semaphoreCount = 1;
-        WaitInfo.pSemaphores = &GraphicsTimelineSemaphore;
-        WaitInfo.pValues = &WaitValue;
-        vkWaitSemaphores(LogicalDevice, &WaitInfo, UINT64_MAX);
-    }
-
-    uint32_t FrameIndex = CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT;
-    VkResult result = vkAcquireNextImageKHR(LogicalDevice, Swapchain->GetHandle(), UINT64_MAX,
-        ImageAvailableSemaphores[FrameIndex], VK_NULL_HANDLE, &CurrentImageIndex);
-
-    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-        Resize(WINDOW_DEFAULT_WIDTH, WINDOW_DEFAULT_HEIGHT);
-        return nullptr;
-    }
-    else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
-        throw std::runtime_error("failed to acquire swap chain image!");
-    }
-
-    VkCommandBuffer CurrentCmdBuffer = CommandBuffers[CurrentImageIndex];
-    vkResetCommandBuffer(CurrentCmdBuffer, 0);
-
-    CurrentFrameCmdList->SetHandle(CurrentCmdBuffer);
-    CurrentFrameCmdList->Begin();
-
-    // TODO:wdx 改为APP执行
-    CurrentFrameCmdList->ImageBarrier(
-        Swapchain->GetImages()[CurrentImageIndex],
-        VK_IMAGE_LAYOUT_UNDEFINED,
-        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-    );
-
-    return CurrentFrameCmdList.get();
-}
-
-void FVulkanDevice::EndFrame()
-{
-    // Transition swapchain image to present layout
-    CurrentFrameCmdList->ImageBarrier(
-        Swapchain->GetImages()[CurrentImageIndex],
-        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
-    );
-
-    CurrentFrameCmdList->End();
-
-    // Submit command buffer
-    uint32_t FrameIndex = CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT;
-    CurrentCpuFrame++;
-
-    VkSemaphoreSubmitInfo WaitBinary{};
-    ZeroVulkanStruct(WaitBinary, VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
-    WaitBinary.semaphore = ImageAvailableSemaphores[FrameIndex];
-    WaitBinary.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-
-    VkSemaphoreSubmitInfo SignalInfos[2];
-    ZeroVulkanStruct(SignalInfos[0], VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
-    SignalInfos[0].semaphore = GraphicsTimelineSemaphore;
-    SignalInfos[0].value = CurrentCpuFrame;
-    SignalInfos[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-    ZeroVulkanStruct(SignalInfos[1], VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
-    SignalInfos[1].semaphore = PresentSemaphores[CurrentImageIndex];
-    SignalInfos[1].value = 0;
-    SignalInfos[1].stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-
-    VkCommandBufferSubmitInfo CommandBufferInfo{};
-    ZeroVulkanStruct(CommandBufferInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
-    CommandBufferInfo.commandBuffer = CommandBuffers[CurrentImageIndex];
-
-    VkSubmitInfo2 SubmitInfo{};
-    ZeroVulkanStruct(SubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
-    SubmitInfo.waitSemaphoreInfoCount = 1;
-    SubmitInfo.pWaitSemaphoreInfos = &WaitBinary;
-    SubmitInfo.commandBufferInfoCount = 1;
-    SubmitInfo.pCommandBufferInfos = &CommandBufferInfo;
-    SubmitInfo.signalSemaphoreInfoCount = 2;
-    SubmitInfo.pSignalSemaphoreInfos = SignalInfos;
-
-    GraphicsQueue->Submit(SubmitInfo, VK_NULL_HANDLE);
-
-    // Present
-    VkPresentInfoKHR PresentInfo{};
-    ZeroVulkanStruct(PresentInfo, VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
-    PresentInfo.waitSemaphoreCount = 1;
-    PresentInfo.pWaitSemaphores = &PresentSemaphores[CurrentImageIndex];
-
-    VkSwapchainKHR Swapchains[] = { Swapchain->GetHandle() };
-    PresentInfo.swapchainCount = 1;
-    PresentInfo.pSwapchains = Swapchains;
-    PresentInfo.pImageIndices = &CurrentImageIndex;
-
-    VkResult result = PresentQueue->Present(PresentInfo);
-
-    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
-    {
-        Resize(WINDOW_DEFAULT_WIDTH, WINDOW_DEFAULT_HEIGHT);
-    }
-    else if (result != VK_SUCCESS)
-    {
-        throw std::runtime_error("failed to present swap chain image!");
-    }
-}
-
-void FVulkanDevice::WaitUntilIdle()
-{
-    vkDeviceWaitIdle(LogicalDevice);
-}
-
-uint32_t FVulkanDevice::GetCurrentImageIndex() const
-{
-    return CurrentImageIndex;
-}
-
-FSelectionResult FVulkanDevice::Select(VkInstance InInstance, VkSurfaceKHR InSurface)
-{
-    uint32_t DeviceCount = 0;
-    vkEnumeratePhysicalDevices(InInstance, &DeviceCount, nullptr);
-
-    if (DeviceCount == 0)
-    {
-        throw std::runtime_error("failed to find GPUs with Vulkan support!");
-    }
-
-    std::vector<VkPhysicalDevice> Devices(DeviceCount);
-    vkEnumeratePhysicalDevices(InInstance, &DeviceCount, Devices.data());
-
-    // 使用 map 自动排序
-    std::multimap<int, VkPhysicalDevice> Candidates;
-
-    for (const auto& Device : Devices)
-    {
-        int Score = RateDeviceSuitability(Device, InSurface);
-        Candidates.insert(std::make_pair(Score, Device));
-    }
-
-    // 检查最佳结果
-    if (Candidates.rbegin()->first > 0)
-    {
-        VkPhysicalDevice BestDevice = Candidates.rbegin()->second;
-
-        FSelectionResult Result;
-        Result.PhysicalDevice = BestDevice;
-        Result.Score = Candidates.rbegin()->first;
-        // 缓存 Indices，避免重复计算
-        Result.Indices = FindQueueFamilies(BestDevice, InSurface);
-
-        return Result;
-    }
-
-    throw std::runtime_error("failed to find a suitable GPU!");
-}
-
-FQueueFamilyIndices FVulkanDevice::FindQueueFamilies(VkPhysicalDevice InDevice, VkSurfaceKHR InSurface)
-{
-    FQueueFamilyIndices Indices;
-
-    uint32_t QueueFamilyCount = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(InDevice, &QueueFamilyCount, nullptr);
-
-    if (QueueFamilyCount == 0)
-    {
-        throw std::runtime_error("错误：未找到任何队列族 (Queue Family)！");
-    }
-
-    std::vector<VkQueueFamilyProperties> QueueFamilies(QueueFamilyCount);
-    vkGetPhysicalDeviceQueueFamilyProperties(InDevice, &QueueFamilyCount, QueueFamilies.data());
-
-    // 查找图形和呈现队列族
-    for (int i = 0; i < QueueFamilies.size(); i++)
-    {
-        const auto& QueueFamily = QueueFamilies[i];
-
-        if (QueueFamily.queueFlags & VK_QUEUE_GRAPHICS_BIT)
-        {
-            Indices.GraphicsFamily = i;
-        }
-
-        VkBool32 bPresentSupport = false;
-        vkGetPhysicalDeviceSurfaceSupportKHR(InDevice, i, InSurface, &bPresentSupport);
-        if (bPresentSupport)
-        {
-            Indices.PresentFamily = i;
-        }
-    }
-
-    // 计算专用
-    for (int i = 0; i < QueueFamilies.size(); i++)
-    {
-        const auto& QueueFamily = QueueFamilies[i];
-        if ((QueueFamily.queueFlags & VK_QUEUE_COMPUTE_BIT) &&
-            !(QueueFamily.queueFlags & VK_QUEUE_GRAPHICS_BIT))
-        {
-            Indices.ComputeFamily = i;
-            break;
-        }
-    }
-
-    // 回退通用
-    if (!Indices.ComputeFamily.has_value())
-    {
-        for (int i = 0; i < QueueFamilies.size(); i++)
-        {
-            const auto& QueueFamily = QueueFamilies[i];
-            if (QueueFamily.queueFlags & VK_QUEUE_COMPUTE_BIT)
-            {
-                Indices.ComputeFamily = i;
-                break;
-            }
-        }
-    }
-
-    return Indices;
-}
-
-bool FVulkanDevice::CheckDeviceExtensionSupport(VkPhysicalDevice InDevice)
-{
-    uint32_t ExtensionCount;
-    vkEnumerateDeviceExtensionProperties(InDevice, nullptr, &ExtensionCount, nullptr);
-
-    std::vector<VkExtensionProperties> AvailableExtensions(ExtensionCount);
-    vkEnumerateDeviceExtensionProperties(InDevice, nullptr, &ExtensionCount, AvailableExtensions.data());
-
-    std::set<std::string> RequiredExtensions(DeviceExtensions.begin(), DeviceExtensions.end());
-
-    for (const auto& Extension : AvailableExtensions)
-    {
-        RequiredExtensions.erase(Extension.extensionName);
-    }
-
-    return RequiredExtensions.empty();
-}
-
-int FVulkanDevice::RateDeviceSuitability(VkPhysicalDevice InDevice, VkSurfaceKHR InSurface)
-{
-    // 1. 属性 (名字、类型、版本)
-    VkPhysicalDeviceProperties DeviceProperties;
-    vkGetPhysicalDeviceProperties(InDevice, &DeviceProperties);
-
-    // 2. 特性 (几何着色器、细分曲面等)
-    VkPhysicalDeviceFeatures DeviceFeatures;
-    vkGetPhysicalDeviceFeatures(InDevice, &DeviceFeatures);
-
-    int Score = 0;
-    // A. 完整的队列族
-    FQueueFamilyIndices Indices = FindQueueFamilies(InDevice, InSurface);
-    if (!Indices.IsComplete()) return 0;
-
-    // B. 所需的扩展 (Swapchain)
-    if (!CheckDeviceExtensionSupport(InDevice)) return 0;
-
-    // A. 各向异性过滤
-    if (!DeviceFeatures.samplerAnisotropy) return 0;
-
-    // B. 几何着色器
-    if (!DeviceFeatures.geometryShader) return 0;
-
-    // 1. 独显 (Discrete GPU) 
-    if (DeviceProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
-    {
-        Score += 1000;
-    }
-
-    // 2. 最大纹理尺寸
-    Score += DeviceProperties.limits.maxImageDimension2D;
-
-    std::cout << "Detected GPU: " << DeviceProperties.deviceName
-        << " | Score: " << Score << std::endl;
-
-    return Score;
-}
-
-// 实现 CreateBuffer - 支持 Staging Buffer 传输
-std::unique_ptr<FRHIBuffer> FVulkanDevice::CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData)
-{
-    // 转换 RHI 枚举到 Vulkan 枚举
-    VkBufferUsageFlags VkUsage = 0;
-    if (Desc.Usage & ERHIBufferUsage::VertexBuffer)
-        VkUsage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    if (Desc.Usage & ERHIBufferUsage::IndexBuffer)
-        VkUsage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-    if (Desc.Usage & ERHIBufferUsage::UniformBuffer)
-        VkUsage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-    if (Desc.Usage & ERHIBufferUsage::TransferSrc)
-        VkUsage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    if (Desc.Usage & ERHIBufferUsage::TransferDst)
-        VkUsage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-    // 如果有初始数据且目标是 GPU Only，需要使用 Staging Buffer
-    if (InitialData && Desc.MemoryUsage == ERHIMemoryUsage::GPUOnly)
-    {
-        // 1. 创建 Staging Buffer (CPU 可写)
-        VkBufferCreateInfo StagingBufferInfo{};
-        ZeroVulkanStruct(StagingBufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-        StagingBufferInfo.size = Desc.Size;
-        StagingBufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-
-        VmaAllocationCreateInfo StagingAllocInfo{};
-        StagingAllocInfo.usage = VMA_MEMORY_USAGE_AUTO;
-        StagingAllocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-                                 VMA_ALLOCATION_CREATE_MAPPED_BIT;
-
-        VkBuffer StagingBuffer;
-        VmaAllocation StagingAllocation;
-        VmaAllocationInfo StagingAllocInfoResult;
-
-        VkResult Result = vmaCreateBuffer(Allocator, &StagingBufferInfo, &StagingAllocInfo,
-                                          &StagingBuffer, &StagingAllocation, &StagingAllocInfoResult);
-        if (Result != VK_SUCCESS)
-        {
-            throw std::runtime_error("创建 Staging Buffer 失败！");
-        }
-
-        // 2. 拷贝数据到 Staging Buffer
-        memcpy(StagingAllocInfoResult.pMappedData, InitialData, Desc.Size);
-
-        // 3. 创建目标 GPU Buffer
-        VkBufferCreateInfo BufferInfo{};
-        ZeroVulkanStruct(BufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-        BufferInfo.size = Desc.Size;
-        BufferInfo.usage = VkUsage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;  // 确保可以作为传输目标
-
-        VmaAllocationCreateInfo AllocInfo{};
-        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;  // GPU Local Memory
-
-        VkBuffer Buffer;
-        VmaAllocation Allocation;
-
-        Result = vmaCreateBuffer(Allocator, &BufferInfo, &AllocInfo, &Buffer, &Allocation, nullptr);
-        if (Result != VK_SUCCESS)
-        {
-            vmaDestroyBuffer(Allocator, StagingBuffer, StagingAllocation);
-            throw std::runtime_error("创建 GPU Buffer 失败！");
-        }
-
-        // 4. 执行 GPU 拷贝 (Staging -> GPU)
-        VkCommandBufferAllocateInfo CmdAllocInfo{};
-        ZeroVulkanStruct(CmdAllocInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
-        CmdAllocInfo.commandPool = CommandPool;
-        CmdAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        CmdAllocInfo.commandBufferCount = 1;
-
-        VkCommandBuffer CmdBuffer;
-        vkAllocateCommandBuffers(LogicalDevice, &CmdAllocInfo, &CmdBuffer);
-
-        VkCommandBufferBeginInfo BeginInfo{};
-        ZeroVulkanStruct(BeginInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
-        BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-
-        vkBeginCommandBuffer(CmdBuffer, &BeginInfo);
-
-        VkBufferCopy CopyRegion{};
-        CopyRegion.srcOffset = 0;
-        CopyRegion.dstOffset = 0;
-        CopyRegion.size = Desc.Size;
-        vkCmdCopyBuffer(CmdBuffer, StagingBuffer, Buffer, 1, &CopyRegion);
-
-        vkEndCommandBuffer(CmdBuffer);
-
-        // 5. 提交并等待完成
-        VkSubmitInfo SubmitInfo{};
-        ZeroVulkanStruct(SubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO);
-        SubmitInfo.commandBufferCount = 1;
-        SubmitInfo.pCommandBuffers = &CmdBuffer;
-
-        VkQueue GraphicsQueueHandle;
-        vkGetDeviceQueue(LogicalDevice, QueueIndices.GraphicsFamily.value(), 0, &GraphicsQueueHandle);
-        vkQueueSubmit(GraphicsQueueHandle, 1, &SubmitInfo, VK_NULL_HANDLE);
-        vkQueueWaitIdle(GraphicsQueueHandle);
-
-        // 6. 清理
-        vkFreeCommandBuffers(LogicalDevice, CommandPool, 1, &CmdBuffer);
-        vmaDestroyBuffer(Allocator, StagingBuffer, StagingAllocation);
-
-        std::cout << "✓ Staging Buffer 传输完成: " << Desc.Size << " 字节 (CPU -> GPU)" << std::endl;
-
-        return std::make_unique<FVulkanBuffer>(Buffer, Allocation, Allocator, Desc);
-    }
-    else
-    {
-        // 直接创建 Buffer (不使用 Staging)
-        VkBufferCreateInfo BufferInfo{};
-        ZeroVulkanStruct(BufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-        BufferInfo.size = Desc.Size;
-        BufferInfo.usage = VkUsage;
-
-        VmaAllocationCreateInfo AllocInfo{};
-        if (Desc.MemoryUsage == ERHIMemoryUsage::CPUToGPU)
-        {
-            AllocInfo.usage = VMA_MEMORY_USAGE_AUTO;
-            AllocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-                              VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        }
-        else if (Desc.MemoryUsage == ERHIMemoryUsage::GPUToCPU)
-        {
-            AllocInfo.usage = VMA_MEMORY_USAGE_AUTO;
-            AllocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
-                              VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        }
-        else
-        {
-            AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        }
-
-        VkBuffer Buffer;
-        VmaAllocation Allocation;
-        VmaAllocationInfo AllocInfoResult;
-
-        VkResult Result = vmaCreateBuffer(Allocator, &BufferInfo, &AllocInfo, &Buffer, &Allocation, &AllocInfoResult);
-        if (Result != VK_SUCCESS)
-        {
-            throw std::runtime_error("创建 Buffer 失败！");
-        }
-
-        // 如果有初始数据且是 CPU 可访问的内存，直接拷贝
-        if (InitialData && AllocInfoResult.pMappedData)
-        {
-            memcpy(AllocInfoResult.pMappedData, InitialData, Desc.Size);
-        }
-
-        return std::make_unique<FVulkanBuffer>(Buffer, Allocation, Allocator, Desc);
-    }
-}
-
-// 实现 CreateTexture - 支持 Transient Attachment
-std::unique_ptr<FRHITexture> FVulkanDevice::CreateTexture(const FRHITextureDesc& Desc)
-{
-    // 转换 RHI 格式到 Vulkan 格式
-    VkFormat VkFmt = VK_FORMAT_UNDEFINED;
-    switch (Desc.Format)
-    {
-    case FRHIFormat::R8G8B8A8_UNORM:
-        VkFmt = VK_FORMAT_R8G8B8A8_UNORM;
-        break;
-    case FRHIFormat::B8G8R8A8_UNORM:
-        VkFmt = VK_FORMAT_B8G8R8A8_UNORM;
-        break;
-    default:
-        throw std::runtime_error("不支持的纹理格式！");
-    }
-
-    // 转换 RHI 使用标志到 Vulkan 使用标志
-    VkImageUsageFlags VkUsage = 0;
-    if (Desc.Usage & ERHITextureUsage::RenderTarget)
-        VkUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (Desc.Usage & ERHITextureUsage::DepthStencil)
-        VkUsage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    if (Desc.Usage & ERHITextureUsage::ShaderResource)
-        VkUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (Desc.Usage & ERHITextureUsage::TransientAttachment)
-        VkUsage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
-
-    // 创建 VkImage
-    VkImageCreateInfo ImageInfo{};
-    ZeroVulkanStruct(ImageInfo, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
-    ImageInfo.imageType = VK_IMAGE_TYPE_2D;
-    ImageInfo.format = VkFmt;
-    ImageInfo.extent.width = Desc.Width;
-    ImageInfo.extent.height = Desc.Height;
-    ImageInfo.extent.depth = 1;
-    ImageInfo.mipLevels = Desc.MipLevels;
-    ImageInfo.arrayLayers = 1;
-    ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-    ImageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ImageInfo.usage = VkUsage;
-    ImageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    // VMA 分配信息
-    VmaAllocationCreateInfo AllocInfo{};
-    if (Desc.bTransient || (Desc.Usage & ERHITextureUsage::TransientAttachment))
-    {
-        // Transient Attachment: 仅在 GPU 片上内存存在，不分配实际显存
-        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        AllocInfo.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-        AllocInfo.priority = 1.0f;  // 高优先级
-
-        // 尝试使用 LAZILY_ALLOCATED 内存（移动端 TBDR 架构的关键优化）
-        AllocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        AllocInfo.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
-
-        std::cout << "创建 Transient Attachment: " << Desc.Width << "x" << Desc.Height
-                  << " (仅片上内存)" << std::endl;
-    }
-    else
-    {
-        // 普通纹理：分配 GPU 显存
-        AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    }
-
-    VkImage Image;
-    VmaAllocation Allocation;
-    VmaAllocationInfo AllocationInfo;
-
-    VkResult Result = vmaCreateImage(Allocator, &ImageInfo, &AllocInfo, &Image, &Allocation, &AllocationInfo);
     if (Result != VK_SUCCESS)
     {
-        throw std::runtime_error("创建纹理失败！");
+        if (bOwnsLayout && Layout != VK_NULL_HANDLE)
+        {
+            vkDestroyPipelineLayout(LogicalDevice, Layout, nullptr);
+        }
+        throw std::runtime_error("错误：创建图形管线失败: " + InDesc.DebugName);
     }
 
-    // 检查是否真的使用了 LAZILY_ALLOCATED 内存
-    if (Desc.bTransient && (AllocationInfo.memoryType != UINT32_MAX))
+    if (!InDesc.DebugName.empty())
     {
-        VkPhysicalDeviceMemoryProperties MemProps;
-        vkGetPhysicalDeviceMemoryProperties(PhysicalDevice, &MemProps);
-
-        VkMemoryPropertyFlags MemFlags = MemProps.memoryTypes[AllocationInfo.memoryType].propertyFlags;
-        if (MemFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
-        {
-            std::cout << "  ✓ 使用 LAZILY_ALLOCATED 内存 (移动端优化)" << std::endl;
-        }
-        else
-        {
-            std::cout << "  ⚠ 未使用 LAZILY_ALLOCATED 内存 (桌面端 GPU)" << std::endl;
-        }
+        SetVulkanObjectName(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(PipelineHandle), InDesc.DebugName.c_str());
     }
 
-    return std::make_unique<FVulkanTexture>(Image, Allocation, Allocator, Desc);
+    return std::make_unique<FVulkanPipeline>(
+        PipelineHandle,
+        Layout,
+        LogicalDevice,
+        VK_PIPELINE_BIND_POINT_GRAPHICS,
+        PushConstantStageFlags,
+        bOwnsLayout);
+}
+
+std::unique_ptr<FRHIPipeline> FVulkanDevice::CreateComputePipeline(const FRHIComputePipelineDesc& InDesc)
+{
+    VkShaderModule ComputeShaderModule = CreateShaderModule(Utils::ReadSPV(InDesc.ComputeShaderPath));
+
+    VkShaderStageFlags PushConstantStageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkPipelineLayout Layout = VK_NULL_HANDLE;
+    bool bOwnsLayout = false;
+    if (InDesc.bUseBindlessLayout)
+    {
+        check(BindlessManager != nullptr);
+        Layout = BindlessManager->GetPipelineLayout();
+        PushConstantStageFlags = BindlessManager->GetPushConstantStages();
+        bOwnsLayout = false;
+    }
+    else if (InDesc.NativePipelineLayout != nullptr)
+    {
+        Layout = static_cast<VkPipelineLayout>(InDesc.NativePipelineLayout);
+        bOwnsLayout = false;
+    }
+    else
+    {
+        VkPushConstantRange PushConstantRange{};
+        PushConstantRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        PushConstantRange.offset = 0;
+        PushConstantRange.size = InDesc.PushConstantSize;
+
+        VkPipelineLayoutCreateInfo LayoutInfo{};
+        ZeroVulkanStruct(LayoutInfo, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+        if (InDesc.PushConstantSize > 0)
+        {
+            LayoutInfo.pushConstantRangeCount = 1;
+            LayoutInfo.pPushConstantRanges = &PushConstantRange;
+        }
+
+        if (vkCreatePipelineLayout(LogicalDevice, &LayoutInfo, nullptr, &Layout) != VK_SUCCESS)
+        {
+            vkDestroyShaderModule(LogicalDevice, ComputeShaderModule, nullptr);
+            throw std::runtime_error("错误：创建计算管线布局失败！");
+        }
+        bOwnsLayout = true;
+    }
+
+    VkPipelineShaderStageCreateInfo StageInfo{};
+    ZeroVulkanStruct(StageInfo, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+    StageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    StageInfo.module = ComputeShaderModule;
+    StageInfo.pName = InDesc.EntryPoint.c_str();
+
+    VkComputePipelineCreateInfo PipelineInfo{};
+    ZeroVulkanStruct(PipelineInfo, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
+    if (InDesc.bUseBindlessLayout && ActiveDescriptorMode == ERHIDescriptorMode::DescriptorBuffer)
+    {
+        PipelineInfo.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+    }
+    PipelineInfo.stage = StageInfo;
+    PipelineInfo.layout = Layout;
+
+    VkPipeline PipelineHandle = VK_NULL_HANDLE;
+    VkResult Result = vkCreateComputePipelines(LogicalDevice, VK_NULL_HANDLE, 1, &PipelineInfo, nullptr, &PipelineHandle);
+
+    vkDestroyShaderModule(LogicalDevice, ComputeShaderModule, nullptr);
+
+    if (Result != VK_SUCCESS)
+    {
+        if (bOwnsLayout && Layout != VK_NULL_HANDLE)
+        {
+            vkDestroyPipelineLayout(LogicalDevice, Layout, nullptr);
+        }
+        throw std::runtime_error("错误：创建计算管线失败: " + InDesc.DebugName);
+    }
+
+    if (!InDesc.DebugName.empty())
+    {
+        SetVulkanObjectName(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(PipelineHandle), InDesc.DebugName.c_str());
+    }
+
+    return std::make_unique<FVulkanPipeline>(
+        PipelineHandle,
+        Layout,
+        LogicalDevice,
+        VK_PIPELINE_BIND_POINT_COMPUTE,
+        PushConstantStageFlags,
+        bOwnsLayout);
+}
+
+void FVulkanDevice::UploadTextureData(
+    FRHITexture* InTexture,
+    const void* InData,
+    uint64_t InDataSize,
+    uint32_t InMipLevel)
+{
+    check(InTexture != nullptr && InData != nullptr && InDataSize > 0);
+    auto* VulkanTex = static_cast<FVulkanTexture*>(InTexture);
+    const FRHITextureDesc& TexDesc = VulkanTex->GetDesc();
+
+    FRHIBufferDesc StagingDesc{};
+    StagingDesc.Size = InDataSize;
+    StagingDesc.Usage = ERHIBufferUsage::TransferSrc;
+    StagingDesc.MemoryUsage = ERHIMemoryUsage::CPUToGPU;
+    auto StagingBuffer = CreateBuffer(StagingDesc, InData);
+    auto* VulkanStaging = static_cast<FVulkanBuffer*>(StagingBuffer.get());
+
+    const uint32_t MipWidth = std::max(1U, TexDesc.Width >> InMipLevel);
+    const uint32_t MipHeight = std::max(1U, TexDesc.Height >> InMipLevel);
+    const VkImageAspectFlags AspectMask = VulkanUtils::GetImageAspectFlags(TexDesc.Format);
+
+    ImmediateSubmit([VulkanStaging, VulkanTex, InMipLevel, MipWidth, MipHeight, AspectMask](VkCommandBuffer InCmd)
+    {
+        // 1. UNDEFINED -> TRANSFER_DST_OPTIMAL
+        VkImageMemoryBarrier2 ToTransferDst{};
+        ZeroVulkanStruct(ToTransferDst, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        ToTransferDst.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+        ToTransferDst.srcAccessMask = VK_ACCESS_2_NONE;
+        ToTransferDst.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        ToTransferDst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        ToTransferDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ToTransferDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ToTransferDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ToTransferDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ToTransferDst.image = VulkanTex->GetImageHandle();
+        ToTransferDst.subresourceRange.aspectMask = AspectMask;
+        ToTransferDst.subresourceRange.baseMipLevel = InMipLevel;
+        ToTransferDst.subresourceRange.levelCount = 1;
+        ToTransferDst.subresourceRange.baseArrayLayer = 0;
+        ToTransferDst.subresourceRange.layerCount = 1;
+
+        VkDependencyInfo DepToTransfer{};
+        ZeroVulkanStruct(DepToTransfer, VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        DepToTransfer.imageMemoryBarrierCount = 1;
+        DepToTransfer.pImageMemoryBarriers = &ToTransferDst;
+        vkCmdPipelineBarrier2(InCmd, &DepToTransfer);
+
+        // 2. Copy Buffer -> Image
+        VkBufferImageCopy CopyRegion{};
+        CopyRegion.bufferOffset = 0;
+        CopyRegion.bufferRowLength = 0;
+        CopyRegion.bufferImageHeight = 0;
+        CopyRegion.imageSubresource.aspectMask = AspectMask;
+        CopyRegion.imageSubresource.mipLevel = InMipLevel;
+        CopyRegion.imageSubresource.baseArrayLayer = 0;
+        CopyRegion.imageSubresource.layerCount = 1;
+        CopyRegion.imageOffset = { 0, 0, 0 };
+        CopyRegion.imageExtent = { MipWidth, MipHeight, 1 };
+
+        vkCmdCopyBufferToImage(
+            InCmd,
+            VulkanStaging->GetHandle(),
+            VulkanTex->GetImageHandle(),
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1,
+            &CopyRegion);
+
+        // 3. TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
+        VkImageMemoryBarrier2 ToShaderRead{};
+        ZeroVulkanStruct(ToShaderRead, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        ToShaderRead.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        ToShaderRead.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        ToShaderRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ToShaderRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        ToShaderRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ToShaderRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ToShaderRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ToShaderRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ToShaderRead.image = VulkanTex->GetImageHandle();
+        ToShaderRead.subresourceRange.aspectMask = AspectMask;
+        ToShaderRead.subresourceRange.baseMipLevel = InMipLevel;
+        ToShaderRead.subresourceRange.levelCount = 1;
+        ToShaderRead.subresourceRange.baseArrayLayer = 0;
+        ToShaderRead.subresourceRange.layerCount = 1;
+
+        VkDependencyInfo DepToShaderRead{};
+        ZeroVulkanStruct(DepToShaderRead, VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        DepToShaderRead.imageMemoryBarrierCount = 1;
+        DepToShaderRead.pImageMemoryBarriers = &ToShaderRead;
+        vkCmdPipelineBarrier2(InCmd, &DepToShaderRead);
+    });
+}
+
+void FVulkanDevice::UploadTextureWithMipmaps(
+    FRHITexture* InTexture,
+    const void* InMip0Data,
+    uint64_t InMip0Size)
+{
+    check(InTexture != nullptr && InMip0Data != nullptr && InMip0Size > 0);
+    auto* VulkanTex = static_cast<FVulkanTexture*>(InTexture);
+    const FRHITextureDesc& TexDesc = VulkanTex->GetDesc();
+    const uint32_t MipLevels = std::max(TexDesc.MipLevels, 1U);
+
+    if (MipLevels <= 1)
+    {
+        UploadTextureData(InTexture, InMip0Data, InMip0Size, 0);
+        return;
+    }
+
+    // 验证该格式支持线性 Blit 过滤与源/目标传输
+    const VkFormat VkFmt = VulkanUtils::ToVkFormat(TexDesc.Format);
+    VkFormatProperties FormatProps{};
+    vkGetPhysicalDeviceFormatProperties(PhysicalDevice, VkFmt, &FormatProps);
+    const VkFormatFeatureFlags RequiredFeatures =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+        VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    if ((FormatProps.optimalTilingFeatures & RequiredFeatures) != RequiredFeatures)
+    {
+        throw std::runtime_error("错误：当前纹理格式不支持线性 Mipmap Blit 生成！");
+    }
+
+    FRHIBufferDesc StagingDesc{};
+    StagingDesc.Size = InMip0Size;
+    StagingDesc.Usage = ERHIBufferUsage::TransferSrc;
+    StagingDesc.MemoryUsage = ERHIMemoryUsage::CPUToGPU;
+    auto StagingBuffer = CreateBuffer(StagingDesc, InMip0Data);
+    auto* VulkanStaging = static_cast<FVulkanBuffer*>(StagingBuffer.get());
+
+    const VkImageAspectFlags AspectMask = VulkanUtils::GetImageAspectFlags(TexDesc.Format);
+
+    ImmediateSubmit([VulkanStaging, VulkanTex, TexDesc, MipLevels, AspectMask](VkCommandBuffer InCmd)
+    {
+        const VkImage Image = VulkanTex->GetImageHandle();
+
+        // 1. Mip 0: UNDEFINED -> TRANSFER_DST_OPTIMAL (为 CopyBufferToImage 准备)
+        VkImageMemoryBarrier2 Mip0ToTransferDst{};
+        ZeroVulkanStruct(Mip0ToTransferDst, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        Mip0ToTransferDst.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+        Mip0ToTransferDst.srcAccessMask = VK_ACCESS_2_NONE;
+        Mip0ToTransferDst.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        Mip0ToTransferDst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        Mip0ToTransferDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        Mip0ToTransferDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        Mip0ToTransferDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        Mip0ToTransferDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        Mip0ToTransferDst.image = Image;
+        Mip0ToTransferDst.subresourceRange = { AspectMask, 0, 1, 0, 1 };
+
+        VkDependencyInfo DepCopyInit{};
+        ZeroVulkanStruct(DepCopyInit, VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        DepCopyInit.imageMemoryBarrierCount = 1;
+        DepCopyInit.pImageMemoryBarriers = &Mip0ToTransferDst;
+        vkCmdPipelineBarrier2(InCmd, &DepCopyInit);
+
+        // 2. 拷贝 Mip 0 原始像素数据
+        VkBufferImageCopy CopyRegion{};
+        CopyRegion.bufferOffset = 0;
+        CopyRegion.bufferRowLength = 0;
+        CopyRegion.bufferImageHeight = 0;
+        CopyRegion.imageSubresource = { AspectMask, 0, 0, 1 };
+        CopyRegion.imageOffset = { 0, 0, 0 };
+        CopyRegion.imageExtent = { TexDesc.Width, TexDesc.Height, 1 };
+
+        vkCmdCopyBufferToImage(
+            InCmd,
+            VulkanStaging->GetHandle(),
+            Image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1,
+            &CopyRegion);
+
+        // 3. 逐级 Blit 生成 Mip 1 .. MipLevels-1 (精确 Sync2 屏障)
+        int32_t MipWidth = static_cast<int32_t>(TexDesc.Width);
+        int32_t MipHeight = static_cast<int32_t>(TexDesc.Height);
+
+        for (uint32_t Mip = 1; Mip < MipLevels; ++Mip)
+        {
+            const int32_t NextWidth = std::max(1, MipWidth / 2);
+            const int32_t NextHeight = std::max(1, MipHeight / 2);
+
+            VkImageMemoryBarrier2 PreBlitBarriers[2]{};
+
+            // Mip-1: TRANSFER_DST_OPTIMAL -> TRANSFER_SRC_OPTIMAL
+            ZeroVulkanStruct(PreBlitBarriers[0], VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+            PreBlitBarriers[0].srcStageMask = (Mip == 1) ? VK_PIPELINE_STAGE_2_COPY_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT;
+            PreBlitBarriers[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            PreBlitBarriers[0].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+            PreBlitBarriers[0].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            PreBlitBarriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            PreBlitBarriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            PreBlitBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            PreBlitBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            PreBlitBarriers[0].image = Image;
+            PreBlitBarriers[0].subresourceRange = { AspectMask, Mip - 1, 1, 0, 1 };
+
+            // Mip: UNDEFINED -> TRANSFER_DST_OPTIMAL
+            ZeroVulkanStruct(PreBlitBarriers[1], VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+            PreBlitBarriers[1].srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+            PreBlitBarriers[1].srcAccessMask = VK_ACCESS_2_NONE;
+            PreBlitBarriers[1].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+            PreBlitBarriers[1].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            PreBlitBarriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            PreBlitBarriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            PreBlitBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            PreBlitBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            PreBlitBarriers[1].image = Image;
+            PreBlitBarriers[1].subresourceRange = { AspectMask, Mip, 1, 0, 1 };
+
+            VkDependencyInfo DepPreBlit{};
+            ZeroVulkanStruct(DepPreBlit, VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+            DepPreBlit.imageMemoryBarrierCount = 2;
+            DepPreBlit.pImageMemoryBarriers = PreBlitBarriers;
+            vkCmdPipelineBarrier2(InCmd, &DepPreBlit);
+
+            // 线性 Blit 降采样
+            VkImageBlit Blit{};
+            Blit.srcSubresource = { AspectMask, Mip - 1, 0, 1 };
+            Blit.srcOffsets[0] = { 0, 0, 0 };
+            Blit.srcOffsets[1] = { MipWidth, MipHeight, 1 };
+            Blit.dstSubresource = { AspectMask, Mip, 0, 1 };
+            Blit.dstOffsets[0] = { 0, 0, 0 };
+            Blit.dstOffsets[1] = { NextWidth, NextHeight, 1 };
+
+            vkCmdBlitImage(
+                InCmd,
+                Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1, &Blit,
+                VK_FILTER_LINEAR);
+
+            // Mip-1 读取完成：TRANSFER_SRC_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
+            VkImageMemoryBarrier2 SrcToShaderRead{};
+            ZeroVulkanStruct(SrcToShaderRead, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+            SrcToShaderRead.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+            SrcToShaderRead.srcAccessMask = VK_ACCESS_2_NONE;
+            SrcToShaderRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            SrcToShaderRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            SrcToShaderRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            SrcToShaderRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            SrcToShaderRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            SrcToShaderRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            SrcToShaderRead.image = Image;
+            SrcToShaderRead.subresourceRange = { AspectMask, Mip - 1, 1, 0, 1 };
+
+            VkDependencyInfo DepPostBlit{};
+            ZeroVulkanStruct(DepPostBlit, VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+            DepPostBlit.imageMemoryBarrierCount = 1;
+            DepPostBlit.pImageMemoryBarriers = &SrcToShaderRead;
+            vkCmdPipelineBarrier2(InCmd, &DepPostBlit);
+
+            MipWidth = NextWidth;
+            MipHeight = NextHeight;
+        }
+
+        // 4. 最后一级 Mip: TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
+        VkImageMemoryBarrier2 LastToShaderRead{};
+        ZeroVulkanStruct(LastToShaderRead, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        LastToShaderRead.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+        LastToShaderRead.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        LastToShaderRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        LastToShaderRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        LastToShaderRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        LastToShaderRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        LastToShaderRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        LastToShaderRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        LastToShaderRead.image = Image;
+        LastToShaderRead.subresourceRange = { AspectMask, MipLevels - 1, 1, 0, 1 };
+
+        VkDependencyInfo DepLast{};
+        ZeroVulkanStruct(DepLast, VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        DepLast.imageMemoryBarrierCount = 1;
+        DepLast.pImageMemoryBarriers = &LastToShaderRead;
+        vkCmdPipelineBarrier2(InCmd, &DepLast);
+    });
+}
+
+uint32_t FVulkanDevice::RegisterBindlessSampler(FRHISampler* InSampler)
+{
+    check(BindlessManager != nullptr);
+    return BindlessManager->RegisterSampler(InSampler);
+}
+
+uint32_t FVulkanDevice::RegisterBindlessTexture(FRHITextureView* InView)
+{
+    check(BindlessManager != nullptr);
+    return BindlessManager->RegisterTexture(InView);
+}
+
+void FVulkanDevice::UpdateBindlessTexture(uint32_t InSlot, FRHITextureView* InView)
+{
+    check(BindlessManager != nullptr);
+    BindlessManager->UpdateTexture(InSlot, InView);
+}
+
+uint32_t FVulkanDevice::RegisterBindlessStorageTexture(FRHITextureView* InView)
+{
+    check(BindlessManager != nullptr);
+    return BindlessManager->RegisterStorageTexture(InView);
+}
+
+void FVulkanDevice::UpdateBindlessStorageTexture(uint32_t InSlot, FRHITextureView* InView)
+{
+    check(BindlessManager != nullptr);
+    BindlessManager->UpdateStorageTexture(InSlot, InView);
+}
+
+uint32_t FVulkanDevice::RegisterBindlessStorageBuffer(FRHIBuffer* InBuffer)
+{
+    check(BindlessManager != nullptr);
+    return BindlessManager->RegisterStorageBuffer(InBuffer);
+}
+
+void FVulkanDevice::UpdateBindlessStorageBuffer(uint32_t InSlot, FRHIBuffer* InBuffer)
+{
+    check(BindlessManager != nullptr);
+    BindlessManager->UpdateStorageBuffer(InSlot, InBuffer);
+}
+
+void FVulkanDevice::SetVulkanObjectName(VkObjectType InObjectType, uint64_t InHandle, const char* InName) const
+{
+    if (SetDebugUtilsObjectNameFn == nullptr ||
+        LogicalDevice == VK_NULL_HANDLE ||
+        InHandle == 0ULL ||
+        InName == nullptr ||
+        InName[0] == '\0')
+    {
+        return;
+    }
+
+    VkDebugUtilsObjectNameInfoEXT NameInfo{};
+    ZeroVulkanStruct(NameInfo, VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT);
+    NameInfo.objectType = InObjectType;
+    NameInfo.objectHandle = InHandle;
+    NameInfo.pObjectName = InName;
+    SetDebugUtilsObjectNameFn(LogicalDevice, &NameInfo);
+}
+
+void FVulkanDevice::SetResourceName(FRHIResource* InResource, const char* InName)
+{
+    if (InResource == nullptr || InName == nullptr || SetDebugUtilsObjectNameFn == nullptr)
+    {
+        return;
+    }
+
+    if (auto* Buffer = dynamic_cast<FVulkanBuffer*>(InResource))
+    {
+        SetVulkanObjectName(VK_OBJECT_TYPE_BUFFER, reinterpret_cast<uint64_t>(Buffer->GetHandle()), InName);
+    }
+    else if (auto* Texture = dynamic_cast<FVulkanTexture*>(InResource))
+    {
+        SetVulkanObjectName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<uint64_t>(Texture->GetImageHandle()), InName);
+        if (auto* DefaultView = dynamic_cast<FVulkanTextureView*>(Texture->GetDefaultView()))
+        {
+            const std::string ViewName = std::string(InName) + "_DefaultView";
+            SetVulkanObjectName(VK_OBJECT_TYPE_IMAGE_VIEW, reinterpret_cast<uint64_t>(DefaultView->GetHandle()), ViewName.c_str());
+        }
+    }
+    else if (auto* TextureView = dynamic_cast<FVulkanTextureView*>(InResource))
+    {
+        SetVulkanObjectName(VK_OBJECT_TYPE_IMAGE_VIEW, reinterpret_cast<uint64_t>(TextureView->GetHandle()), InName);
+    }
+    else if (auto* Sampler = dynamic_cast<FVulkanSampler*>(InResource))
+    {
+        SetVulkanObjectName(VK_OBJECT_TYPE_SAMPLER, reinterpret_cast<uint64_t>(Sampler->GetHandle()), InName);
+    }
+    else if (auto* Pipeline = dynamic_cast<FVulkanPipeline*>(InResource))
+    {
+        SetVulkanObjectName(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(Pipeline->GetHandle()), InName);
+    }
+}
+
+const std::vector<FGpuTimingResult>& FVulkanDevice::GetLastFrameGpuTimings() const
+{
+    static const std::vector<FGpuTimingResult> EmptyResults;
+    return Profiler ? Profiler->GetLastFrameResults() : EmptyResults;
+}
+
+void FVulkanDevice::ResolveFinalGpuTimings(uint32_t InFrameSlot)
+{
+    if (Profiler)
+    {
+        Profiler->ResolveFrameSlot(InFrameSlot);
+    }
 }
