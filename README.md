@@ -9,7 +9,38 @@ Modern **Vulkan 1.3+ GPU-Driven Renderer** built with C++20, featuring **Buffer 
 
 ---
 
+## 🖼️ Showcase
+
+![Cinder Engine GPU-Driven HUD & Full Phase X Stack](docs/images/hud_overview.jpg)
+
+| 3-Cascade CSM Soft Shadows + Bindless PBR | Hardware Mesh Shaders (`VK_EXT_mesh_shader`) |
+| :---: | :---: |
+| ![3-Cascade CSM Soft Shadows + Bindless PBR](docs/images/csm_pbr_closeup.jpg) | ![Meshlet Cluster Visualization](docs/images/meshlets_closeup.jpg) |
+| **64-Bit Visibility Buffer (`R32G32_UINT`)** | **GPU Error-Metric 4-Level Multi-LOD** |
+| ![64-Bit Visibility Buffer Triangle IDs](docs/images/visbuffer_ids_closeup.jpg) | ![GPU Screen-Space Error-Metric Multi-LOD](docs/images/gpu_multi_lod_overview.jpg) |
+
+<details>
+<summary><b>Reverse-Z Hi-Z Depth Pyramid Visualization (Click to expand)</b></summary>
+
+![Reverse-Z Hi-Z Depth Pyramid](docs/images/hiz_depth_pyramid.jpg)
+
+</details>
+
+---
+
 ## 🏗️ Architecture Overview
+
+```mermaid
+flowchart LR
+    CSM["GPU-Driven 3-Cascade CSM<br/>2048² x 3 | Sub-Texel Cull +<br/>Auto Shadow LOD (C1:L2, C2:L3)"] --> P1C["Phase 1 Cull<br/>Frustum + Prev Hi-Z +<br/>Screen-Space Error Multi-LOD"]
+    P1C --> P1D["Phase 1 Geometry<br/>VK_EXT_mesh_shader / Indirect<br/>64-Bit VisBuffer + Reverse-Z"]
+    P1D --> MHZ["Mid-Frame Hi-Z<br/>Fused 5-Mip Ping-Pong LDS<br/>+ Odd-Safe 3x3 Coarse Mips"]
+    MHZ --> P2C["Phase 2 Cull<br/>Cur Hi-Z Disocclusion +<br/>Multi-LOD + PostHiZ Indirect"]
+    P2C --> P2D["Phase 2 Geometry<br/>LoadOp::Load Disocclusion<br/>Task Shader Per-Meshlet Hi-Z"]
+    P2D --> PHZ["Post-Frame Hi-Z<br/>vkCmdDispatchIndirect<br/>0.006 ms Skip / Auto-Run"]
+    PHZ --> VIS["Fullscreen VisBufferShade<br/>Homogeneous Analytical SampleGrad<br/>Bindless PBR + 9-Tap Vogel PCF"]
+    VIS --> HUD["Dear ImGui HUD<br/>Vulkan 1.3 Dynamic Rendering<br/>10 Live GPU Pass Bars (16 us)"]
+```
 
 - **Modern RHI Abstraction (`CinderRHI` / `CinderVulkanRHI`)**: Backend-agnostic `FRHIDevice`, `FRHICommandList`, `FRHISwapchain`, and typed BDA handle `TGpuPtr<T>` / `TGpuBuffer<T>`.
 - **Zero-Legacy Vulkan 1.3 Core**: Dynamic Rendering (`vkCmdBeginRendering`), Synchronization2 (`vkCmdPipelineBarrier2`, `VkSubmitInfo2`, `vkCmdWriteTimestamp2`), Timeline Semaphores, VMA memory allocation, and zero `VkRenderPass` / `VkFramebuffer` objects.
@@ -164,7 +195,7 @@ Measured on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×720`, Release build, `V
 - [ ] ~~**Visuals**: Disney PBR lighting & CSM with PCF & LUT based **Sky Atmosphere**.~~
 - [ ] ~~**Software Rasterizer**: Compute Shader rasterizer (64-bit Atomics).~~
 - [ ] ~~**Hybrid Pipeline**: Dynamic switching between HW/SW Rasterization.~~
-- [ ] **Streaming**: Error-metric based LOD selection (DAG).
+- [ ] **Streaming**: Meshlet DAG / virtual geometry streaming.
 - [ ] ~~**SDF**: Mesh Distance Field & Global Clipmap generation.~~
 - [ ] ~~**SWRT**: Software Ray Tracing (Sphere Tracing).~~
 - [ ] ~~**Radiance Cache**: Probe hierarchy update.~~
@@ -190,6 +221,17 @@ cmake --build build-clang -j
 # Release build (for GPU benchmarks)
 cmake -B build-clang-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
 cmake --build build-clang-release -j
+```
+
+### Build (Visual Studio 2022 / MSVC)
+```powershell
+cmake -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+```
+
+### Quick Launch (Interactive Full Phase X Showcase)
+```powershell
+.\build-clang-release\VulkanRenderer.exe --width 1280 --height 720 --instances 50000 --high-poly --pipeline meshshader --render-path visbuffer
 ```
 
 ### CLI Options
