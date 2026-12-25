@@ -30,6 +30,7 @@ struct FHudState
     uint32_t Height = 0;
     ERHIDescriptorMode DescriptorMode = ERHIDescriptorMode::DescriptorBuffer;
     bool bSupportsMeshShader = false;
+    bool bSupportsBufferInt64Atomics = false;
     bool bRenderDocAttached = false;
 
     // --- 性能与 GPU 时间戳遥测 ---
@@ -46,10 +47,11 @@ struct FHudState
     uint32_t HiZMaxMip = 0;
 
     // --- 可交互实时渲染控制 ---
-    int PipelineMode = 0; // 0 = Indirect, 1 = MeshShader
+    int PipelineMode = 0; // 0 = Indirect, 1 = MeshShader, 2 = Hybrid (HW+SW)
     int RenderPath = 0;   // 0 = Forward, 1 = VisBuffer
-    int VizMode = 0;      // 0 = Shaded, 1 = Phase, 2 = HiZ, 3 = Meshlets, 4 = VisBuffer, 5 = Cascades, 6 = LOD
+    int VizMode = 0;      // 0 = Shaded, 1 = Phase, 2 = HiZ, 3 = Meshlets, 4 = VisBuffer, 5 = Cascades, 6 = LOD, 7 = Hybrid
     int HiZDebugMip = 0;
+    float SwRasterThresholdPx = 16.0f;
     bool bShadowsEnabled = true;
     bool bFrustumCullEnabled = true;
     bool bOcclusionCullEnabled = true;

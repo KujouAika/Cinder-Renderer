@@ -457,12 +457,14 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             float G;
             float B;
         };
-        static constexpr std::array<FPassVisualSpec, 12> PassSpecs =
+        static constexpr std::array<FPassVisualSpec, 14> PassSpecs =
         {{
             { "FrameTotal",     0.32f, 0.78f, 0.96f },
             { "ShadowCSM",      0.95f, 0.66f, 0.22f },
             { "Phase1Cull",     0.58f, 0.52f, 0.96f },
             { "Phase1Draw",     0.28f, 0.78f, 0.56f },
+            { "SwRasterize",    0.96f, 0.24f, 0.78f },
+            { "HybridResolve",  0.80f, 0.36f, 0.96f },
             { "MidFrameHiZ",    0.26f, 0.68f, 0.88f },
             { "Phase2Cull",     0.72f, 0.50f, 0.92f },
             { "Phase2Draw",     0.42f, 0.86f, 0.44f },
@@ -617,16 +619,36 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             const uint32_t MeshTaskDraws =
                 ((Stats.Phase1DrawnInstances > 0U) ? 1U : 0U) +
                 ((Stats.Phase2DrawnInstances > 0U) ? 1U : 0U);
-            const uint32_t DisplayDrawCalls = (InOutState.PipelineMode == 1)
+            const uint32_t DisplayDrawCalls = (InOutState.PipelineMode >= 1)
                 ? MeshTaskDraws
                 : IndirectDrawCalls;
+
+            if (InOutState.PipelineMode == 2 || Stats.SwMeshlets > 0U)
+            {
+                const uint32_t TotalHybridMeshlets = Stats.HwMeshlets + Stats.SwMeshlets;
+                const double SwPct = (TotalHybridMeshlets > 0U)
+                    ? (100.0 * static_cast<double>(Stats.SwMeshlets) / static_cast<double>(TotalHybridMeshlets))
+                    : 0.0;
+                const ImVec4 AccentMagenta = MakeUiColor(0.98f, 0.28f, 0.80f, 1.00f, bLinear, bHdr10);
+                ImGui::TextColored(
+                    AccentMagenta,
+                    "[HybridStats] HW=%u / SW=%u (%.1f%% SW)",
+                    Stats.HwMeshlets,
+                    Stats.SwMeshlets,
+                    SwPct);
+                ImGui::TextColored(
+                    AccentMuted,
+                    "  SwTris=%u  |  Threshold=%.1f px",
+                    Stats.SwTrianglesRasterized,
+                    static_cast<double>(InOutState.SwRasterThresholdPx));
+            }
 
             ImGui::Text("Instances: %u  |  Frustum: %u (%.1f%%)",
                         Stats.TotalInstances, Stats.FrustumPassed, FrustumPct);
             ImGui::Text("Drawn: P1=%u / P2=%u  |  %s: %u",
                         Stats.Phase1DrawnInstances,
                         Stats.Phase2DrawnInstances,
-                        (InOutState.PipelineMode == 1) ? "TaskDraws" : "Draws",
+                        (InOutState.PipelineMode >= 1) ? "TaskDraws" : "Draws",
                         DisplayDrawCalls);
             ImGui::TextColored(
                 AccentGreen,
@@ -651,7 +673,7 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
                             S[0].DrawnInstances, S[1].DrawnInstances, S[2].DrawnInstances);
             }
 
-            if (InOutState.PipelineMode == 1 || Stats.MeshletsTotal > 0U)
+            if (InOutState.PipelineMode >= 1 || Stats.MeshletsTotal > 0U)
             {
                 const double EmittedPct = (Stats.MeshletsTotal > 0U)
                     ? (100.0 * static_cast<double>(Stats.MeshletsEmitted) / static_cast<double>(Stats.MeshletsTotal))
@@ -691,10 +713,30 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
         {
             ImGui::BeginDisabled();
         }
-        ImGui::RadioButton("Mesh Shaders", &InOutState.PipelineMode, 1);
+        ImGui::RadioButton("Mesh", &InOutState.PipelineMode, 1);
         if (!InOutState.bSupportsMeshShader)
         {
             ImGui::EndDisabled();
+        }
+        ImGui::SameLine();
+        const bool bSupportsHybrid = InOutState.bSupportsMeshShader && InOutState.bSupportsBufferInt64Atomics;
+        if (!bSupportsHybrid)
+        {
+            ImGui::BeginDisabled();
+        }
+        ImGui::RadioButton("Hybrid (HW+SW)", &InOutState.PipelineMode, 2);
+        if (!bSupportsHybrid)
+        {
+            ImGui::EndDisabled();
+        }
+
+        if (InOutState.PipelineMode == 2)
+        {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("SW Thresh:");
+            ImGui::SameLine(86.0f);
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##SwThreshSlider", &InOutState.SwRasterThresholdPx, 0.0f, 64.0f, "%.1f px");
         }
 
         // Render Path selector
@@ -714,13 +756,14 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             "Meshlet Clusters",
             "VisBuffer IDs",
             "CSM Cascades",
-            "Error-Metric LOD"
+            "Error-Metric LOD",
+            "Hybrid (HW/SW)"
         };
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Debug Viz:");
         ImGui::SameLine(86.0f);
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 7);
+        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 8);
 
         if (InOutState.VizMode == 2)
         {

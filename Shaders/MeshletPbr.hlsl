@@ -53,12 +53,14 @@ static const uint64_t MESHLET_CONE_APEX_OFFSET = 16ULL;
 static const uint64_t MESHLET_CONE_AXIS_OFFSET = 32ULL;
 static const uint64_t MESHLET_META_OFFSET      = 48ULL; // x=VertexOffset, y=TriangleOffset, z=VertexCount, w=TriangleCount
 
-// FGpuCullStats Meshlet 统计字节偏移 (严格 64 字节结构体)
+// FGpuCullStats Meshlet 与混合光栅化统计字节偏移 (严格 96 字节结构体)
 static const uint STATS_MESHLETS_TOTAL_OFFSET          = 32u;
 static const uint STATS_MESHLETS_FRUSTUM_CULLED_OFFSET = 36u;
 static const uint STATS_MESHLETS_CONE_CULLED_OFFSET    = 40u;
 static const uint STATS_MESHLETS_HIZ_CULLED_OFFSET     = 44u;
 static const uint STATS_MESHLETS_EMITTED_OFFSET        = 48u;
+static const uint STATS_HW_MESHLETS_OFFSET             = 80u;
+static const uint STATS_SW_MESHLETS_OFFSET             = 84u;
 
 // 全局 Bindless 描述符数组
 [[vk::binding(0, 0)]] SamplerState gSamplers[];
@@ -83,8 +85,11 @@ struct FMeshletPbrPushConstants
     uint PassPhase;
     uint VizMode;
     uint MeshletCullFlags;
-    uint Pad0;
-    uint Pad1;
+    uint64_t SwWorkBufferAddr;
+    uint SwCmdBufBindlessId;
+    float SwRasterThresholdPx;
+    uint MaxSwWorkItems;
+    uint bEnableHybridRouting;
 };
 
 [[vk::push_constant]] FMeshletPbrPushConstants PC;
@@ -206,6 +211,62 @@ bool IsSphereOccludedByHiZ(
 }
 
 // =============================================================================
+// Mara & McGuire (2013) 保守屏幕空间投影尺寸计算（供动态 HW/SW 分流路由使用）
+//   - 若包围球触及或跨越近平面，设置 OutCrossesNearPlane = true，强制路由至 HW
+//   - 使用未裁剪 NDC 宽高计算屏幕像素直径，防止屏幕边缘超大簇被误判为微簇
+// =============================================================================
+float ComputeSphereScreenDimPx(
+    float4 WorldSphere,
+    uint64_t ViewMatAddr,
+    uint64_t ProjMatAddr,
+    float NearZ,
+    float ScreenWidth,
+    float ScreenHeight,
+    out bool OutCrossesNearPlane)
+{
+    OutCrossesNearPlane = false;
+    const float3 ViewCenter = LoadMulMat4(ViewMatAddr, float4(WorldSphere.xyz, 1.0)).xyz;
+    const float Radius = WorldSphere.w;
+
+    if (ViewCenter.z + Radius >= -NearZ)
+    {
+        OutCrossesNearPlane = true;
+        return 0.0;
+    }
+
+    const float cz = -ViewCenter.z;
+    const float cx = ViewCenter.x;
+    const float cy = ViewCenter.y;
+    const float r  = Radius;
+
+    const float P00 = abs(vk::RawBufferLoad<float4>(ProjMatAddr + 0ULL,  16).x);
+    const float P11 = abs(vk::RawBufferLoad<float4>(ProjMatAddr + 16ULL, 16).y);
+
+    const float tx = sqrt(max(cx * cx + cz * cz - r * r, 0.0));
+    const float LeftDenom  = tx * cz + r * cx;
+    const float RightDenom = tx * cz - r * cx;
+
+    const float ty = sqrt(max(cy * cy + cz * cz - r * r, 0.0));
+    const float BotDenom = ty * cz + r * cy;
+    const float TopDenom = ty * cz - r * cy;
+
+    if (LeftDenom <= 0.0 || RightDenom <= 0.0 || BotDenom <= 0.0 || TopDenom <= 0.0)
+    {
+        OutCrossesNearPlane = true;
+        return 0.0;
+    }
+
+    const float MinNdcX = ((tx * cx - r * cz) / LeftDenom)  * P00;
+    const float MaxNdcX = ((tx * cx + r * cz) / RightDenom) * P00;
+    const float MinViewY = (ty * cy - r * cz) / BotDenom;
+    const float MaxViewY = (ty * cy + r * cz) / TopDenom;
+
+    const float WidthPx  = max(MaxNdcX - MinNdcX, 0.0) * 0.5 * ScreenWidth;
+    const float HeightPx = max(MaxViewY - MinViewY, 0.0) * P11 * 0.5 * ScreenHeight;
+    return max(WidthPx, HeightPx);
+}
+
+// =============================================================================
 // Task / Amplification Shader (ASMain):
 //   每 32 线程组读取 1 条 FTaskWorkItem，并行测试最多 32 个 Meshlet 的:
 //     1) 6 平面视锥体剔除
@@ -246,6 +307,7 @@ void ASMain(
     bool bConeCulled    = false;
     bool bHiZCulled     = false;
     bool bVisible       = false;
+    bool bWantSw        = false;
 
     if (bActive)
     {
@@ -349,15 +411,63 @@ void ASMain(
         }
 
         bVisible = (!bFrustumCulled && !bConeCulled && !bHiZCulled);
+
+        // 4. Stage 14 动态 HW/SW 分流路由：小于 SwRasterThresholdPx 且不跨近平面的微簇送入计算软光栅队列
+        if (bVisible &&
+            PC.bEnableHybridRouting != 0u &&
+            PC.SwRasterThresholdPx > 0.0 &&
+            PC.MaxSwWorkItems > 0u)
+        {
+            const float4 NearFarHiZ = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_NEARFAR_HIZ_OFFSET, 16);
+            bool bCrossesNearPlane = false;
+            const float MaxDimPx = ComputeSphereScreenDimPx(
+                WorldSphere,
+                PC.FrameDataAddr + FRAME_VIEW_OFFSET,
+                PC.FrameDataAddr + FRAME_PROJ_OFFSET,
+                NearFarHiZ.x,
+                NearFarHiZ.z,
+                NearFarHiZ.w,
+                bCrossesNearPlane);
+            if (!bCrossesNearPlane && MaxDimPx > 0.0 && MaxDimPx < PC.SwRasterThresholdPx)
+            {
+                bWantSw = true;
+            }
+        }
     }
 
-    // 统一控制流下的 Wave 级原子统计 (Total == FrustumCulled + ConeCulled + HiZCulled + Emitted)
+    // 5. Wave 级聚合分配 SW 光栅化工作项槽位；若队列溢出则在同一线程组内自动安全回退至 HW 管线
+    const uint WaveWantSw   = WaveActiveCountBits(bWantSw);
+    const uint SwLanePrefix = WavePrefixCountBits(bWantSw);
+    uint SwWaveBase = 0u;
+
+    if (WaveWantSw > 0u)
+    {
+        if (WaveIsFirstLane())
+        {
+            gStorageBuffers[NonUniformResourceIndex(PC.SwCmdBufBindlessId)].InterlockedAdd(0u, WaveWantSw, SwWaveBase);
+        }
+        SwWaveBase = WaveReadLaneFirst(SwWaveBase);
+    }
+
+    const uint SwSlot = SwWaveBase + SwLanePrefix;
+    const bool bRouteSw = bWantSw && (SwSlot < PC.MaxSwWorkItems);
+    const bool bRouteHw = bVisible && !bRouteSw;
+
+    if (bRouteSw)
+    {
+        const uint64_t DstAddr = PC.SwWorkBufferAddr + uint64_t(SwSlot) * 16ULL;
+        vk::RawBufferStore<uint4>(DstAddr, uint4(InstanceId, MeshletId, LodLevel, PC.PassPhase), 16);
+    }
+
+    // 统一控制流下的 Wave 级原子统计 (Total == FrustumCulled + ConeCulled + HiZCulled + Emitted, Emitted == Hw + Sw)
     const uint WaveTotal   = WaveActiveCountBits(bActive);
     const uint WaveFrustum = WaveActiveCountBits(bFrustumCulled);
     const uint WaveCone    = WaveActiveCountBits(bConeCulled);
     const uint WaveHiZ     = WaveActiveCountBits(bHiZCulled);
     const uint WaveVis     = WaveActiveCountBits(bVisible);
-    const uint LanePrefix  = WavePrefixCountBits(bVisible);
+    const uint WaveHw      = WaveActiveCountBits(bRouteHw);
+    const uint WaveSw      = WaveActiveCountBits(bRouteSw);
+    const uint LanePrefix  = WavePrefixCountBits(bRouteHw);
 
     if (WaveIsFirstLane())
     {
@@ -383,16 +493,24 @@ void ASMain(
         {
             StatsBuf.InterlockedAdd(STATS_MESHLETS_EMITTED_OFFSET, WaveVis, PrevVal);
         }
+        if (WaveHw > 0u)
+        {
+            StatsBuf.InterlockedAdd(STATS_HW_MESHLETS_OFFSET, WaveHw, PrevVal);
+        }
+        if (WaveSw > 0u)
+        {
+            StatsBuf.InterlockedAdd(STATS_SW_MESHLETS_OFFSET, WaveSw, PrevVal);
+        }
     }
 
     uint WaveBase = 0u;
-    if (WaveVis > 0u && WaveIsFirstLane())
+    if (WaveHw > 0u && WaveIsFirstLane())
     {
-        InterlockedAdd(gVisibleCount, WaveVis, WaveBase);
+        InterlockedAdd(gVisibleCount, WaveHw, WaveBase);
     }
     WaveBase = WaveReadLaneFirst(WaveBase);
 
-    if (bVisible)
+    if (bRouteHw)
     {
         gPayload.MeshletIds[WaveBase + LanePrefix] = MeshletId;
     }

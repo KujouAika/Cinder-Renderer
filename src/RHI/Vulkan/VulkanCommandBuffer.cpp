@@ -172,6 +172,12 @@ namespace
                 bIsSource ? VK_ACCESS_2_NONE : (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT)
             };
 
+        case ERHIResourceState::ComputeAndFragmentResource:
+            return {
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | TaskStage,
+                bIsSource ? VK_ACCESS_2_NONE : (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT)
+            };
+
         case ERHIResourceState::UnorderedAccess:
             return {
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,

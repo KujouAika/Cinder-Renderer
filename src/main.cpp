@@ -96,9 +96,13 @@ namespace
                 {
                     Config.PipelineMode = ERenderPipelineMode::MeshShader;
                 }
+                else if (PipeValue == "hybrid")
+                {
+                    Config.PipelineMode = ERenderPipelineMode::Hybrid;
+                }
                 else
                 {
-                    throw std::runtime_error("错误：不支持的 --pipeline 参数值: " + PipeValue + "（仅支持 indirect | meshshader）");
+                    throw std::runtime_error("错误：不支持的 --pipeline 参数值: " + PipeValue + "（仅支持 indirect | meshshader | hybrid）");
                 }
             }
             else if (Arg == "--pipeline=indirect")
@@ -108,6 +112,18 @@ namespace
             else if (Arg == "--pipeline=meshshader")
             {
                 Config.PipelineMode = ERenderPipelineMode::MeshShader;
+            }
+            else if (Arg == "--pipeline=hybrid")
+            {
+                Config.PipelineMode = ERenderPipelineMode::Hybrid;
+            }
+            else if (Arg == "--sw-threshold" && i + 1 < InArgc)
+            {
+                Config.SwRasterThresholdPx = std::stof(InArgv[++i]);
+            }
+            else if (Arg.rfind("--sw-threshold=", 0) == 0)
+            {
+                Config.SwRasterThresholdPx = std::stof(Arg.substr(15));
             }
             else if (Arg == "--render-path" && i + 1 < InArgc)
             {
@@ -184,9 +200,13 @@ namespace
                 {
                     Config.VizMode = EDebugVizMode::Lod;
                 }
+                else if (VizValue == "hybrid")
+                {
+                    Config.VizMode = EDebugVizMode::Hybrid;
+                }
                 else
                 {
-                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades | lod）");
+                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades | lod | hybrid）");
                 }
             }
             else if (Arg == "--viz=shaded")
@@ -216,6 +236,10 @@ namespace
             else if (Arg == "--viz=lod")
             {
                 Config.VizMode = EDebugVizMode::Lod;
+            }
+            else if (Arg == "--viz=hybrid")
+            {
+                Config.VizMode = EDebugVizMode::Hybrid;
             }
             else if (Arg == "--freeze-cull")
             {

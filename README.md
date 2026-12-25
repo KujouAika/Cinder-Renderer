@@ -18,6 +18,8 @@ A modern **Vulkan 1.3+ GPU-Driven Renderer** written in C++20, built around **Bu
 | ![3-Cascade CSM Soft Shadows + Bindless PBR](docs/images/csm_pbr_closeup.jpg) | ![Meshlet Cluster Visualization](docs/images/meshlets_closeup.jpg) |
 | **64-Bit Visibility Buffer (`R32G32_UINT`)** | **GPU Error-Metric 4-Level Multi-LOD** |
 | ![64-Bit Visibility Buffer Triangle IDs](docs/images/visbuffer_ids_closeup.jpg) | ![GPU Screen-Space Error-Metric Multi-LOD](docs/images/gpu_multi_lod_overview.jpg) |
+| **Linear HDR + Hillaire 2020 Sky Atmosphere** | **Nanite-Style HW/SW Hybrid Rasterization** |
+| ![Linear HDR + Hillaire 2020 Sky Atmosphere Sunrise](docs/images/hdr_atmosphere_sunrise.jpg) | ![HW Mesh Shader vs 64-Bit Atomic SW Rasterizer](docs/images/hybrid_hw_sw_raster.jpg) |
 
 <details>
 <summary><b>Reverse-Z Hi-Z Depth Pyramid Visualization</b></summary>
@@ -98,8 +100,8 @@ flowchart LR
 - [x] **GPU Multi-LOD**: 4-level screen-space error-metric LOD selection across Indirect, Mesh Shader, and Shadow passes.
 - [x] **Profiling & Runtime Config**: Vendored Dear ImGui (`v1.91.9b`) Dynamic Rendering HUD with live feature toggling and RenderDoc In-App API (`F12`).
 - [x] **HDR & Sky Atmosphere**: 16-bit HDR pipeline, 10-bit (`A2B10G10R10`) HDR10 output (`VK_EXT_hdr_metadata`), ACES/AgX/Khronos Neutral tone mapping, Dual-Kawase Bloom, and LUT-based physically based **Sky Atmosphere** (Hillaire 2020) with tiled 32³ Aerial Perspective.
-- [ ] **Software Rasterizer**: Compute Shader 64-bit atomic rasterizer (`shaderBufferInt64Atomics`) for sub-pixel/micro triangles.
-- [ ] **Hybrid Pipeline**: Dynamic per-meshlet switching between Hardware Mesh Shaders and Compute Software Rasterization (Nanite-style).
+- [x] **Software Rasterizer**: Compute Shader 64-bit atomic rasterizer (`shaderBufferInt64Atomics`, 256× sub-pixel Top-Left fixed-point edge equations) for sub-pixel/micro triangles.
+- [x] **Hybrid Pipeline**: Dynamic per-meshlet switching between Hardware Mesh Shaders and Compute Software Rasterization (Nanite-style, `107.78 dB` PSNR, `--pipeline hybrid` / `--viz hybrid`).
 - [ ] **Asset Pipeline**: Custom binary `.cmesh` asset format (vertices, multi-LODs, meshlets, bounding cones, and local SDFs).
 - [ ] **SDF**: Per-mesh Signed Distance Field baking & Global 3-Clipmap SDF composition.
 - [ ] **SWRT**: Software Ray Tracing via SDF Sphere Tracing.

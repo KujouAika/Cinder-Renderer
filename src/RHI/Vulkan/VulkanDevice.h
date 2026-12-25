@@ -69,6 +69,8 @@ public:
     virtual ERHIDescriptorMode GetDescriptorMode() const override { return ActiveDescriptorMode; }
     virtual bool SupportsDescriptorBuffer() const override { return bSupportsDescriptorBuffer; }
     virtual bool SupportsMeshShader() const override { return bSupportsMeshShader; }
+    virtual bool SupportsBufferInt64Atomics() const override { return bSupportsBufferInt64Atomics; }
+    bool SupportsImageInt64Atomics() const { return bSupportsImageInt64Atomics; }
     virtual uint32_t RegisterBindlessSampler(FRHISampler* InSampler) override;
     virtual uint32_t RegisterBindlessTexture(FRHITextureView* InView) override;
     virtual void UpdateBindlessTexture(uint32_t InSlot, FRHITextureView* InView) override;
@@ -152,6 +154,8 @@ private:
     bool bSupportsDescriptorBuffer = false;
     VkPhysicalDeviceDescriptorBufferPropertiesEXT DescriptorBufferProps{};
     bool bSupportsMeshShader = false;
+    bool bSupportsBufferInt64Atomics = false;
+    bool bSupportsImageInt64Atomics = false;
 #ifdef VK_EXT_mesh_shader
     VkPhysicalDeviceMeshShaderPropertiesEXT MeshShaderProps{};
     PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXTFn = nullptr;

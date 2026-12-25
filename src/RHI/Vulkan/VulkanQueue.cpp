@@ -23,7 +23,7 @@ void FVulkanQueue::Submit(uint32_t InSubmitCount, const VkSubmitInfo2* InSubmits
     VkResult Result = vkQueueSubmit2(Handle, InSubmitCount, InSubmits, InFence);
     if (Result != VK_SUCCESS)
     {
-        throw std::runtime_error("错误：vkQueueSubmit2 提交命令失败！");
+        throw std::runtime_error("错误：vkQueueSubmit2 提交命令失败！(VkResult=" + std::to_string(static_cast<int>(Result)) + ")");
     }
 }
 

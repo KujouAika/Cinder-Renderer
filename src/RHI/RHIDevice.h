@@ -36,6 +36,7 @@ public:
     virtual ERHIDescriptorMode GetDescriptorMode() const = 0;
     virtual bool SupportsDescriptorBuffer() const = 0;
     virtual bool SupportsMeshShader() const = 0;
+    virtual bool SupportsBufferInt64Atomics() const = 0;
     virtual uint32_t RegisterBindlessSampler(FRHISampler* InSampler) = 0;
     virtual uint32_t RegisterBindlessTexture(FRHITextureView* InView) = 0;
     virtual void UpdateBindlessTexture(uint32_t InSlot, FRHITextureView* InView) = 0;

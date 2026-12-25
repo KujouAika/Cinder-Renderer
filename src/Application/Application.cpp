@@ -25,6 +25,7 @@ FApplication::FApplication(const FAppConfig& InConfig)
     , ActiveRenderPath(InConfig.RenderPath)
     , ActiveVizMode(InConfig.VizMode)
     , HiZDebugMipLevel(InConfig.HiZMipLevel)
+    , SwRasterThresholdPx(std::clamp(InConfig.SwRasterThresholdPx, 0.0f, 64.0f))
     , ActiveToneMapper(InConfig.ToneMapper)
     , ExposureEv(std::clamp(InConfig.ExposureEv, -6.0f, 6.0f))
     , SunElevationDeg(std::clamp(InConfig.SunElevationDeg, 1.0f, 88.0f))
@@ -99,20 +100,57 @@ void FApplication::Init()
 
     CreateOrResizeDepthTexture(Extent.Width, Extent.Height);
     CreateOrResizeVisBufferTexture(Extent.Width, Extent.Height);
+    CreateOrResizeSwVisBuffer(Extent.Width, Extent.Height);
     CreateOrResizeHdrColorTexture(Extent.Width, Extent.Height);
     CreateBindlessPbrPipeline();
     CreateMeshletPbrPipeline();
     CreateVisBufferPipelines();
+    CreateHybridRasterPipelines();
     CreateTwoPhaseCullPipelines();
     CreateHiZDebugPipeline();
     SkyAtmosphere.Init(*RHIDevice);
     PostProcess.Init(*RHIDevice, Extent.Width, Extent.Height, RHIDevice->GetSwapchain()->GetFormat());
     BuildScene();
 
+    const bool bHybridSupported =
+        (VisBufferWriteMeshletPipeline != nullptr) &&
+        (SwRasterClearPipeline != nullptr) &&
+        (SwRasterizePipeline != nullptr) &&
+        (HybridResolvePipeline != nullptr) &&
+        (SwVisBuffer != nullptr);
+
+    if (ActivePipelineMode == ERenderPipelineMode::Hybrid)
+    {
+        if (!bHybridSupported)
+        {
+            std::cerr << "警告：当前 GPU 不支持 VK_EXT_mesh_shader 或 shaderBufferInt64Atomics，自动回退至 "
+                      << (MeshletPbrPipeline ? "MeshShader" : "Indirect") << " 管线！" << std::endl;
+            ActivePipelineMode = MeshletPbrPipeline ? ERenderPipelineMode::MeshShader : ERenderPipelineMode::Indirect;
+        }
+        else if (ActiveRenderPath != ERenderPath::VisBuffer)
+        {
+            std::cout << "提示：已指定 --pipeline hybrid，自动启用 64-Bit Visibility Buffer 渲染路径！" << std::endl;
+            ActiveRenderPath = ERenderPath::VisBuffer;
+        }
+    }
+
     if (ActivePipelineMode == ERenderPipelineMode::MeshShader && !MeshletPbrPipeline)
     {
         std::cerr << "警告：当前 GPU 不支持 VK_EXT_mesh_shader，自动回退至 Indirect 管线！" << std::endl;
         ActivePipelineMode = ERenderPipelineMode::Indirect;
+    }
+
+    if (ActiveVizMode == EDebugVizMode::Hybrid)
+    {
+        if (bHybridSupported && ActivePipelineMode != ERenderPipelineMode::Hybrid)
+        {
+            std::cout << "提示：已指定 --viz hybrid，自动启用 Hybrid 混合光栅化管线与 VisBuffer 路径！" << std::endl;
+            ActivePipelineMode = ERenderPipelineMode::Hybrid;
+        }
+        if (ActiveRenderPath != ERenderPath::VisBuffer)
+        {
+            ActiveRenderPath = ERenderPath::VisBuffer;
+        }
     }
 
     if (ActiveVizMode == EDebugVizMode::VisBuffer && ActiveRenderPath != ERenderPath::VisBuffer)
@@ -219,6 +257,58 @@ void FApplication::CreateOrResizeVisBufferTexture(uint32_t InWidth, uint32_t InH
 
     std::cout << "64-Bit Visibility Buffer 创建成功: " << InWidth << "x" << InHeight
               << " (R32G32_UINT, BindlessSlot=" << VisBufferBindlessSlot << ")" << std::endl;
+}
+
+void FApplication::CreateOrResizeSwVisBuffer(uint32_t InWidth, uint32_t InHeight)
+{
+    if (InWidth == 0 || InHeight == 0 || !RHIDevice->SupportsBufferInt64Atomics())
+    {
+        return;
+    }
+
+    if (SwVisBuffer &&
+        SwVisBufferWidth == InWidth &&
+        SwVisBufferHeight == InHeight)
+    {
+        return;
+    }
+
+    if (SwVisBuffer)
+    {
+        RHIDevice->WaitUntilIdle();
+        SwVisBuffer.reset();
+    }
+
+    const uint64_t ByteSize =
+        static_cast<uint64_t>(InWidth) * static_cast<uint64_t>(InHeight) * sizeof(uint64_t);
+
+    FRHIBufferDesc SwDesc{};
+    SwDesc.Size = ByteSize;
+    SwDesc.Usage = ERHIBufferUsage::StorageBuffer |
+                   ERHIBufferUsage::ShaderDeviceAddress |
+                   ERHIBufferUsage::TransferDst;
+    SwDesc.MemoryUsage = ERHIMemoryUsage::GPUOnly;
+
+    SwVisBuffer = RHIDevice->CreateBuffer(SwDesc);
+    RHIDevice->SetResourceName(SwVisBuffer.get(), "SwVisBuffer64");
+    SwVisBufferState = ERHIResourceState::Undefined;
+    SwVisBufferWidth = InWidth;
+    SwVisBufferHeight = InHeight;
+
+    // 首次注册 Set 3 Bindless 槽位，后续动态 Resize 原地 Update（零槽位泄漏）
+    if (!bHasSwVisBufferBindlessSlot)
+    {
+        SwVisBufferBindlessSlot = RHIDevice->RegisterBindlessStorageBuffer(SwVisBuffer.get());
+        bHasSwVisBufferBindlessSlot = true;
+    }
+    else
+    {
+        RHIDevice->UpdateBindlessStorageBuffer(SwVisBufferBindlessSlot, SwVisBuffer.get());
+    }
+
+    std::cout << "64-Bit 原子软件光栅化缓冲 (SwVisBuffer) 创建成功: " << InWidth << "x" << InHeight
+              << " (" << (static_cast<double>(ByteSize) / (1024.0 * 1024.0)) << " MB, Set3Slot="
+              << SwVisBufferBindlessSlot << ")" << std::endl;
 }
 
 void FApplication::CreateOrResizeHdrColorTexture(uint32_t InWidth, uint32_t InHeight)
@@ -399,6 +489,58 @@ void FApplication::CreateVisBufferPipelines()
         Desc.DebugName = "VisBufferShadeFullscreenPipeline";
 
         VisBufferShadePipeline = RHIDevice->CreateGraphicsPipeline(Desc);
+    }
+}
+
+void FApplication::CreateHybridRasterPipelines()
+{
+    if (!RHIDevice->SupportsBufferInt64Atomics())
+    {
+        return;
+    }
+
+    // 1. SwVisBuffer 64-Bit 清零 Compute 管线
+    {
+        FRHIComputePipelineDesc Desc{};
+        Desc.ComputeShaderPath = "SwRasterClear.comp.spv";
+        Desc.EntryPoint = "CSClearSwVisBuffer";
+        Desc.PushConstantSize = sizeof(FSwRasterizePushConstants);
+        Desc.bUseBindlessLayout = true;
+        Desc.DebugName = "SwVisBufferClearComputePipeline";
+        SwRasterClearPipeline = RHIDevice->CreateComputePipeline(Desc);
+    }
+
+    // 2. Nanite 风格 64-Bit 原子计算软件光栅化器 Compute 管线
+    {
+        FRHIComputePipelineDesc Desc{};
+        Desc.ComputeShaderPath = "SwRasterize.comp.spv";
+        Desc.EntryPoint = "CSMain";
+        Desc.PushConstantSize = sizeof(FSwRasterizePushConstants);
+        Desc.bUseBindlessLayout = true;
+        Desc.DebugName = "SwRasterizeComputePipeline";
+        SwRasterizePipeline = RHIDevice->CreateComputePipeline(Desc);
+    }
+
+    // 3. SW->HW VisBuffer + Reverse-Z Depth 全屏硬件深度测试合并管线
+    {
+        FRHIGraphicsPipelineDesc Desc{};
+        Desc.VertexShaderPath = "HybridResolve.vert.spv";
+        Desc.VertexEntryPoint = "VSMain";
+        Desc.FragmentShaderPath = "HybridResolve.frag.spv";
+        Desc.FragmentEntryPoint = "PSMain";
+        Desc.ColorAttachmentFormats = { ERHIFormat::R32G32_UINT };
+        Desc.DepthAttachmentFormat = ERHIFormat::D32_SFLOAT;
+        Desc.CullMode = ERHICullMode::None;
+        Desc.FrontFace = ERHIFrontFace::CounterClockwise;
+        Desc.bDepthTest = true;
+        Desc.bDepthWrite = true;
+        Desc.DepthCompareOp = ERHICompareOp::GreaterOrEqual;
+        Desc.bBlendEnable = false;
+        Desc.bUseBindlessLayout = true;
+        Desc.PushConstantSize = sizeof(FHybridResolvePushConstants);
+        Desc.PushConstantStages = ERHIShaderStage::All;
+        Desc.DebugName = "HybridSwToHwResolvePipeline";
+        HybridResolvePipeline = RHIDevice->CreateGraphicsPipeline(Desc);
     }
 }
 
@@ -750,10 +892,21 @@ void FApplication::BuildScene()
         RHIDevice->SetResourceName(FrameDataBuffers[i].GetBuffer(), FrameBufName.c_str());
     }
 
+    const char* PipelineModeName = "Indirect (Mesh-Batched)";
+    if (ActivePipelineMode == ERenderPipelineMode::Hybrid)
+    {
+        PipelineModeName = "Hybrid (HW MeshShader + 64-Bit Atomic SW Compute)";
+    }
+    else if (ActivePipelineMode == ERenderPipelineMode::MeshShader)
+    {
+        PipelineModeName = "MeshShader (VK_EXT_mesh_shader)";
+    }
+
     std::cout << "GPU-Driven 高密度场景初始化完成: 实例数=" << GpuScene.GetInstanceCount()
               << ", 材质数=" << MaterialManager.GetMaterialCount()
-              << ", 渲染管线=" << (ActivePipelineMode == ERenderPipelineMode::MeshShader ? "MeshShader (VK_EXT_mesh_shader)" : "Indirect (Mesh-Batched)")
+              << ", 渲染管线=" << PipelineModeName
               << ", 渲染路径=" << (ActiveRenderPath == ERenderPath::VisBuffer ? "VisBuffer (64-Bit Deferred Material)" : "Forward (Bindless PBR)")
+              << ", SW 阈值=" << SwRasterThresholdPx << " px"
               << ", 视锥剔除=" << (Config.bDisableFrustumCull ? "关闭" : "开启")
               << ", Two-Phase Hi-Z 遮挡剔除=" << (Config.bDisableOcclusionCull ? "关闭" : "开启")
               << ", 背面圆锥剔除=" << (Config.bDisableConeCull ? "关闭" : "开启")
@@ -897,6 +1050,19 @@ void FApplication::UpdateCameraInput(float InDeltaTime)
     }
     bPrevKey7Down = bKey7Down;
 
+    const bool bKey8Down = AppWindow->IsKeyDown(SDL_SCANCODE_8);
+    if (bKey8Down && !bPrevKey8Down)
+    {
+        ActiveVizMode = EDebugVizMode::Hybrid;
+        if (SwRasterizePipeline && HybridResolvePipeline && VisBufferWriteMeshletPipeline)
+        {
+            ActivePipelineMode = ERenderPipelineMode::Hybrid;
+            ActiveRenderPath = ERenderPath::VisBuffer;
+        }
+        std::cout << "可视化模式已切换: Hybrid HW/SW (亮青=HW MeshShader / 鲜洋红=SW 软光栅)" << std::endl;
+    }
+    bPrevKey8Down = bKey8Down;
+
     // 交互式 L 键实时切换 3-Cascade CSM 动态阴影
     const bool bKeyLDown = AppWindow->IsKeyDown(SDL_SCANCODE_L);
     if (bKeyLDown && !bPrevKeyLDown)
@@ -915,19 +1081,23 @@ void FApplication::UpdateCameraInput(float InDeltaTime)
             ActiveRenderPath = ERenderPath::VisBuffer;
             std::cout << "渲染路径已实时切换: VisBuffer (64-Bit Visibility Buffer + SampleGrad 延迟材质重建)" << std::endl;
         }
-        else
+        else if (ActivePipelineMode != ERenderPipelineMode::Hybrid)
         {
             ActiveRenderPath = ERenderPath::Forward;
-            if (ActiveVizMode == EDebugVizMode::VisBuffer)
+            if (ActiveVizMode == EDebugVizMode::VisBuffer || ActiveVizMode == EDebugVizMode::Hybrid)
             {
                 ActiveVizMode = EDebugVizMode::Shaded;
             }
             std::cout << "渲染路径已实时切换: Forward (Bindless PBR 前向渲染)" << std::endl;
         }
+        else
+        {
+            std::cout << "提示：Hybrid 混合光栅化管线强依赖 64-Bit VisBuffer 路径" << std::endl;
+        }
     }
     bPrevKeyVDown = bKeyVDown;
 
-    // 交互式 M 键实时切换 Indirect vs Hardware Mesh Shader 渲染管线
+    // 交互式 M 键实时循环切换 Indirect -> Hardware Mesh Shader -> Hybrid (HW+SW)
     const bool bKeyMDown = AppWindow->IsKeyDown(SDL_SCANCODE_M);
     if (bKeyMDown && !bPrevKeyMDown)
     {
@@ -941,6 +1111,20 @@ void FApplication::UpdateCameraInput(float InDeltaTime)
             else
             {
                 std::cout << "提示：当前设备不支持 VK_EXT_mesh_shader，无法切换至 Mesh Shader 管线" << std::endl;
+            }
+        }
+        else if (ActivePipelineMode == ERenderPipelineMode::MeshShader)
+        {
+            if (SwRasterizePipeline && HybridResolvePipeline && VisBufferWriteMeshletPipeline && SwVisBuffer)
+            {
+                ActivePipelineMode = ERenderPipelineMode::Hybrid;
+                ActiveRenderPath = ERenderPath::VisBuffer;
+                std::cout << "渲染管线已实时切换: Hybrid (HW MeshShader + 64-Bit Atomic SW Compute)" << std::endl;
+            }
+            else
+            {
+                ActivePipelineMode = ERenderPipelineMode::Indirect;
+                std::cout << "渲染管线已实时切换: Indirect (GPU-Driven Mesh-Batched)" << std::endl;
             }
         }
         else
@@ -995,6 +1179,9 @@ void FApplication::ReleaseSceneResources()
     HiZDebugPipeline.reset();
     PostProcess.Release();
     SkyAtmosphere.Release();
+    HybridResolvePipeline.reset();
+    SwRasterizePipeline.reset();
+    SwRasterClearPipeline.reset();
     VisBufferShadePipeline.reset();
     VisBufferWriteMeshletPipeline.reset();
     VisBufferWriteIndirectPipeline.reset();
@@ -1011,6 +1198,11 @@ void FApplication::ReleaseSceneResources()
     HdrColorTexture.reset();
     HdrColorTextureState = ERHIResourceState::Undefined;
     bHasHdrColorBindlessSlots = false;
+    SwVisBuffer.reset();
+    SwVisBufferState = ERHIResourceState::Undefined;
+    bHasSwVisBufferBindlessSlot = false;
+    SwVisBufferWidth = 0;
+    SwVisBufferHeight = 0;
     VisBufferTexture.reset();
     VisBufferTextureState = ERHIResourceState::Undefined;
     bHasVisBufferBindlessSlot = false;
@@ -1104,6 +1296,7 @@ int FApplication::Run()
             const FRHIExtent2D NewExtent = RHIDevice->GetSwapchain()->GetExtent();
             CreateOrResizeDepthTexture(NewExtent.Width, NewExtent.Height);
             CreateOrResizeVisBufferTexture(NewExtent.Width, NewExtent.Height);
+            CreateOrResizeSwVisBuffer(NewExtent.Width, NewExtent.Height);
             CreateOrResizeHdrColorTexture(NewExtent.Width, NewExtent.Height);
             PostProcess.Resize(*RHIDevice, NewExtent.Width, NewExtent.Height);
             DebugHud.OnSwapchainResized(RHIDevice->GetSwapchain()->GetImageCount());
@@ -1132,6 +1325,7 @@ int FApplication::Run()
                     const FRHIExtent2D ActualExtent = RHIDevice->GetSwapchain()->GetExtent();
                     CreateOrResizeDepthTexture(ActualExtent.Width, ActualExtent.Height);
                     CreateOrResizeVisBufferTexture(ActualExtent.Width, ActualExtent.Height);
+                    CreateOrResizeSwVisBuffer(ActualExtent.Width, ActualExtent.Height);
                     CreateOrResizeHdrColorTexture(ActualExtent.Width, ActualExtent.Height);
                     PostProcess.Resize(*RHIDevice, ActualExtent.Width, ActualExtent.Height);
                     DebugHud.OnSwapchainResized(RHIDevice->GetSwapchain()->GetImageCount());
@@ -1220,6 +1414,11 @@ int FApplication::Run()
             {
                 CreateOrResizeVisBufferTexture(Extent.Width, Extent.Height);
             }
+            if (RHIDevice->SupportsBufferInt64Atomics() &&
+                (!SwVisBuffer || SwVisBufferWidth != Extent.Width || SwVisBufferHeight != Extent.Height))
+            {
+                CreateOrResizeSwVisBuffer(Extent.Width, Extent.Height);
+            }
             if (!HdrColorTexture ||
                 HdrColorTexture->GetDesc().Width != Extent.Width ||
                 HdrColorTexture->GetDesc().Height != Extent.Height)
@@ -1252,6 +1451,7 @@ int FApplication::Run()
                 HudState.Height = Extent.Height;
                 HudState.DescriptorMode = RHIDevice->GetDescriptorMode();
                 HudState.bSupportsMeshShader = RHIDevice->SupportsMeshShader();
+                HudState.bSupportsBufferInt64Atomics = RHIDevice->SupportsBufferInt64Atomics();
                 HudState.bRenderDocAttached = RenderDoc.IsAttached();
 
                 HudState.CpuFrameTimeMs = SmoothedCpuFrameMs;
@@ -1269,6 +1469,7 @@ int FApplication::Run()
                 HudState.RenderPath = static_cast<int>(ActiveRenderPath);
                 HudState.VizMode = static_cast<int>(ActiveVizMode);
                 HudState.HiZDebugMip = static_cast<int>(std::min(HiZDebugMipLevel, MaxHiZMip));
+                HudState.SwRasterThresholdPx = SwRasterThresholdPx;
                 HudState.bShadowsEnabled = bShadowsEnabled;
                 HudState.bFrustumCullEnabled = bFrustumCullEnabled;
                 HudState.bOcclusionCullEnabled = bOcclusionCullEnabled;
@@ -1290,8 +1491,19 @@ int FApplication::Run()
                 DebugHud.BeginFrame(HudState);
 
                 // 回写交互式 HUD 控制更改
+                const bool bHybridReady =
+                    (VisBufferWriteMeshletPipeline != nullptr) &&
+                    (SwRasterClearPipeline != nullptr) &&
+                    (SwRasterizePipeline != nullptr) &&
+                    (HybridResolvePipeline != nullptr) &&
+                    (SwVisBuffer != nullptr);
                 const auto RequestedPipeline = static_cast<ERenderPipelineMode>(HudState.PipelineMode);
-                if (RequestedPipeline == ERenderPipelineMode::MeshShader && MeshletPbrPipeline != nullptr)
+                if (RequestedPipeline == ERenderPipelineMode::Hybrid && bHybridReady)
+                {
+                    ActivePipelineMode = ERenderPipelineMode::Hybrid;
+                    ActiveRenderPath = ERenderPath::VisBuffer;
+                }
+                else if (RequestedPipeline == ERenderPipelineMode::MeshShader && MeshletPbrPipeline != nullptr)
                 {
                     ActivePipelineMode = ERenderPipelineMode::MeshShader;
                 }
@@ -1300,12 +1512,21 @@ int FApplication::Run()
                     ActivePipelineMode = ERenderPipelineMode::Indirect;
                 }
 
+                SwRasterThresholdPx = std::clamp(HudState.SwRasterThresholdPx, 0.0f, 64.0f);
+
                 const auto RequestedRenderPath = static_cast<ERenderPath>(HudState.RenderPath);
                 const auto RequestedVizMode = static_cast<EDebugVizMode>(HudState.VizMode);
                 if (RequestedVizMode != ActiveVizMode)
                 {
                     ActiveVizMode = RequestedVizMode;
-                    if (ActiveVizMode == EDebugVizMode::Meshlets && MeshletPbrPipeline != nullptr)
+                    if (ActiveVizMode == EDebugVizMode::Hybrid && bHybridReady)
+                    {
+                        ActivePipelineMode = ERenderPipelineMode::Hybrid;
+                        ActiveRenderPath = ERenderPath::VisBuffer;
+                    }
+                    else if (ActiveVizMode == EDebugVizMode::Meshlets &&
+                             ActivePipelineMode == ERenderPipelineMode::Indirect &&
+                             MeshletPbrPipeline != nullptr)
                     {
                         ActivePipelineMode = ERenderPipelineMode::MeshShader;
                     }
@@ -1314,10 +1535,11 @@ int FApplication::Run()
                         ActiveRenderPath = ERenderPath::VisBuffer;
                     }
                 }
-                else if (RequestedRenderPath != ActiveRenderPath)
+                else if (RequestedRenderPath != ActiveRenderPath && ActivePipelineMode != ERenderPipelineMode::Hybrid)
                 {
                     ActiveRenderPath = RequestedRenderPath;
-                    if (ActiveRenderPath == ERenderPath::Forward && ActiveVizMode == EDebugVizMode::VisBuffer)
+                    if (ActiveRenderPath == ERenderPath::Forward &&
+                        (ActiveVizMode == EDebugVizMode::VisBuffer || ActiveVizMode == EDebugVizMode::Hybrid))
                     {
                         ActiveVizMode = EDebugVizMode::Shaded;
                     }
@@ -1514,21 +1736,36 @@ int FApplication::Run()
             FRHIBuffer* Phase2TaskWorkBuf = GpuScene.GetPhase2TaskWorkBuffer(FrameSlot);
             FRHIBuffer* Phase1TaskCmdBuf = GpuScene.GetPhase1TaskCmdBuffer(FrameSlot);
             FRHIBuffer* Phase2TaskCmdBuf = GpuScene.GetPhase2TaskCmdBuffer(FrameSlot);
+            FRHIBuffer* Phase1SwWorkBuf = GpuScene.GetPhase1SwWorkBuffer(FrameSlot);
+            FRHIBuffer* Phase2SwWorkBuf = GpuScene.GetPhase2SwWorkBuffer(FrameSlot);
+            FRHIBuffer* Phase1SwCmdBuf = GpuScene.GetPhase1SwCmdBuffer(FrameSlot);
+            FRHIBuffer* Phase2SwCmdBuf = GpuScene.GetPhase2SwCmdBuffer(FrameSlot);
             FRHIBuffer* PostHiZDispatchBuf = GpuScene.GetPostHiZDispatchBuffer(FrameSlot);
             FRHIBuffer* Phase1VisibleBuf = GpuScene.GetPhase1VisibleIdBuffer(FrameSlot);
             FRHIBuffer* Phase2VisibleBuf = GpuScene.GetPhase2VisibleIdBuffer(FrameSlot);
             FRHIBuffer* VisibilityStateBuf = GpuScene.GetVisibilityStateBuffer(FrameSlot);
             FRHIBuffer* CullStatsBuf = GpuScene.GetCullStatsBuffer(FrameSlot);
             FRHIBuffer* CullStatsReadbackBuf = GpuScene.GetCullStatsReadbackBuffer(FrameSlot);
+            ERHIResourceState CullStatsState = ERHIResourceState::UnorderedAccess;
 
-            const bool bUseMeshShader =
-                (ActivePipelineMode == ERenderPipelineMode::MeshShader) &&
-                (MeshletPbrPipeline != nullptr);
-            const bool bUseVisBuffer =
-                (ActiveRenderPath == ERenderPath::VisBuffer) &&
+            const bool bUseHybrid =
+                (ActivePipelineMode == ERenderPipelineMode::Hybrid) &&
+                (VisBufferWriteMeshletPipeline != nullptr) &&
+                (SwRasterClearPipeline != nullptr) &&
+                (SwRasterizePipeline != nullptr) &&
+                (HybridResolvePipeline != nullptr) &&
+                (SwVisBuffer != nullptr) &&
                 (VisBufferTexture != nullptr) &&
-                (VisBufferShadePipeline != nullptr) &&
-                (bUseMeshShader ? (VisBufferWriteMeshletPipeline != nullptr) : (VisBufferWriteIndirectPipeline != nullptr));
+                (VisBufferShadePipeline != nullptr);
+            const bool bUseMeshShader =
+                bUseHybrid ||
+                ((ActivePipelineMode == ERenderPipelineMode::MeshShader) && (MeshletPbrPipeline != nullptr));
+            const bool bUseVisBuffer =
+                bUseHybrid ||
+                ((ActiveRenderPath == ERenderPath::VisBuffer) &&
+                 (VisBufferTexture != nullptr) &&
+                 (VisBufferShadePipeline != nullptr) &&
+                 (bUseMeshShader ? (VisBufferWriteMeshletPipeline != nullptr) : (VisBufferWriteIndirectPipeline != nullptr)));
 
             const uint32_t DispatchGroupCountX = (InstanceCount + 63U) / 64U;
             const uint32_t MeshGroupCountX = (std::max(MeshCount, 1U) + 63U) / 64U;
@@ -1591,6 +1828,12 @@ int FApplication::Run()
             PreparePC.Phase2TaskCmdAddr = (bUseMeshShader && bOcclusionEnabled)
                 ? GpuScene.GetPhase2TaskCmdBufferPtr(FrameSlot)
                 : TGpuPtr<FDrawMeshTasksIndirectCommand>{};
+            PreparePC.Phase1SwCmdAddr = bUseHybrid
+                ? GpuScene.GetPhase1SwCmdBufferPtr(FrameSlot)
+                : TGpuPtr<FDispatchIndirectCommand>{};
+            PreparePC.Phase2SwCmdAddr = (bUseHybrid && bOcclusionEnabled)
+                ? GpuScene.GetPhase2SwCmdBufferPtr(FrameSlot)
+                : TGpuPtr<FDispatchIndirectCommand>{};
             PreparePC.StatsBufferBindlessId = GpuScene.GetCullStatsBindlessId(FrameSlot);
             PreparePC.MeshCount = bUseMeshShader ? 0U : MeshCount;
             PreparePC.InstanceCount = InstanceCount;
@@ -1600,21 +1843,24 @@ int FApplication::Run()
 
             if (bUseMeshShader)
             {
+                std::vector<FRHIBufferBarrier> PrepareBarriers =
+                {
+                    { CullStatsBuf,     ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
+                    { Phase1TaskCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess }
+                };
                 if (bOcclusionEnabled)
                 {
-                    CmdList->BufferBarrier({
-                        { CullStatsBuf,     ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
-                        { Phase1TaskCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
-                        { Phase2TaskCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess }
-                    });
+                    PrepareBarriers.push_back({ Phase2TaskCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess });
                 }
-                else
+                if (bUseHybrid)
                 {
-                    CmdList->BufferBarrier({
-                        { CullStatsBuf,     ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess },
-                        { Phase1TaskCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess }
-                    });
+                    PrepareBarriers.push_back({ Phase1SwCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::TaskShaderUnorderedAccess });
+                    if (bOcclusionEnabled)
+                    {
+                        PrepareBarriers.push_back({ Phase2SwCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::TaskShaderUnorderedAccess });
+                    }
                 }
+                CmdList->BufferBarrier(PrepareBarriers);
             }
             else if (bOcclusionEnabled)
             {
@@ -1631,6 +1877,7 @@ int FApplication::Run()
                     { Phase1MeshCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess }
                 });
             }
+            CullStatsState = ERHIResourceState::UnorderedAccess;
 
             // 1b. Phase 1 Cull: 当前帧视锥剔除 + 上一帧 Hi-Z 重投影 + 合批或 Task Work 发射
             CmdList->BindPipeline(CullPhase1Pipeline.get());
@@ -1674,6 +1921,7 @@ int FApplication::Run()
                         { CullStatsBuf,      ERHIResourceState::UnorderedAccess, ERHIResourceState::TaskShaderUnorderedAccess }
                     });
                 }
+                CullStatsState = ERHIResourceState::TaskShaderUnorderedAccess;
             }
             else
             {
@@ -1714,6 +1962,7 @@ int FApplication::Run()
                         { Phase1CompactCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
                         { CullStatsBuf,        ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument }
                     });
+                    CullStatsState = ERHIResourceState::IndirectArgument;
                 }
                 else
                 {
@@ -1721,11 +1970,121 @@ int FApplication::Run()
                         { Phase1CompactCmdBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument },
                         { CullStatsBuf,        ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectAndTransferSrc }
                     });
+                    CullStatsState = ERHIResourceState::IndirectAndTransferSrc;
                 }
             }
 
             CmdList->EndDebugLabel();
             CmdList->EndGpuTimestamp("Phase1Cull");
+
+            // Stage 14 辅助闭包：执行当前 Phase 的 64-Bit 原子 SW 计算光栅化与 SW->HW VisBuffer+Depth 合并 Pass
+            auto RecordSwRasterAndResolve = [&](
+                uint32_t InPassPhase,
+                FRHIBuffer* InSwWorkBuf,
+                TGpuPtr<FSwRasterWorkItem> InSwWorkPtr,
+                FRHIBuffer* InSwCmdBuf)
+            {
+                const uint32_t TotalPixels = Extent.Width * Extent.Height;
+
+                // A. SwVisBuffer 清零 + 64-Bit 原子软件光栅化 Compute Pass
+                CmdList->BeginGpuTimestamp("SwRasterize");
+                CmdList->BeginDebugLabel(InPassPhase == 1U ? "Phase1SwRasterizePass" : "Phase2SwRasterizePass");
+
+                CmdList->BufferBarrier({
+                    { InSwCmdBuf,        ERHIResourceState::TaskShaderUnorderedAccess, ERHIResourceState::IndirectArgument },
+                    { InSwWorkBuf,       ERHIResourceState::TaskShaderUnorderedAccess, ERHIResourceState::ComputeAndFragmentResource },
+                    { CullStatsBuf,      CullStatsState,                               ERHIResourceState::UnorderedAccess },
+                    { SwVisBuffer.get(), SwVisBufferState,                             ERHIResourceState::UnorderedAccess }
+                });
+                CullStatsState = ERHIResourceState::UnorderedAccess;
+                SwVisBufferState = ERHIResourceState::UnorderedAccess;
+
+                FSwRasterizePushConstants SwPC{};
+                SwPC.VertexBufferAddr = GeometryPool.GetVertexBufferPtr();
+                SwPC.FrameDataAddr = FrameDataBuffers[FrameSlot].GetGpuPtr();
+                SwPC.InstanceBufferAddr = GpuScene.GetInstanceBufferPtr();
+                SwPC.MeshletBufferAddr = GeometryPool.GetMeshletBufferPtr();
+                SwPC.MeshletVertexBufferAddr = GeometryPool.GetMeshletVertexBufferPtr();
+                SwPC.MeshletTriangleBufferAddr = GeometryPool.GetMeshletTriangleBufferPtr();
+                SwPC.SwWorkBufferAddr = InSwWorkPtr;
+                SwPC.SwVisBufBindlessId = SwVisBufferBindlessSlot;
+                SwPC.StatsBufferBindlessId = GpuScene.GetCullStatsBindlessId(FrameSlot);
+                SwPC.ScreenWidth = Extent.Width;
+                SwPC.ScreenHeight = Extent.Height;
+                SwPC.MaxSwWorkItems = GpuScene.GetMaxSwWorkItems();
+
+                CmdList->BindPipeline(SwRasterClearPipeline.get());
+                CmdList->BindBindlessResources(SwRasterClearPipeline.get());
+                CmdList->PushConstants(0, sizeof(FSwRasterizePushConstants), &SwPC);
+                CmdList->Dispatch((TotalPixels + 255U) / 256U, 1U, 1U);
+
+                CmdList->BufferBarrier({
+                    { SwVisBuffer.get(), ERHIResourceState::UnorderedAccess, ERHIResourceState::UnorderedAccess }
+                });
+
+                CmdList->BindPipeline(SwRasterizePipeline.get());
+                CmdList->BindBindlessResources(SwRasterizePipeline.get());
+                CmdList->PushConstants(0, sizeof(FSwRasterizePushConstants), &SwPC);
+                CmdList->DispatchIndirect(InSwCmdBuf, 0);
+
+                CmdList->EndDebugLabel();
+                CmdList->EndGpuTimestamp("SwRasterize");
+
+                // B. SW -> HW VisBuffer + Reverse-Z Depth 硬件深度测试合并 Pass
+                CmdList->BeginGpuTimestamp("HybridResolve");
+                CmdList->BeginDebugLabel(InPassPhase == 1U ? "Phase1HybridResolvePass" : "Phase2HybridResolvePass");
+
+                CmdList->BufferBarrier({
+                    { SwVisBuffer.get(), ERHIResourceState::UnorderedAccess, ERHIResourceState::ShaderResource }
+                });
+                SwVisBufferState = ERHIResourceState::ShaderResource;
+
+                CmdList->ResourceBarrier({
+                    { VisBufferTexture.get(), VisBufferTextureState, ERHIResourceState::ColorAttachment },
+                    { DepthTexture.get(),     DepthTextureState,     ERHIResourceState::DepthStencilWrite }
+                });
+                VisBufferTextureState = ERHIResourceState::ColorAttachment;
+                DepthTextureState = ERHIResourceState::DepthStencilWrite;
+
+                FRHIColorAttachment ResolveColorAtt{};
+                ResolveColorAtt.TextureView = VisBufferTexture->GetDefaultView();
+                ResolveColorAtt.LoadOp = ERHILoadOp::Load;
+                ResolveColorAtt.StoreOp = ERHIStoreOp::Store;
+
+                FRHIDepthAttachment ResolveDepthAtt{};
+                ResolveDepthAtt.TextureView = DepthTexture->GetDefaultView();
+                ResolveDepthAtt.LoadOp = ERHILoadOp::Load;
+                ResolveDepthAtt.StoreOp = ERHIStoreOp::Store;
+                ResolveDepthAtt.bReadOnly = false;
+
+                FRHIRenderingInfo ResolveInfo{};
+                ResolveInfo.RenderArea = { 0, 0, Extent.Width, Extent.Height };
+                ResolveInfo.LayerCount = 1;
+                ResolveInfo.ColorAttachments = &ResolveColorAtt;
+                ResolveInfo.ColorAttachmentCount = 1;
+                ResolveInfo.DepthAttachment = &ResolveDepthAtt;
+
+                CmdList->BeginRendering(ResolveInfo);
+                CmdList->SetViewport(Viewport);
+                CmdList->SetScissor(Scissor);
+
+                CmdList->BindPipeline(HybridResolvePipeline.get());
+                CmdList->BindBindlessResources(HybridResolvePipeline.get());
+
+                FHybridResolvePushConstants ResolvePC{};
+                ResolvePC.SwWorkBufferAddr = InSwWorkPtr;
+                ResolvePC.SwVisBufBindlessId = SwVisBufferBindlessSlot;
+                ResolvePC.ScreenWidth = Extent.Width;
+                ResolvePC.ScreenHeight = Extent.Height;
+                ResolvePC.MaxSwWorkItems = GpuScene.GetMaxSwWorkItems();
+
+                CmdList->PushConstants(0, sizeof(FHybridResolvePushConstants), &ResolvePC);
+                CmdList->Draw(3U, 1U, 0U, 0U);
+
+                CmdList->EndRendering();
+                CmdList->EndDebugLabel();
+                CmdList->EndGpuTimestamp("HybridResolve");
+            };
 
             // =================================================================
             // 3. Phase 1 Draw: 清屏并绘制全部遮挡体与上一帧可见实例
@@ -1831,6 +2190,11 @@ int FApplication::Run()
                     MeshPC.PassPhase = 1U;
                     MeshPC.VizMode = static_cast<uint32_t>(ActiveVizMode);
                     MeshPC.MeshletCullFlags = Phase1MeshletCullFlags;
+                    MeshPC.SwWorkBufferAddr = GpuScene.GetPhase1SwWorkBufferPtr(FrameSlot);
+                    MeshPC.SwCmdBufBindlessId = GpuScene.GetPhase1SwCmdBindlessId(FrameSlot);
+                    MeshPC.SwRasterThresholdPx = SwRasterThresholdPx;
+                    MeshPC.MaxSwWorkItems = GpuScene.GetMaxSwWorkItems();
+                    MeshPC.bEnableHybridRouting = bUseHybrid ? 1U : 0U;
 
                     CmdList->PushConstants(0, sizeof(FMeshletPbrPushConstants), &MeshPC);
                     CmdList->DrawMeshTasksIndirect(
@@ -1872,6 +2236,16 @@ int FApplication::Run()
             }
             CmdList->EndGpuTimestamp("Phase1Draw");
 
+            // 3b. Hybrid 模式下执行 Phase 1 64-Bit 原子 SW 计算光栅化并合并至 VisBuffer + Depth (供 MidFrameHiZ 使用)
+            if (bUseHybrid)
+            {
+                RecordSwRasterAndResolve(
+                    1U,
+                    Phase1SwWorkBuf,
+                    GpuScene.GetPhase1SwWorkBufferPtr(FrameSlot),
+                    Phase1SwCmdBuf);
+            }
+
             // =================================================================
             // 4. 若开启 Two-Phase Hi-Z 遮挡剔除：融合 LDS Mid-HiZ -> Phase 2 补测/合批 -> 补绘 -> 间接 Post-HiZ
             // =================================================================
@@ -1897,12 +2271,9 @@ int FApplication::Run()
                 CmdList->BeginDebugLabel("TwoPhaseCullPhase2Pass");
 
                 CmdList->BufferBarrier({
-                    {
-                        CullStatsBuf,
-                        bUseMeshShader ? ERHIResourceState::TaskShaderUnorderedAccess : ERHIResourceState::IndirectArgument,
-                        ERHIResourceState::UnorderedAccess
-                    }
+                    { CullStatsBuf, CullStatsState, ERHIResourceState::UnorderedAccess }
                 });
+                CullStatsState = ERHIResourceState::UnorderedAccess;
 
                 CmdList->BindPipeline(CullPhase2Pipeline.get());
                 CmdList->BindBindlessResources(CullPhase2Pipeline.get());
@@ -1968,6 +2339,7 @@ int FApplication::Run()
                         { CullStatsBuf,       ERHIResourceState::UnorderedAccess, ERHIResourceState::TaskShaderUnorderedAccess },
                         { PostHiZDispatchBuf, ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument }
                     });
+                    CullStatsState = ERHIResourceState::TaskShaderUnorderedAccess;
                 }
                 else
                 {
@@ -1976,6 +2348,7 @@ int FApplication::Run()
                         { CullStatsBuf,        ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectAndTransferSrc },
                         { PostHiZDispatchBuf,  ERHIResourceState::UnorderedAccess, ERHIResourceState::IndirectArgument }
                     });
+                    CullStatsState = ERHIResourceState::IndirectAndTransferSrc;
                 }
 
                 CmdList->EndDebugLabel();
@@ -2054,6 +2427,11 @@ int FApplication::Run()
                         MeshPC.PassPhase = 2U;
                         MeshPC.VizMode = static_cast<uint32_t>(ActiveVizMode);
                         MeshPC.MeshletCullFlags = Phase2MeshletCullFlags;
+                        MeshPC.SwWorkBufferAddr = GpuScene.GetPhase2SwWorkBufferPtr(FrameSlot);
+                        MeshPC.SwCmdBufBindlessId = GpuScene.GetPhase2SwCmdBindlessId(FrameSlot);
+                        MeshPC.SwRasterThresholdPx = SwRasterThresholdPx;
+                        MeshPC.MaxSwWorkItems = GpuScene.GetMaxSwWorkItems();
+                        MeshPC.bEnableHybridRouting = bUseHybrid ? 1U : 0U;
 
                         CmdList->PushConstants(0, sizeof(FMeshletPbrPushConstants), &MeshPC);
                         CmdList->DrawMeshTasksIndirect(
@@ -2095,6 +2473,16 @@ int FApplication::Run()
                     CmdList->EndDebugLabel();
                 }
                 CmdList->EndGpuTimestamp("Phase2Draw");
+
+                // 4c-2. Hybrid 模式下执行 Phase 2 64-Bit 原子 SW 计算光栅化并合并至 VisBuffer + Depth (供 PostFrameHiZ 使用)
+                if (bUseHybrid)
+                {
+                    RecordSwRasterAndResolve(
+                        2U,
+                        Phase2SwWorkBuf,
+                        GpuScene.GetPhase2SwWorkBufferPtr(FrameSlot),
+                        Phase2SwCmdBuf);
+                }
 
                 // 4d. 帧末条件间接 Hi-Z 构建（Phase2Drawn == 0 时 GPU 自主启动 0 工作组并保留 MidFrameHiZ）
                 CmdList->BeginGpuTimestamp("PostFrameHiZ");
@@ -2273,11 +2661,13 @@ int FApplication::Run()
             }
 
             // 8. 将本帧剔除统计拷贝至 CPU 可读回读缓冲
-            if (bUseMeshShader)
+            if (CullStatsState != ERHIResourceState::IndirectAndTransferSrc &&
+                CullStatsState != ERHIResourceState::TransferSrc)
             {
                 CmdList->BufferBarrier({
-                    { CullStatsBuf, ERHIResourceState::TaskShaderUnorderedAccess, ERHIResourceState::TransferSrc }
+                    { CullStatsBuf, CullStatsState, ERHIResourceState::TransferSrc }
                 });
+                CullStatsState = ERHIResourceState::TransferSrc;
             }
             CmdList->CopyBuffer(CullStatsBuf, CullStatsReadbackBuf, 0, 0, sizeof(FGpuCullStats));
             CmdList->EndGpuTimestamp("FrameTotal");
@@ -2394,7 +2784,9 @@ int FApplication::Run()
               << ", LOD3=" << FinalStats.LodDrawnCounts[3]
               << std::endl;
 
-    if (ActivePipelineMode == ERenderPipelineMode::MeshShader || FinalStats.MeshletsTotal > 0U)
+    if (ActivePipelineMode == ERenderPipelineMode::MeshShader ||
+        ActivePipelineMode == ERenderPipelineMode::Hybrid ||
+        FinalStats.MeshletsTotal > 0U)
     {
         const uint32_t CulledMeshlets =
             FinalStats.MeshletsFrustumCulled +
@@ -2409,6 +2801,20 @@ int FApplication::Run()
                   << ", HiZCulled=" << FinalStats.MeshletsHiZCulled
                   << ", Emitted=" << FinalStats.MeshletsEmitted
                   << " (" << std::fixed << std::setprecision(1) << CulledPercent << "% culled)"
+                  << std::defaultfloat << std::endl;
+    }
+
+    if (ActivePipelineMode == ERenderPipelineMode::Hybrid || FinalStats.SwMeshlets > 0U)
+    {
+        const uint32_t TotalHybridMeshlets = FinalStats.HwMeshlets + FinalStats.SwMeshlets;
+        const double SwPercent = (TotalHybridMeshlets > 0U)
+            ? (100.0 * static_cast<double>(FinalStats.SwMeshlets) / static_cast<double>(TotalHybridMeshlets))
+            : 0.0;
+        std::cout << "[HybridStats] HwMeshlets=" << FinalStats.HwMeshlets
+                  << ", SwMeshlets=" << FinalStats.SwMeshlets
+                  << " (" << std::fixed << std::setprecision(1) << SwPercent << "% SW)"
+                  << ", SwTris=" << FinalStats.SwTrianglesRasterized
+                  << ", Threshold=" << SwRasterThresholdPx << " px"
                   << std::defaultfloat << std::endl;
     }
 

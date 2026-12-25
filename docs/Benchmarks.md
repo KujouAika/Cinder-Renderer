@@ -64,3 +64,19 @@ All measurements were recorded on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×7
 | 10k High-Poly (MeshShader + VisBuffer + CSM + HUD + ACES) | `BGRA8_SRGB` | 0.027 | 0.052 | **0.079** | 0.673 |
 | 10k Standard Sunset (MeshShader + VisBuffer + CSM + HUD + AgX) | `A2B10G10R10 HDR10` | 0.028 | 0.087 | **0.115** | 0.599 |
 | 50k High-Poly (MeshShader + VisBuffer + CSM + HUD + AgX) | `BGRA8_SRGB` | 0.120 | 0.046 | 0.166 | 1.067 |
+
+---
+
+## 4. Stage 14 — Nanite-Style 64-Bit Atomic SW Rasterizer + HW/SW Hybrid Pipeline (`100,000` High-Poly Instances, `1280×720`, 58 Steady Frames)
+
+> **Quality Gate (100% HW vs 79.5% SW, `249,388` SW tris)**: RGB **PSNR = `107.78 dB`** (`MSE = 0.000001`, `MaxAbsDiff = 1`).
+
+| Scene / LOD | Pipeline | FrameTotal (ms) | Phase1Draw HW (ms) | SwRasterize (ms) | HybridResolve (ms) | Geometry Raster Total (ms) | HW / SW Meshlets (% SW) |
+|---|---|---:|---:|---:|---:|---:|---|
+| Overview / LOD ON | `meshshader` | 0.978 | 0.066 | — | — | 0.066 | `13,548 / 0 (0.0%)` |
+| Overview / LOD ON | `hybrid` (16 px) | 0.983 | 0.053 | 0.039 | 0.014 | 0.106 | `4,165 / 9,383 (69.3%)` |
+| Overview / LOD OFF (Micro-Tri) | `meshshader` | 3.964 | **0.623** | — | — | **0.623** | `125,948 / 0 (0.0%)` |
+| Overview / LOD OFF (Micro-Tri) | `hybrid` (16 px) | **3.500** | 0.082 | 0.163 | 0.014 | **0.259 (2.41×)** | `12,347 / 113,601 (90.2%)` |
+| Overview / LOD OFF (Micro-Tri) | `hybrid` (24 px) | 4.002 | 0.078 | 0.158 | 0.015 | **0.251 (2.48×)** | `9,839 / 116,109 (92.2%)` |
+| Street / LOD OFF | `meshshader` | 1.984 | 0.045 | — | — | 0.045 | `9,697 / 0 (0.0%)` |
+| Street / LOD OFF | `hybrid` (24 px) | **1.980** | 0.040 | 0.034 | 0.015 | 0.089 | `5,929 / 3,768 (38.9%)` |

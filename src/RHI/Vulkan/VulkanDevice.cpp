@@ -505,6 +505,7 @@ void FVulkanDevice::CreateLogicalDevice()
     bool bHasDescriptorBufferExt = false;
     bool bHasMeshShaderExt = false;
     bool bHasHdrMetadataExt = false;
+    bool bHasShaderImageAtomicInt64Ext = false;
     for (const auto& Ext : AvailableExtensions)
     {
         if (std::strcmp(Ext.extensionName, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME) == 0)
@@ -515,6 +516,12 @@ void FVulkanDevice::CreateLogicalDevice()
         {
             bHasHdrMetadataExt = true;
         }
+#ifdef VK_EXT_shader_image_atomic_int64
+        if (std::strcmp(Ext.extensionName, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME) == 0)
+        {
+            bHasShaderImageAtomicInt64Ext = true;
+        }
+#endif
 #ifdef VK_EXT_mesh_shader
         if (std::strcmp(Ext.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME) == 0)
         {
@@ -527,6 +534,11 @@ void FVulkanDevice::CreateLogicalDevice()
     VkPhysicalDeviceDescriptorBufferFeaturesEXT SupportedDescBufferFeatures{};
     ZeroVulkanStruct(SupportedDescBufferFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT);
 
+#ifdef VK_EXT_shader_image_atomic_int64
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT SupportedImageAtomicInt64Features{};
+    ZeroVulkanStruct(SupportedImageAtomicInt64Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT);
+#endif
+
 #ifdef VK_EXT_mesh_shader
     VkPhysicalDeviceMeshShaderFeaturesEXT SupportedMeshShaderFeatures{};
     ZeroVulkanStruct(SupportedMeshShaderFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT);
@@ -538,6 +550,13 @@ void FVulkanDevice::CreateLogicalDevice()
         SupportedDescBufferFeatures.pNext = SupportedFeatureTail;
         SupportedFeatureTail = &SupportedDescBufferFeatures;
     }
+#ifdef VK_EXT_shader_image_atomic_int64
+    if (bHasShaderImageAtomicInt64Ext)
+    {
+        SupportedImageAtomicInt64Features.pNext = SupportedFeatureTail;
+        SupportedFeatureTail = &SupportedImageAtomicInt64Features;
+    }
+#endif
 #ifdef VK_EXT_mesh_shader
     if (bHasMeshShaderExt)
     {
@@ -600,6 +619,15 @@ void FVulkanDevice::CreateLogicalDevice()
         (SupportedMeshShaderFeatures.meshShader == VK_TRUE);
 #else
     bSupportsMeshShader = false;
+#endif
+
+    bSupportsBufferInt64Atomics = (SupportedVulkan12.shaderBufferInt64Atomics == VK_TRUE);
+#ifdef VK_EXT_shader_image_atomic_int64
+    bSupportsImageInt64Atomics =
+        bHasShaderImageAtomicInt64Ext &&
+        (SupportedImageAtomicInt64Features.shaderImageInt64Atomics == VK_TRUE);
+#else
+    bSupportsImageInt64Atomics = false;
 #endif
 
     if (RequestedDescriptorMode == ERHIDescriptorMode::DescriptorBuffer && bSupportsDescriptorBuffer)
@@ -673,6 +701,11 @@ void FVulkanDevice::CreateLogicalDevice()
     VkPhysicalDeviceDescriptorBufferFeaturesEXT EnabledDescBufferFeatures{};
     ZeroVulkanStruct(EnabledDescBufferFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT);
 
+#ifdef VK_EXT_shader_image_atomic_int64
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT EnabledImageAtomicInt64Features{};
+    ZeroVulkanStruct(EnabledImageAtomicInt64Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT);
+#endif
+
 #ifdef VK_EXT_mesh_shader
     VkPhysicalDeviceMeshShaderFeaturesEXT EnabledMeshShaderFeatures{};
     ZeroVulkanStruct(EnabledMeshShaderFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT);
@@ -691,6 +724,17 @@ void FVulkanDevice::CreateLogicalDevice()
         EnabledExtraFeatureTail = &EnabledDescBufferFeatures;
     }
 
+#ifdef VK_EXT_shader_image_atomic_int64
+    if (bSupportsImageInt64Atomics)
+    {
+        EnabledExtensions.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+        EnabledImageAtomicInt64Features.shaderImageInt64Atomics = VK_TRUE;
+        EnabledImageAtomicInt64Features.sparseImageInt64Atomics = SupportedImageAtomicInt64Features.sparseImageInt64Atomics;
+        EnabledImageAtomicInt64Features.pNext = EnabledExtraFeatureTail;
+        EnabledExtraFeatureTail = &EnabledImageAtomicInt64Features;
+    }
+#endif
+
 #ifdef VK_EXT_mesh_shader
     if (bSupportsMeshShader)
     {
@@ -707,6 +751,7 @@ void FVulkanDevice::CreateLogicalDevice()
     EnabledVulkan13.dynamicRendering = VK_TRUE;
     EnabledVulkan13.synchronization2 = VK_TRUE;
     EnabledVulkan13.maintenance4 = SupportedVulkan13.maintenance4;
+    EnabledVulkan13.shaderDemoteToHelperInvocation = SupportedVulkan13.shaderDemoteToHelperInvocation;
     EnabledVulkan13.pNext = EnabledExtraFeatureTail;
 
     VkPhysicalDeviceVulkan12Features EnabledVulkan12{};
@@ -726,6 +771,7 @@ void FVulkanDevice::CreateLogicalDevice()
     EnabledVulkan12.samplerFilterMinmax = VK_TRUE;
     EnabledVulkan12.scalarBlockLayout = VK_TRUE;
     EnabledVulkan12.timelineSemaphore = VK_TRUE;
+    EnabledVulkan12.shaderBufferInt64Atomics = bSupportsBufferInt64Atomics ? VK_TRUE : VK_FALSE;
     EnabledVulkan12.imagelessFramebuffer = bSupportsImagelessFramebuffer ? VK_TRUE : VK_FALSE;
     EnabledVulkan12.pNext = &EnabledVulkan13;
 
@@ -793,9 +839,16 @@ void FVulkanDevice::CreateLogicalDevice()
     }
 #endif
 
+    std::cout << "64-Bit 原子能力探测: shaderBufferInt64Atomics="
+              << (bSupportsBufferInt64Atomics ? "已启用" : "不支持")
+              << ", shaderImageInt64Atomics="
+              << (bSupportsImageInt64Atomics ? "已启用" : "不支持")
+              << std::endl;
+
     std::cout << "逻辑设备创建成功 (Vulkan 1.3 Dynamic Rendering + Sync2 + BDA + Bindless"
               << (ActiveDescriptorMode == ERHIDescriptorMode::DescriptorBuffer ? " [VK_EXT_descriptor_buffer]" : " [DescriptorSet]")
               << (bSupportsMeshShader ? " + [VK_EXT_mesh_shader]" : "")
+              << (bSupportsBufferInt64Atomics ? " + [shaderBufferInt64Atomics]" : "")
               << ")" << std::endl;
 
     GraphicsQueue = std::make_unique<FVulkanQueue>(*this, QueueIndices.GraphicsFamily.value(), EVulkanQueueType::Graphics);

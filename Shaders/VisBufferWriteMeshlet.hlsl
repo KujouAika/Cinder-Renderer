@@ -31,8 +31,11 @@ struct FMeshletPbrPushConstants
     uint PassPhase;
     uint VizMode;
     uint MeshletCullFlags;
-    uint Pad0;
-    uint Pad1;
+    uint64_t SwWorkBufferAddr;
+    uint SwCmdBufBindlessId;
+    float SwRasterThresholdPx;
+    uint MaxSwWorkItems;
+    uint bEnableHybridRouting;
 };
 
 [[vk::push_constant]] FMeshletPbrPushConstants PC;
@@ -110,10 +113,10 @@ void MSMain(
     }
 
     // 2. 并行解包三角形索引并写入逐图元 64-Bit VisData
-    //    统一 R 编码: bit 31 = Phase2, bits 29..30 = LodLevel (0..3), bits 0..28 = InstanceId + 1
+    //    统一 R 编码: bit 31 = Phase2, bits 29..30 = LodLevel (0..3), bit 28 = bIsSwRasterized (0=HW), bits 0..27 = InstanceId + 1
     const uint PhaseBit = (PC.PassPhase == 2u) ? 0x80000000u : 0u;
     const uint LodBits  = (LodLevel & 0x3u) << 29u;
-    const uint EncodedInstance = PhaseBit | LodBits | ((InstanceId + 1u) & 0x1FFFFFFFu);
+    const uint EncodedInstance = PhaseBit | LodBits | ((InstanceId + 1u) & 0x0FFFFFFFu);
     const uint MeshletTriPrefix = 0x80000000u | ((MeshletId & 0x7FFFFFu) << 8u);
 
     for (uint TriIdx = Lane; TriIdx < TriangleCount; TriIdx += 64u)

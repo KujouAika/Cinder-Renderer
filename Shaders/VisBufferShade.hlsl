@@ -203,11 +203,12 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         return float4(0.08, 0.14, 0.26, 1.0);
     }
 
-    // 2. 解包 Phase 位、LodLevel (bits 29..30)、InstanceId (bits 0..28) 与三角形引用
-    const bool bIsPhase2  = (VisSample.x & 0x80000000u) != 0u;
-    const uint LodLevel   = (VisSample.x >> 29u) & 0x3u;
-    const uint InstanceId = (VisSample.x & 0x1FFFFFFFu) - 1u;
-    const bool bIsMeshlet = (VisSample.y & 0x80000000u) != 0u;
+    // 2. 解包 Phase 位、LodLevel (bits 29..30)、bIsSwRaster (bit 28)、InstanceId (bits 0..27) 与三角形引用
+    const bool bIsPhase2   = (VisSample.x & 0x80000000u) != 0u;
+    const uint LodLevel    = (VisSample.x >> 29u) & 0x3u;
+    const bool bIsSwRaster = (VisSample.x & 0x10000000u) != 0u;
+    const uint InstanceId  = (VisSample.x & 0x0FFFFFFFu) - 1u;
+    const bool bIsMeshlet  = (VisSample.y & 0x80000000u) != 0u;
 
     const uint64_t InstAddr = PC.InstanceBufferAddr + uint64_t(InstanceId) * INSTANCE_STRIDE_BYTES;
     const uint4 InstMeta    = vk::RawBufferLoad<uint4>(InstAddr + INST_META_OFFSET, 16);
@@ -375,6 +376,22 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET, 16);
         const float3 SunL = normalize(SunDirIntensity.xyz);
         return float4(EvaluateLodVizColor(LodLevel, GeoN, SunL), 1.0);
+    }
+
+    // 5d. HW/SW 混合光栅化路由可视化 (--viz hybrid 或按 8 键)
+    //     亮青色 (Cyan) = 硬件 Mesh Shader 光栅化, 鲜洋红色 (Magenta) = 64-Bit 原子计算软件光栅化
+    if (PC.VizMode == 7u)
+    {
+        const float3 GeoN = normalize(InterpWorldNorm);
+        const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET, 16);
+        const float3 SunL = normalize(SunDirIntensity.xyz);
+        const float NdotL = saturate(dot(GeoN, SunL));
+        const float Hemi = GeoN.y * 0.5 + 0.5;
+        const float Shade = 0.28 + 0.22 * Hemi + 0.72 * NdotL;
+        const float3 RasterColor = bIsSwRaster
+            ? float3(0.98, 0.14, 0.78)
+            : float3(0.08, 0.86, 0.96);
+        return float4(RasterColor * Shade * 1.25, 1.0);
     }
 
     // 6. 重建世界坐标、切线与 UV，并解析求得屏幕空间 UV 梯度 (dUV_dx, dUV_dy)

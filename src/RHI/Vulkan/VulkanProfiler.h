@@ -17,7 +17,7 @@
 class FVulkanProfiler
 {
 public:
-    static constexpr uint32_t QUERIES_PER_FRAME = 32;
+    static constexpr uint32_t QUERIES_PER_FRAME = 48;
     static constexpr uint32_t TOTAL_QUERIES = MAX_FRAMES_IN_FLIGHT * QUERIES_PER_FRAME;
 
     FVulkanProfiler() = default;

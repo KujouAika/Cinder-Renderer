@@ -54,11 +54,13 @@ void FGpuScene::BuildGpuBuffers(
     MeshInfos.reserve(MeshCount);
     uint32_t RunningBaseSlot = 0U;
     MaxTaskWorkItems = 0U;
+    uint64_t TotalPossibleMeshlets = 0ULL;
 
     for (uint32_t BaseIdx = 0; BaseIdx < BaseMeshCount; ++BaseIdx)
     {
         const uint32_t BaseInstCount = BaseMeshInstanceCounts[BaseIdx];
         uint32_t MaxGroupsPerInstance = 1U;
+        uint32_t MaxMeshletsPerInstance = 1U;
         for (uint32_t Lod = 0; Lod < MAX_LOD_LEVELS; ++Lod)
         {
             const uint32_t LodMeshIdx = BaseIdx * MAX_LOD_LEVELS + Lod;
@@ -79,14 +81,17 @@ void FGpuScene::BuildGpuBuffers(
             RunningBaseSlot += BaseInstCount;
             const uint32_t GroupsThisLod = (Entry.MeshletCount + 31U) / 32U;
             MaxGroupsPerInstance = std::max(MaxGroupsPerInstance, GroupsThisLod);
+            MaxMeshletsPerInstance = std::max(MaxMeshletsPerInstance, Entry.MeshletCount);
             MeshInfos.push_back(Info);
         }
         MaxTaskWorkItems += BaseInstCount * MaxGroupsPerInstance;
+        TotalPossibleMeshlets += static_cast<uint64_t>(BaseInstCount) * static_cast<uint64_t>(MaxMeshletsPerInstance);
     }
 
     VisibleIdCapacity = RunningBaseSlot;
     check(VisibleIdCapacity == CpuInstances.size() * MAX_LOD_LEVELS);
     MaxTaskWorkItems = std::max(MaxTaskWorkItems, 1U);
+    MaxSwWorkItems = static_cast<uint32_t>(std::clamp<uint64_t>(TotalPossibleMeshlets, 65536ULL, 2097152ULL));
 
     MeshInfoBuffer.Create(
         InDevice,
@@ -174,6 +179,37 @@ void FGpuScene::BuildGpuBuffers(
         InDevice.SetResourceName(Phase2TaskCmdBuffers[FrameIdx].GetBuffer(), ("Phase2TaskCmdBuffer" + Suffix).c_str());
         Phase2TaskCmdBindlessIds[FrameIdx] = InDevice.RegisterBindlessStorageBuffer(Phase2TaskCmdBuffers[FrameIdx].GetBuffer());
 
+        // Stage 14 计算软件光栅化器 Work 队列与 VkDispatchIndirectCommand 缓冲
+        Phase1SwWorkBuffers[FrameIdx].Create(
+            InDevice,
+            MaxSwWorkItems,
+            ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
+            ERHIMemoryUsage::GPUOnly);
+        InDevice.SetResourceName(Phase1SwWorkBuffers[FrameIdx].GetBuffer(), ("Phase1SwWorkBuffer" + Suffix).c_str());
+
+        Phase2SwWorkBuffers[FrameIdx].Create(
+            InDevice,
+            MaxSwWorkItems,
+            ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
+            ERHIMemoryUsage::GPUOnly);
+        InDevice.SetResourceName(Phase2SwWorkBuffers[FrameIdx].GetBuffer(), ("Phase2SwWorkBuffer" + Suffix).c_str());
+
+        Phase1SwCmdBuffers[FrameIdx].Create(
+            InDevice,
+            1,
+            ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::IndirectBuffer | ERHIBufferUsage::ShaderDeviceAddress,
+            ERHIMemoryUsage::GPUOnly);
+        InDevice.SetResourceName(Phase1SwCmdBuffers[FrameIdx].GetBuffer(), ("Phase1SwCmdBuffer" + Suffix).c_str());
+        Phase1SwCmdBindlessIds[FrameIdx] = InDevice.RegisterBindlessStorageBuffer(Phase1SwCmdBuffers[FrameIdx].GetBuffer());
+
+        Phase2SwCmdBuffers[FrameIdx].Create(
+            InDevice,
+            1,
+            ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::IndirectBuffer | ERHIBufferUsage::ShaderDeviceAddress,
+            ERHIMemoryUsage::GPUOnly);
+        InDevice.SetResourceName(Phase2SwCmdBuffers[FrameIdx].GetBuffer(), ("Phase2SwCmdBuffer" + Suffix).c_str());
+        Phase2SwCmdBindlessIds[FrameIdx] = InDevice.RegisterBindlessStorageBuffer(Phase2SwCmdBuffers[FrameIdx].GetBuffer());
+
         // GPU 驱动的 Post-Frame Hi-Z 条件间接调度缓冲（Phase2Drawn == 0 时全写 0，零线程组执行）
         PostHiZDispatchBuffers[FrameIdx].Create(
             InDevice,
@@ -229,10 +265,12 @@ void FGpuScene::BuildGpuBuffers(
     std::cout << "GPU-Driven Multi-LOD Mesh-Batched Two-Phase 场景缓冲构建完成: 实例数=" << InstanceCount
               << " (Occluder=" << OccluderCount << ", BaseMeshes=" << BaseMeshCount
               << ", LodBuckets=" << MeshCount << ", VisibleIdCap=" << VisibleIdCapacity
-              << ", MaxTaskWorkItems=" << MaxTaskWorkItems << ")"
+              << ", MaxTaskWorkItems=" << MaxTaskWorkItems
+              << ", MaxSwWorkItems=" << MaxSwWorkItems << ")"
               << ", InstanceBuffer=" << (InstanceBuffer.GetByteSize() / 1024.0) << " KB"
               << ", VisibleIdBuffer=" << (Phase1VisibleIdBuffers[0].GetByteSize() / 1024.0) << " KB x 2"
               << ", TaskWorkBuffer=" << (Phase1TaskWorkBuffers[0].GetByteSize() / 1024.0) << " KB x 2"
+              << ", SwWorkBuffer=" << (Phase1SwWorkBuffers[0].GetByteSize() / (1024.0 * 1024.0)) << " MB x 2"
               << ", StatsBindlessIds=[" << CullStatsBindlessIds[0] << ", " << CullStatsBindlessIds[1] << "]"
               << std::endl;
 }
@@ -247,6 +285,10 @@ void FGpuScene::ReleaseGpuBuffers()
         Phase2VisibleIdBuffers[FrameIdx].Reset();
         Phase1VisibleIdBuffers[FrameIdx].Reset();
         PostHiZDispatchBuffers[FrameIdx].Reset();
+        Phase2SwCmdBuffers[FrameIdx].Reset();
+        Phase1SwCmdBuffers[FrameIdx].Reset();
+        Phase2SwWorkBuffers[FrameIdx].Reset();
+        Phase1SwWorkBuffers[FrameIdx].Reset();
         Phase2TaskCmdBuffers[FrameIdx].Reset();
         Phase1TaskCmdBuffers[FrameIdx].Reset();
         Phase2TaskWorkBuffers[FrameIdx].Reset();
@@ -259,6 +301,8 @@ void FGpuScene::ReleaseGpuBuffers()
         Phase2MeshCmdBindlessIds[FrameIdx] = 0;
         Phase1TaskCmdBindlessIds[FrameIdx] = 0;
         Phase2TaskCmdBindlessIds[FrameIdx] = 0;
+        Phase1SwCmdBindlessIds[FrameIdx] = 0;
+        Phase2SwCmdBindlessIds[FrameIdx] = 0;
         CullStatsBindlessIds[FrameIdx] = 0;
     }
 
@@ -270,6 +314,7 @@ void FGpuScene::ReleaseGpuBuffers()
     VisibleIdCapacity = 0;
     OccluderCount = 0;
     MaxTaskWorkItems = 0;
+    MaxSwWorkItems = 0;
 }
 
 uint32_t FGpuScene::CountCpuFrustumVisible(const std::array<glm::vec4, 6>& InPlanes) const

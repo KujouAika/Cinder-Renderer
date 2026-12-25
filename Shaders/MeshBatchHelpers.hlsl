@@ -42,6 +42,8 @@ struct FMeshBatchHelperPushConstants
     uint ForcePostHiZ;
     uint64_t Phase1TaskCmdAddr;
     uint64_t Phase2TaskCmdAddr;
+    uint64_t Phase1SwCmdAddr;
+    uint64_t Phase2SwCmdAddr;
 };
 
 [[vk::push_constant]] FMeshBatchHelperPushConstants PC;
@@ -54,12 +56,12 @@ void CSPrepareFrame(uint3 DispatchThreadID : SV_DispatchThreadID)
 {
     const uint MeshIdx = DispatchThreadID.x;
 
-    // 线程 0 清零全部 80 字节 CullStatsBuf（含 LodDrawnCounts[0..3]），填入 TotalInstances，并重置 Mesh Shader 间接任务命令
+    // 线程 0 清零全部 96 字节 CullStatsBuf（含 LodDrawnCounts 与混合光栅化统计），填入 TotalInstances，并重置间接命令
     if (MeshIdx == 0u)
     {
         RWByteAddressBuffer StatsBuf = gStorageBuffers[NonUniformResourceIndex(PC.StatsBufferBindlessId)];
         [unroll]
-        for (uint Offset = 0u; Offset < 80u; Offset += 4u)
+        for (uint Offset = 0u; Offset < 96u; Offset += 4u)
         {
             StatsBuf.Store(Offset, 0u);
         }
@@ -76,6 +78,18 @@ void CSPrepareFrame(uint3 DispatchThreadID : SV_DispatchThreadID)
             vk::RawBufferStore<uint>(PC.Phase2TaskCmdAddr + 0ULL, 0u, 4);
             vk::RawBufferStore<uint>(PC.Phase2TaskCmdAddr + 4ULL, 1u, 4);
             vk::RawBufferStore<uint>(PC.Phase2TaskCmdAddr + 8ULL, 1u, 4);
+        }
+        if (PC.Phase1SwCmdAddr != 0ULL)
+        {
+            vk::RawBufferStore<uint>(PC.Phase1SwCmdAddr + 0ULL, 0u, 4);
+            vk::RawBufferStore<uint>(PC.Phase1SwCmdAddr + 4ULL, 1u, 4);
+            vk::RawBufferStore<uint>(PC.Phase1SwCmdAddr + 8ULL, 1u, 4);
+        }
+        if (PC.Phase2SwCmdAddr != 0ULL)
+        {
+            vk::RawBufferStore<uint>(PC.Phase2SwCmdAddr + 0ULL, 0u, 4);
+            vk::RawBufferStore<uint>(PC.Phase2SwCmdAddr + 4ULL, 1u, 4);
+            vk::RawBufferStore<uint>(PC.Phase2SwCmdAddr + 8ULL, 1u, 4);
         }
     }
 

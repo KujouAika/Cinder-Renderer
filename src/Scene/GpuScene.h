@@ -134,11 +134,25 @@ struct alignas(16) FTaskWorkItem
 static_assert(sizeof(FTaskWorkItem) == 16, "FTaskWorkItem 必须严格为 16 字节以匹配 HLSL");
 
 // =============================================================================
-// FGpuCullStats: 严格 80 字节、16 字节对齐的 Two-Phase GPU 剔除、Meshlet 与 Multi-LOD 统计缓冲
+// FSwRasterWorkItem: 严格 16 字节、16 字节对齐的计算软件光栅化器单 Meshlet 工作项
+//   由 Task Shader 按屏幕投影尺寸动态路由至 SwRasterize.hlsl
+// =============================================================================
+struct alignas(16) FSwRasterWorkItem
+{
+    uint32_t InstanceId = 0;
+    uint32_t MeshletId = 0;
+    uint32_t LodLevel = 0;
+    uint32_t PassPhase = 1; // 1 = Phase 1, 2 = Phase 2
+};
+static_assert(sizeof(FSwRasterWorkItem) == 16, "FSwRasterWorkItem 必须严格为 16 字节以匹配 HLSL");
+
+// =============================================================================
+// FGpuCullStats: 严格 96 字节、16 字节对齐的 Two-Phase GPU 剔除、Meshlet、Multi-LOD 与混合光栅化统计缓冲
 //   Byte 0: Phase1DrawCallCount -> Phase 1 vkCmdDrawIndexedIndirectCount (CountOffset = 0, <= MeshCount)
 //   Byte 4: Phase2DrawCallCount -> Phase 2 vkCmdDrawIndexedIndirectCount (CountOffset = 4, <= MeshCount)
 //   Bytes [32..51]: Hardware Mesh Shader 逐 Meshlet 剔除统计
 //   Bytes [64..79]: Multi-LOD 逐级绘制实例分布统计 LodDrawnCounts[0..3]
+//   Bytes [80..95]: Stage 14 HW/SW 混合光栅化路由与软光栅三角形统计
 // =============================================================================
 struct alignas(16) FGpuCullStats
 {
@@ -154,17 +168,24 @@ struct alignas(16) FGpuCullStats
     uint32_t MeshletsFrustumCulled = 0; // Byte 36: 逐 Meshlet 视锥剔除数
     uint32_t MeshletsConeCulled = 0;    // Byte 40: 逐 Meshlet 背面法线圆锥剔除数
     uint32_t MeshletsHiZCulled = 0;     // Byte 44: 逐 Meshlet Hi-Z 遮挡剔除数
-    uint32_t MeshletsEmitted = 0;       // Byte 48: 最终派发至 Mesh Shader 光栅化的 Meshlet 数
+    uint32_t MeshletsEmitted = 0;       // Byte 48: 最终派发至 HW/SW 光栅化的存活 Meshlet 总数
     uint32_t Padding0 = 0;              // Byte 52
     uint32_t Padding1 = 0;              // Byte 56
     uint32_t Padding2 = 0;              // Byte 60
     uint32_t LodDrawnCounts[MAX_LOD_LEVELS] = { 0, 0, 0, 0 }; // Bytes 64..79: LOD0..LOD3 实际绘制实例数
+    uint32_t HwMeshlets = 0;            // Byte 80: 路由至硬件 Mesh Shader 光栅化的 Meshlet 数
+    uint32_t SwMeshlets = 0;            // Byte 84: 路由至计算软件光栅化器的 Meshlet 数
+    uint32_t SwTrianglesRasterized = 0; // Byte 88: 软件光栅化器实际光栅化的三角形数
+    uint32_t HybridPad0 = 0;            // Byte 92
 };
-static_assert(sizeof(FGpuCullStats) == 80, "FGpuCullStats 必须严格为 80 字节");
+static_assert(sizeof(FGpuCullStats) == 96, "FGpuCullStats 必须严格为 96 字节");
 static_assert(offsetof(FGpuCullStats, Phase2DrawnInstances) == 20, "FGpuCullStats::Phase2DrawnInstances 偏移必须为 20");
 static_assert(offsetof(FGpuCullStats, MeshletsTotal) == 32, "FGpuCullStats::MeshletsTotal 偏移必须为 32");
 static_assert(offsetof(FGpuCullStats, MeshletsEmitted) == 48, "FGpuCullStats::MeshletsEmitted 偏移必须为 48");
 static_assert(offsetof(FGpuCullStats, LodDrawnCounts) == 64, "FGpuCullStats::LodDrawnCounts 偏移必须为 64");
+static_assert(offsetof(FGpuCullStats, HwMeshlets) == 80, "FGpuCullStats::HwMeshlets 偏移必须为 80");
+static_assert(offsetof(FGpuCullStats, SwMeshlets) == 84, "FGpuCullStats::SwMeshlets 偏移必须为 84");
+static_assert(offsetof(FGpuCullStats, SwTrianglesRasterized) == 88, "FGpuCullStats::SwTrianglesRasterized 偏移必须为 88");
 
 // 天空大气控制标志位
 constexpr uint32_t SKY_FLAG_ENABLE_ATMOSPHERE = 1U << 0;
@@ -237,7 +258,7 @@ static_assert(offsetof(FGpuFrameData, SkyDataAddr) == 640, "FGpuFrameData::SkyDa
 static_assert(offsetof(FGpuFrameData, SkyFlags) == 648, "FGpuFrameData::SkyFlags 偏移必须为 648");
 
 // =============================================================================
-// FMeshBatchHelperPushConstants: MeshBatchHelpers.hlsl 3 个轻量 Compute 核共享推送常量 (严格 88 字节 <= 128 B)
+// FMeshBatchHelperPushConstants: MeshBatchHelpers.hlsl 3 个轻量 Compute 核共享推送常量 (严格 104 字节 <= 128 B)
 // =============================================================================
 struct FMeshBatchHelperPushConstants
 {
@@ -256,9 +277,12 @@ struct FMeshBatchHelperPushConstants
     uint32_t ForcePostHiZ = 0;                              // Byte 68: 1 = 强制执行 Post-Frame Hi-Z (关闭自动跳过)
     TGpuPtr<FDrawMeshTasksIndirectCommand> Phase1TaskCmdAddr; // Byte 72: CSPrepareFrame 重置 Phase 1 Task 间接命令
     TGpuPtr<FDrawMeshTasksIndirectCommand> Phase2TaskCmdAddr; // Byte 80: CSPrepareFrame 重置 Phase 2 Task 间接命令
+    TGpuPtr<FDispatchIndirectCommand> Phase1SwCmdAddr;        // Byte 88: CSPrepareFrame 重置 Phase 1 SW 光栅化间接命令
+    TGpuPtr<FDispatchIndirectCommand> Phase2SwCmdAddr;        // Byte 96: CSPrepareFrame 重置 Phase 2 SW 光栅化间接命令
 };
-static_assert(sizeof(FMeshBatchHelperPushConstants) == 88, "FMeshBatchHelperPushConstants 必须严格为 88 字节");
+static_assert(sizeof(FMeshBatchHelperPushConstants) == 104, "FMeshBatchHelperPushConstants 必须严格为 104 字节");
 static_assert(offsetof(FMeshBatchHelperPushConstants, Phase1TaskCmdAddr) == 72, "Phase1TaskCmdAddr 偏移必须为 72");
+static_assert(offsetof(FMeshBatchHelperPushConstants, Phase1SwCmdAddr) == 88, "Phase1SwCmdAddr 偏移必须为 88");
 
 // =============================================================================
 // FTwoPhaseCullPushConstants: Two-Phase Hi-Z 剔除推送常量 (严格 80 字节 <= 128 B)
@@ -300,28 +324,67 @@ struct FBindlessPbrPushConstants
 static_assert(sizeof(FBindlessPbrPushConstants) == 48, "FBindlessPbrPushConstants 必须严格为 48 字节");
 
 // =============================================================================
-// FMeshletPbrPushConstants: 硬件 Mesh Shader (Task + Mesh + Fragment) 推送常量 (严格 96 字节 <= 128 B)
+// FMeshletPbrPushConstants: 硬件 Mesh Shader + 动态 HW/SW 混合路由推送常量 (严格 112 字节 <= 128 B)
 // =============================================================================
 struct FMeshletPbrPushConstants
+{
+    TGpuPtr<FVertex> VertexBufferAddr;             // Byte   0
+    TGpuPtr<FGpuFrameData> FrameDataAddr;          // Byte   8
+    TGpuPtr<FGpuInstanceData> InstanceBufferAddr;  // Byte  16
+    TGpuPtr<FGpuMaterialData> MaterialBufferAddr;  // Byte  24
+    TGpuPtr<FGpuMeshlet> MeshletBufferAddr;        // Byte  32
+    TGpuPtr<uint32_t> MeshletVertexBufferAddr;     // Byte  40
+    TGpuPtr<uint32_t> MeshletTriangleBufferAddr;   // Byte  48
+    TGpuPtr<FTaskWorkItem> TaskWorkBufferAddr;     // Byte  56
+    uint32_t StatsBufferBindlessId = 0;            // Byte  64
+    uint32_t HiZTexBindlessId = 0;                 // Byte  68
+    uint32_t HiZSamplerBindlessId = 0;             // Byte  72
+    uint32_t PassPhase = 1;                        // Byte  76: 1 = Phase 1, 2 = Phase 2
+    uint32_t VizMode = 0;                          // Byte  80: 0..7
+    uint32_t MeshletCullFlags = 0;                 // Byte  84: MESHLET_CULL_FLAG_*
+    TGpuPtr<FSwRasterWorkItem> SwWorkBufferAddr;   // Byte  88: SW 光栅化工作项缓冲 BDA 地址
+    uint32_t SwCmdBufBindlessId = 0;               // Byte  96: Set 3 RWByteAddressBuffer (SwCmdBuf)
+    float SwRasterThresholdPx = 16.0f;             // Byte 100: 小于此像素尺寸的 Meshlet 路由至 SW 光栅化
+    uint32_t MaxSwWorkItems = 0;                   // Byte 104: SW 工作项容量上限（溢出自动安全回退 HW）
+    uint32_t bEnableHybridRouting = 0;             // Byte 108: 0 = 纯 HW MeshShader, 1 = 动态 HW/SW 分流
+};
+static_assert(sizeof(FMeshletPbrPushConstants) == 112, "FMeshletPbrPushConstants 必须严格为 112 字节");
+static_assert(offsetof(FMeshletPbrPushConstants, SwWorkBufferAddr) == 88, "SwWorkBufferAddr 偏移必须为 88");
+static_assert(offsetof(FMeshletPbrPushConstants, bEnableHybridRouting) == 108, "bEnableHybridRouting 偏移必须为 108");
+
+// =============================================================================
+// FSwRasterizePushConstants: Stage 14 64-Bit 原子计算软件光栅化器推送常量 (严格 80 字节 <= 128 B)
+// =============================================================================
+struct FSwRasterizePushConstants
 {
     TGpuPtr<FVertex> VertexBufferAddr;             // Byte  0
     TGpuPtr<FGpuFrameData> FrameDataAddr;          // Byte  8
     TGpuPtr<FGpuInstanceData> InstanceBufferAddr;  // Byte 16
-    TGpuPtr<FGpuMaterialData> MaterialBufferAddr;  // Byte 24
-    TGpuPtr<FGpuMeshlet> MeshletBufferAddr;        // Byte 32
-    TGpuPtr<uint32_t> MeshletVertexBufferAddr;     // Byte 40
-    TGpuPtr<uint32_t> MeshletTriangleBufferAddr;   // Byte 48
-    TGpuPtr<FTaskWorkItem> TaskWorkBufferAddr;     // Byte 56
-    uint32_t StatsBufferBindlessId = 0;            // Byte 64
-    uint32_t HiZTexBindlessId = 0;                 // Byte 68
-    uint32_t HiZSamplerBindlessId = 0;             // Byte 72
-    uint32_t PassPhase = 1;                        // Byte 76: 1 = Phase 1, 2 = Phase 2
-    uint32_t VizMode = 0;                          // Byte 80: 0 = Shaded, 1 = Phase, 2 = HiZ, 3 = Meshlets
-    uint32_t MeshletCullFlags = 0;                 // Byte 84: MESHLET_CULL_FLAG_*
-    uint32_t Pad0 = 0;                             // Byte 88
-    uint32_t Pad1 = 0;                             // Byte 92
+    TGpuPtr<FGpuMeshlet> MeshletBufferAddr;        // Byte 24
+    TGpuPtr<uint32_t> MeshletVertexBufferAddr;     // Byte 32
+    TGpuPtr<uint32_t> MeshletTriangleBufferAddr;   // Byte 40
+    TGpuPtr<FSwRasterWorkItem> SwWorkBufferAddr;   // Byte 48
+    uint32_t SwVisBufBindlessId = 0;               // Byte 56: Set 3 RWStructuredBuffer<uint64_t>
+    uint32_t StatsBufferBindlessId = 0;            // Byte 60: Set 3 RWByteAddressBuffer (CullStatsBuf)
+    uint32_t ScreenWidth = 0;                      // Byte 64
+    uint32_t ScreenHeight = 0;                     // Byte 68
+    uint32_t MaxSwWorkItems = 0;                   // Byte 72
+    uint32_t Pad0 = 0;                             // Byte 76
 };
-static_assert(sizeof(FMeshletPbrPushConstants) == 96, "FMeshletPbrPushConstants 必须严格为 96 字节");
+static_assert(sizeof(FSwRasterizePushConstants) == 80, "FSwRasterizePushConstants 必须严格为 80 字节");
+
+// =============================================================================
+// FHybridResolvePushConstants: Stage 14 SW->VisBuffer+Depth 合并 Pass 推送常量 (严格 24 字节 <= 128 B)
+// =============================================================================
+struct FHybridResolvePushConstants
+{
+    TGpuPtr<FSwRasterWorkItem> SwWorkBufferAddr;   // Byte  0
+    uint32_t SwVisBufBindlessId = 0;               // Byte  8: Set 3 RWStructuredBuffer<uint64_t>
+    uint32_t ScreenWidth = 0;                      // Byte 12
+    uint32_t ScreenHeight = 0;                     // Byte 16
+    uint32_t MaxSwWorkItems = 0;                   // Byte 20
+};
+static_assert(sizeof(FHybridResolvePushConstants) == 24, "FHybridResolvePushConstants 必须严格为 24 字节");
 
 // =============================================================================
 // FVisBufferShadePushConstants: 64-Bit Visibility Buffer 全屏延迟材质重建推送常量 (严格 88 字节 <= 128 B)
@@ -426,6 +489,22 @@ public:
 
     uint32_t GetMaxTaskWorkItems() const { return MaxTaskWorkItems; }
 
+    // Stage 14 计算软件光栅化器 Work 队列与 VkDispatchIndirectCommand 访问器
+    FRHIBuffer* GetPhase1SwWorkBuffer(uint32_t InFrameSlot) const { return Phase1SwWorkBuffers[InFrameSlot].GetBuffer(); }
+    TGpuPtr<FSwRasterWorkItem> GetPhase1SwWorkBufferPtr(uint32_t InFrameSlot) const { return Phase1SwWorkBuffers[InFrameSlot].GetGpuPtr(); }
+    FRHIBuffer* GetPhase2SwWorkBuffer(uint32_t InFrameSlot) const { return Phase2SwWorkBuffers[InFrameSlot].GetBuffer(); }
+    TGpuPtr<FSwRasterWorkItem> GetPhase2SwWorkBufferPtr(uint32_t InFrameSlot) const { return Phase2SwWorkBuffers[InFrameSlot].GetGpuPtr(); }
+
+    FRHIBuffer* GetPhase1SwCmdBuffer(uint32_t InFrameSlot) const { return Phase1SwCmdBuffers[InFrameSlot].GetBuffer(); }
+    TGpuPtr<FDispatchIndirectCommand> GetPhase1SwCmdBufferPtr(uint32_t InFrameSlot) const { return Phase1SwCmdBuffers[InFrameSlot].GetGpuPtr(); }
+    uint32_t GetPhase1SwCmdBindlessId(uint32_t InFrameSlot) const { return Phase1SwCmdBindlessIds[InFrameSlot]; }
+
+    FRHIBuffer* GetPhase2SwCmdBuffer(uint32_t InFrameSlot) const { return Phase2SwCmdBuffers[InFrameSlot].GetBuffer(); }
+    TGpuPtr<FDispatchIndirectCommand> GetPhase2SwCmdBufferPtr(uint32_t InFrameSlot) const { return Phase2SwCmdBuffers[InFrameSlot].GetGpuPtr(); }
+    uint32_t GetPhase2SwCmdBindlessId(uint32_t InFrameSlot) const { return Phase2SwCmdBindlessIds[InFrameSlot]; }
+
+    uint32_t GetMaxSwWorkItems() const { return MaxSwWorkItems; }
+
     // 静态辅助：根据局部包围球与模型矩阵精确计算保守世界空间包围球
     static glm::vec4 ComputeWorldBoundingSphere(const glm::vec4& InLocalSphere, const glm::mat4& InModelMatrix);
 
@@ -436,6 +515,7 @@ private:
     uint32_t VisibleIdCapacity = 0;
     uint32_t OccluderCount = 0;
     uint32_t MaxTaskWorkItems = 0;
+    uint32_t MaxSwWorkItems = 0;
 
     TGpuBuffer<FGpuMeshInfo> MeshInfoBuffer;
     TGpuBuffer<FGpuInstanceData> InstanceBuffer;
@@ -457,6 +537,14 @@ private:
     std::array<TGpuBuffer<FDrawMeshTasksIndirectCommand>, MAX_FRAMES_IN_FLIGHT> Phase2TaskCmdBuffers;
     std::array<uint32_t, MAX_FRAMES_IN_FLIGHT> Phase1TaskCmdBindlessIds{};
     std::array<uint32_t, MAX_FRAMES_IN_FLIGHT> Phase2TaskCmdBindlessIds{};
+
+    // Stage 14 计算软件光栅化器逐帧 Work 队列与 VkDispatchIndirectCommand 缓冲
+    std::array<TGpuBuffer<FSwRasterWorkItem>, MAX_FRAMES_IN_FLIGHT> Phase1SwWorkBuffers;
+    std::array<TGpuBuffer<FSwRasterWorkItem>, MAX_FRAMES_IN_FLIGHT> Phase2SwWorkBuffers;
+    std::array<TGpuBuffer<FDispatchIndirectCommand>, MAX_FRAMES_IN_FLIGHT> Phase1SwCmdBuffers;
+    std::array<TGpuBuffer<FDispatchIndirectCommand>, MAX_FRAMES_IN_FLIGHT> Phase2SwCmdBuffers;
+    std::array<uint32_t, MAX_FRAMES_IN_FLIGHT> Phase1SwCmdBindlessIds{};
+    std::array<uint32_t, MAX_FRAMES_IN_FLIGHT> Phase2SwCmdBindlessIds{};
 
     // GPU 驱动的 Post-Frame Hi-Z 条件间接调度命令缓冲 (16 条 VkDispatchIndirectCommand)
     std::array<TGpuBuffer<FDispatchIndirectCommand>, MAX_FRAMES_IN_FLIGHT> PostHiZDispatchBuffers;

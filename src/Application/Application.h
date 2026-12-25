@@ -26,7 +26,8 @@
 enum class ERenderPipelineMode : uint8_t
 {
     Indirect = 0,   // GPU-Driven Mesh-Batched DrawIndexedIndirectCount 传统顶点管线
-    MeshShader = 1  // VK_EXT_mesh_shader 硬件 Task + Mesh Shader 管线
+    MeshShader = 1, // VK_EXT_mesh_shader 硬件 Task + Mesh Shader 管线
+    Hybrid = 2      // Stage 14 Nanite 风格 HW MeshShader + 64-Bit 原子 SW 计算光栅化混合管线
 };
 
 // 渲染路径模式
@@ -45,7 +46,8 @@ enum class EDebugVizMode : uint8_t
     Meshlets = 3,  // Nanite 风格逐 Meshlet 聚类彩色调试可视化
     VisBuffer = 4, // 64-Bit Visibility Buffer 逐三角形 ID 彩色调试可视化
     Cascades = 5,  // 3-Cascade CSM 阴影级联分布可视化 (Emerald / Amber / Cobalt)
-    Lod = 6        // GPU-Driven 屏幕空间误差度量 Multi-LOD 分级可视化 (绿/青/琥珀/珊瑚红)
+    Lod = 6,       // GPU-Driven 屏幕空间误差度量 Multi-LOD 分级可视化 (绿/青/琥珀/珊瑚红)
+    Hybrid = 7     // Stage 14 HW(青色) vs SW(洋红) 混合光栅化路由可视化
 };
 
 struct FAppConfig
@@ -89,6 +91,9 @@ struct FAppConfig
     bool bDisableAtmosphere = false;
     bool bDisableBloom = false;
     float BloomIntensity = 0.04f;
+
+    // Stage 14: HW/SW 混合光栅化参数
+    float SwRasterThresholdPx = 16.0f;
 };
 
 struct FBindlessPbrTextureIds
@@ -114,10 +119,12 @@ private:
     void CreateBindlessPbrPipeline();
     void CreateMeshletPbrPipeline();
     void CreateVisBufferPipelines();
+    void CreateHybridRasterPipelines();
     void CreateTwoPhaseCullPipelines();
     void CreateHiZDebugPipeline();
     void CreateOrResizeDepthTexture(uint32_t InWidth, uint32_t InHeight);
     void CreateOrResizeVisBufferTexture(uint32_t InWidth, uint32_t InHeight);
+    void CreateOrResizeSwVisBuffer(uint32_t InWidth, uint32_t InHeight);
     void CreateOrResizeHdrColorTexture(uint32_t InWidth, uint32_t InHeight);
     void UpdateCameraInput(float InDeltaTime);
     void ReleaseSceneResources();
@@ -148,6 +155,12 @@ private:
     ERHIResourceState VisBufferTextureState = ERHIResourceState::Undefined;
     uint32_t VisBufferBindlessSlot = 0;
     bool bHasVisBufferBindlessSlot = false;
+    std::unique_ptr<FRHIBuffer> SwVisBuffer;
+    ERHIResourceState SwVisBufferState = ERHIResourceState::Undefined;
+    uint32_t SwVisBufferBindlessSlot = 0;
+    bool bHasSwVisBufferBindlessSlot = false;
+    uint32_t SwVisBufferWidth = 0;
+    uint32_t SwVisBufferHeight = 0;
     std::unique_ptr<FRHITexture> HdrColorTexture;
     ERHIResourceState HdrColorTextureState = ERHIResourceState::Undefined;
     uint32_t HdrColorSampledSlot = 0;
@@ -159,6 +172,9 @@ private:
     std::unique_ptr<FRHIPipeline> VisBufferWriteIndirectPipeline;
     std::unique_ptr<FRHIPipeline> VisBufferWriteMeshletPipeline;
     std::unique_ptr<FRHIPipeline> VisBufferShadePipeline;
+    std::unique_ptr<FRHIPipeline> SwRasterClearPipeline;
+    std::unique_ptr<FRHIPipeline> SwRasterizePipeline;
+    std::unique_ptr<FRHIPipeline> HybridResolvePipeline;
     std::unique_ptr<FRHIPipeline> HiZBuildPipeline;
     std::unique_ptr<FRHIPipeline> HiZBuildFusedPipeline;
     std::unique_ptr<FRHIPipeline> PrepareFramePipeline;
@@ -189,6 +205,7 @@ private:
     bool bPrevKey5Down = false;
     bool bPrevKey6Down = false;
     bool bPrevKey7Down = false;
+    bool bPrevKey8Down = false;
     bool bPrevKeyMDown = false;
     bool bPrevKeyVDown = false;
     bool bPrevKeyLDown = false;
@@ -199,6 +216,7 @@ private:
     ERenderPath ActiveRenderPath = ERenderPath::Forward;
     EDebugVizMode ActiveVizMode = EDebugVizMode::Shaded;
     uint32_t HiZDebugMipLevel = 0;
+    float SwRasterThresholdPx = 16.0f;
 
     // Stage 13: HDR 后处理与物理天空大气运行时交互状态
     EToneMapper ActiveToneMapper = EToneMapper::Aces;

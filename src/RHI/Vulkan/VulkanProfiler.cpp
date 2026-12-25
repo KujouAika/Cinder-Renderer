@@ -235,7 +235,21 @@ bool FVulkanProfiler::ResolveFrameSlot(uint32_t InFrameSlot)
         const uint64_t DeltaTicks = (EndTick - StartTick) & ValidMask;
         const double DurationMs = static_cast<double>(DeltaTicks) * static_cast<double>(TimestampPeriodNs) * 1e-6;
 
-        LastFrameResults.push_back(FGpuTimingResult{ Scope.Name, DurationMs });
+        // 同一帧内同名作用域（如 Phase 1 + Phase 2 的 SwRasterize / HybridResolve）按帧聚合累加
+        bool bMerged = false;
+        for (FGpuTimingResult& Existing : LastFrameResults)
+        {
+            if (Existing.Name == Scope.Name)
+            {
+                Existing.DurationMs += DurationMs;
+                bMerged = true;
+                break;
+            }
+        }
+        if (!bMerged)
+        {
+            LastFrameResults.push_back(FGpuTimingResult{ Scope.Name, DurationMs });
+        }
     }
 
     // 标记本槽已解析，防止退出阶段重复解析覆盖
