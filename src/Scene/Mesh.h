@@ -28,7 +28,10 @@ struct FMeshData
     std::vector<uint32_t> Indices;
 };
 
-// Mega-Buffer 中的单个网格索引、包围盒与 Meshlet 元数据
+// 每个逻辑基础网格的固定 LOD 层级数 (LOD0 = 最精细, LOD3 = 最粗糙)
+constexpr uint32_t MAX_LOD_LEVELS = 4U;
+
+// Mega-Buffer 中的单个网格索引、包围盒、几何误差与 Meshlet 元数据
 struct FMeshEntry
 {
     uint32_t IndexCount = 0;
@@ -37,6 +40,7 @@ struct FMeshEntry
     uint32_t VertexCount = 0;
     uint32_t MeshletOffset = 0;
     uint32_t MeshletCount = 0;
+    float LocalGeometricError = 0.0f; // 相对 LOD0 的局部空间几何误差（供屏幕空间误差度量 LOD 选级）
     glm::vec4 LocalBoundingSphere = glm::vec4(0.0f); // xyz = 局部球心, w = 半径
     glm::vec3 BoundsMin = glm::vec3(0.0f);
     glm::vec3 BoundsMax = glm::vec3(0.0f);

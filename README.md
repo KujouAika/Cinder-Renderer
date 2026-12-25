@@ -5,7 +5,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows-lightgrey?style=flat&logo=windows)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-Modern **Vulkan 1.3+ GPU-Driven Renderer** built with C++20, featuring **Buffer Device Address (BDA)**, **Dual-Mode Bindless Descriptors (`VK_EXT_descriptor_buffer` + `descriptorIndexing`)**, **Reverse-Z Two-Phase Hi-Z Occlusion Culling**, **Hardware `VK_EXT_mesh_shader` Task+Mesh Pipeline**, **64-Bit Visibility Buffer (`R32G32_UINT`) with Analytical Barycentric `SampleGrad` Shading**, **GPU-Driven 3-Cascade `2048²` CSM Soft Shadows**, **Dear ImGui (`v1.91.9b`) Vulkan 1.3 Dynamic Rendering HUD**, **Synchronization2**, and **Zero-Stall GPU Timestamp Profiling**.
+Modern **Vulkan 1.3+ GPU-Driven Renderer** built with C++20, featuring **Buffer Device Address (BDA)**, **Dual-Mode Bindless Descriptors (`VK_EXT_descriptor_buffer` + `descriptorIndexing`)**, **Reverse-Z Two-Phase Hi-Z Occlusion Culling**, **GPU-Driven 4-Level Error-Metric Multi-LOD**, **Hardware `VK_EXT_mesh_shader` Task+Mesh Pipeline**, **64-Bit Visibility Buffer (`R32G32_UINT`) with Analytical Barycentric `SampleGrad` Shading**, **GPU-Driven 3-Cascade `2048²` CSM Soft Shadows (Sub-Texel Culling & Shadow LOD Bias)**, **Dear ImGui (`v1.91.9b`) Vulkan 1.3 Dynamic Rendering HUD**, **Synchronization2**, and **Zero-Stall GPU Timestamp Profiling**.
 
 ---
 
@@ -22,10 +22,11 @@ Modern **Vulkan 1.3+ GPU-Driven Renderer** built with C++20, featuring **Buffer 
   - **GPU-Side Mesh-Batched Multi-Instance Compaction (`TwoPhaseCull.hlsl` + `MeshBatchHelpers.hlsl`)**: Wave-scalarized per-`MeshId` atomic batching compacts 10k–100k+ visible instances into **≤ 5 hardware-instanced draw calls** (`vkCmdDrawIndexedIndirectCount`, 100 B command buffer) with zero extra `VisibleInstanceIdBuffer` memory via prefix-sum `BaseInstanceSlot` partitioning.
   - **Fused Multi-Mip LDS Mid-Frame Hi-Z (`HiZBuild.hlsl::CSMainFused`)**: Dynamically detects `EvenMipSteps` (`0..4`) per resolution (`1280×720 → EvenMipSteps=4`, writing Mips `0..4` = 99.92% of pixels in 1 ping-pong LDS dispatch + 1 Sync2 barrier) with exact odd-dimension 3×3 conservative Reverse-Z `min` fallback for remaining coarse mips & odd resolutions (`801×601`).
   - **Phase 2 Disocclusion & GPU-Driven `vkCmdDispatchIndirect` Post-HiZ Skip**: Exact current-frame Hi-Z re-test + `LoadOp::Load` disocclusion draw (zero-frame popping); `CSCompactPhase2` autonomously writes `{0, 0, 0}` into `PostHiZDispatchBuffer` when `Phase2DrawnInstances == 0`, skipping Post-Frame Hi-Z with **0 GPU warps and 0 CPU readback**.
-- **Next-Gen Phase X Pipeline (`VK_EXT_mesh_shader` + 64-Bit VisBuffer + 3-Cascade CSM)**:
+- **Next-Gen Phase X Pipeline (`VK_EXT_mesh_shader` + 64-Bit VisBuffer + 3-Cascade CSM + Multi-LOD)**:
+  - **GPU-Driven Screen-Space Error-Metric Multi-LOD (`TwoPhaseCull.hlsl` + `FGeometryPool`)**: 4-level LOD hierarchy per base mesh (`5 × 4 = 20` buckets inside the single Mega-Buffer & MeshletBuffer), per-instance screen-space pixel error projection (`ScreenErrorPx <= 1.25 px`), overflow-free `4×` `BaseInstanceSlot` partitioning, unified `R[29..30]` VisBuffer LOD encoding (bit-exact Indirect vs MeshShader parity), and `--viz lod` debug visualization.
   - **Hardware Mesh Shaders (`MeshletBuilder` + `MeshletPbr.hlsl`)**: Greedy spatial-coherent meshlet clustering (`<= 64` verts / `<= 124` tris, 64 B `FGpuMeshlet` with conservative sphere + backface normal cone), GPU-driven `vkCmdDrawMeshTasksIndirectEXT` Task+Mesh execution with per-meshlet frustum, backface cone, and Phase 2 Hi-Z culling.
   - **64-Bit Visibility Buffer (`VisBufferWriteIndirect.hlsl` / `VisBufferWriteMeshlet.hlsl` + `VisBufferShade.hlsl`)**: Compact `R32G32_UINT` visibility ID target supporting both Indirect and Mesh Shader geometry streams, paired with a single-pass fullscreen deferred material reconstruction shader using homogeneous clip-space analytical barycentrics and chain-rule screen-space derivatives (`SampleGrad`) for zero overdraw shading.
-  - **GPU-Driven 3-Cascade CSM (`CascadedShadowMap` + `ShadowCull.hlsl` / `ShadowDepth.hlsl` / `ShadowCommon.hlsli`)**: Three texel-snapped `2048×2048` `D32_SFLOAT` cascades with rotation-invariant bounding spheres, GPU-side Wave-scalarized mesh-batched culling (`<= 5` draws/cascade), normal-offset bias, and 9-tap IGN-rotated Vogel-Disk PCF soft shadows.
+  - **GPU-Driven 3-Cascade CSM (`CascadedShadowMap` + `ShadowCull.hlsl` / `ShadowDepth.hlsl` / `ShadowCommon.hlsli`)**: Three texel-snapped `2048×2048` `D32_SFLOAT` cascades with rotation-invariant bounding spheres, GPU-side Wave-scalarized mesh-batched culling (`<= 20` LOD buckets/cascade), flat-plane skip, cascade sub-texel caster culling (`C1: 2.0 px`, `C2: 3.5 px`), automatic cascade LOD bias (`C0: LOD0/1`, `C1: LOD2`, `C2: LOD3`), normal-offset bias, and 9-tap IGN-rotated Vogel-Disk PCF soft shadows.
 - **Diagnostics, Profiling & Real-Time HUD**:
   - Zero-stall `FVulkanProfiler` (`vkCmdWriteTimestamp2`, per-pass steady-state ms telemetry).
   - Vendored **Dear ImGui (`v1.91.9b`)** Vulkan 1.3 Dynamic Rendering Profiling & Control HUD (`FDebugHud`, `--hud` / `H`) with 90-frame plot, per-pass GPU bars, live culling/meshlet/CSM telemetry, and runtime feature toggles.
@@ -80,7 +81,28 @@ Measured on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×720`, Release build, `V
 | `MeshShader + 64-Bit VisBuffer` (CSM OFF) | — | **0.075** | 0.065 | — | **0.198** | 14.9% (3,252 / 21,792) |
 | `MeshShader + 64-Bit VisBuffer + 3-Cascade CSM` | 0.286 | 0.077 | 0.094 | — | **0.820** | 14.9% (15 shadow draws) |
 | `Full Phase X Stack + ImGui HUD` (`--hud`) | 0.287 | 0.092 | 0.094 | **0.019** | **0.829–0.903** | 14.9% (`UiOverlay = 19 µs`) |
-| `High-Poly` (`--high-poly`) `MeshShader + VisBuffer + CSM` | 0.997 | **0.506** (vs 0.597 Indirect) | 0.096 | — | **1.662** | **27.6%** (12,820 / 46,501) |
+| `High-Poly` (`--high-poly`) `MeshShader + VisBuffer + CSM` (Stage 11 LOD OFF) | 0.812 | 0.252 | 0.098 | — | 1.227 | 27.6% (12,820 / 46,501) |
+| **`High-Poly` + Stage 12 Multi-LOD & Shadow Opt** | **0.114** | **0.034** | **0.096** | — | **0.303** | **4.05× faster** (`4,279` meshlets) |
+
+### Stage 12 GPU Multi-LOD & Optimized CSM Benchmarks (`--high-poly`, `MeshShader + 64-Bit VisBuffer + 3-Cascade CSM`, `1280×720`, Release, `VK_EXT_descriptor_buffer`)
+| Instances | Camera | Mode | ShadowCSM (ms) | Phase1Draw (ms) | VisBufferShade (ms) | FrameTotal (ms) | Speedup | `[LodStats]` (`L0 / L1 / L2 / L3`) |
+|---:|---|---|---:|---:|---:|---:|---:|---|
+| 10,000 | `overview` | **Stage 12 (LOD + Shadow Opt ON)** | **0.114** | **0.034** | 0.096 | **0.303** | **4.05×** | `9 / 9 / 98 / 3,513` |
+| 10,000 | `overview` | Stage 11 (`--disable-lod --disable-shadow-subtexel`) | 0.812 | 0.252 | 0.098 | 1.227 | 1.00× | `3,621 / 0 / 0 / 0` |
+| 10,000 | `street` | **Stage 12 (LOD + Shadow Opt ON)** | **0.115** | **0.022** | 0.099 | **0.297** | **3.41×** | `6 / 52 / 116 / 518` |
+| 10,000 | `street` | Stage 11 (`--disable-lod --disable-shadow-subtexel`) | 0.733 | 0.028 | 0.101 | 1.014 | 1.00× | `679 / 0 / 0 / 0` |
+| 50,000 | `overview` | **Stage 12 (LOD + Shadow Opt ON)** | **0.309** | **0.046** | 0.120 | **0.621** | **6.71×** | `14 / 74 / 164 / 7,652` |
+| 50,000 | `overview` | Stage 11 (`--disable-lod --disable-shadow-subtexel`) | 3.457 | 0.462 | 0.118 | 4.169 | 1.00× | `7,869 / 0 / 0 / 0` |
+| 50,000 | `street` | **Stage 12 (LOD + Shadow Opt ON)** | **0.255** | **0.025** | 0.103 | **0.521** | **6.09×** | `7 / 57 / 218 / 2,849` |
+| 50,000 | `street` | Stage 11 (`--disable-lod --disable-shadow-subtexel`) | 2.891 | 0.067 | 0.105 | 3.173 | 1.00× | `2,994 / 0 / 0 / 0` |
+| 100,000 | `overview` | **Stage 12 (LOD + Shadow Opt ON)** | **0.629** | **0.066** | 0.114 | **0.887** | **8.60×** | `14 / 83 / 174 / 11,230` |
+| 100,000 | `overview` | Stage 11 (`--disable-lod --disable-shadow-subtexel`) | 6.678 | 0.705 | 0.115 | 7.624 | 1.00× | `11,499 / 0 / 0 / 0` |
+| 100,000 | `street` | **Stage 12 (LOD + Shadow Opt ON)** | **0.376** | **0.104** | 0.103 | **0.671** | **8.36×** | `8 / 50 / 209 / 2,824` |
+| 100,000 | `street` | Stage 11 (`--disable-lod --disable-shadow-subtexel`) | 5.341 | 0.053 | 0.104 | 5.611 | 1.00× | `3,028 / 0 / 0 / 0` |
+
+> **Key Stage 12 Multi-LOD & CSM Optimization Wins**:
+> - At **100,000 high-poly instances** with full 3-Cascade `2048²` CSM soft shadows + Mesh Shaders + 64-Bit VisBuffer, Stage 12 achieves **sub-millisecond rendering (`0.887 ms` = 1,127 FPS `overview`, `0.671 ms` = 1,490 FPS `street`)** — up to **8.60× overall speedup** and **10.6×–14.2× faster `ShadowCSM`**.
+> - Sub-texel shadow caster culling drops ~35,000 sub-texel instances in Cascade 2 at 100k (`99,996 → 65,005`), while Indirect + VisBuffer and MeshShader + VisBuffer remain **bit-exact SHA-256 identical** with LOD enabled.
 
 ---
 
@@ -136,6 +158,7 @@ Measured on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×720`, Release build, `V
 - [ ] **Hybrid Shadows**: SDF Shadows blending.
 - [x] **RenderDoc In-App API**: Self-contained RenderDoc 1.x integration (`--renderdoc-capture` & `F12`) with full resource labeling.
 - [x] **Profiling UI**: Real-Time Dear ImGui (`v1.91.9b`) Vulkan 1.3 Dynamic Rendering HUD & Runtime Toggles.
+- [x] **LOD Selection**: GPU-Driven Screen-Space Error-Metric Multi-LOD (4-Level Hierarchy) & Shadow LOD Bias.
 - [ ] ~~**HDR**: 10-bit Output & Tone Mapping.~~
 - [ ] ~~**Asset Pipeline**: Custom binary mesh loader.~~
 - [ ] ~~**Visuals**: Disney PBR lighting & CSM with PCF & LUT based **Sky Atmosphere**.~~
@@ -180,8 +203,11 @@ cmake --build build-clang-release -j
 | `--render-path <path>` | Shading path: `forward` (Bindless PBR) \| `visbuffer` (64-Bit Visibility Buffer) |
 | `--high-poly` | Use high-subdivision procedural meshes (Cube 4×4/face, Sphere 48×32, Torus 48×24, Cylinder 48) |
 | `--descriptor-mode=<mode>` | Bindless backend: `buffer` (`VK_EXT_descriptor_buffer`) \| `set` (`descriptorIndexing`) |
-| `--viz <mode>` | Debug visualization: `shaded` \| `phase` \| `hiz` \| `meshlets` \| `visbuffer` \| `cascades` |
+| `--viz <mode>` | Debug visualization: `shaded` \| `phase` \| `hiz` \| `meshlets` \| `visbuffer` \| `cascades` \| `lod` |
 | `--hiz-mip <N>` | Hi-Z mip level to inspect in `--viz hiz` mode (default `0`) |
+| `--disable-lod` | Disable GPU-driven error-metric Multi-LOD & shadow LOD bias (forces LOD0 everywhere) |
+| `--lod-error <px>` | Screen-space geometric error threshold in pixels (default `1.25`) |
+| `--disable-shadow-subtexel` | Disable sub-texel shadow caster culling in Cascades 1 & 2 |
 | `--disable-shadows` | Disable GPU-driven 3-Cascade CSM soft shadows |
 | `--disable-frustum-cull` | Disable GPU frustum culling |
 | `--disable-occlusion-cull` | Disable Two-Phase Hi-Z occlusion culling (baseline comparison) |
@@ -200,7 +226,7 @@ cmake --build build-clang-release -j
 ### Interactive Controls (`--frames 0`)
 * **`W / A / S / D` + `Q / E` + `LShift`**: Free-fly camera movement (hold `LShift` for fast speed)
 * **Right Mouse Drag**: Look around (automatically suppressed while hovering/interacting with HUD)
-* **`1` / `2` / `3` / `4` / `5` / `6`**: Switch debug visualization (`Shaded` / `Phase 1 vs 2` / `Hi-Z` / `Meshlets` / `VisBuffer IDs` / `CSM Cascades`)
+* **`1` / `2` / `3` / `4` / `5` / `6` / `7`**: Switch debug visualization (`Shaded` / `Phase 1 vs 2` / `Hi-Z` / `Meshlets` / `VisBuffer IDs` / `CSM Cascades` / `Error-Metric LOD`)
 * **`M`**: Toggle geometry pipeline (`Indirect` vs `VK_EXT_mesh_shader`)
 * **`V`**: Toggle shading path (`Forward PBR` vs `64-Bit VisBuffer`)
 * **`L`**: Toggle 3-Cascade CSM soft shadows

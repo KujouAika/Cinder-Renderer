@@ -42,7 +42,8 @@ enum class EDebugVizMode : uint8_t
     HiZ = 2,       // Reverse-Z Hi-Z 深度金字塔全屏热力图可视化
     Meshlets = 3,  // Nanite 风格逐 Meshlet 聚类彩色调试可视化
     VisBuffer = 4, // 64-Bit Visibility Buffer 逐三角形 ID 彩色调试可视化
-    Cascades = 5   // 3-Cascade CSM 阴影级联分布可视化 (Emerald / Amber / Cobalt)
+    Cascades = 5,  // 3-Cascade CSM 阴影级联分布可视化 (Emerald / Amber / Cobalt)
+    Lod = 6        // GPU-Driven 屏幕空间误差度量 Multi-LOD 分级可视化 (绿/青/琥珀/珊瑚红)
 };
 
 struct FAppConfig
@@ -59,6 +60,9 @@ struct FAppConfig
     bool bDisablePostHiZSkip = false;
     bool bDisableConeCull = false;
     bool bDisableShadows = false;
+    bool bDisableLod = false;
+    bool bDisableShadowSubTexelCull = false;
+    float LodPixelErrorThreshold = 1.25f;
     bool bHighPoly = false;
     bool bTestDisocclusion = false;
     bool bTestResize = false;
@@ -144,7 +148,7 @@ private:
     std::unique_ptr<FRHIPipeline> CullPhase2Pipeline;
     std::unique_ptr<FRHIPipeline> HiZDebugPipeline;
 
-    // 视锥冻结、管线切换、阴影开关、HUD 开关与调试可视化交互状态（支持 F/H/M/V/L/1-6/[ / ]/F12）
+    // 视锥冻结、管线切换、阴影/LOD 开关、HUD 开关与调试可视化交互状态（支持 F/H/M/V/L/1-7/[ / ]/F12）
     bool bShowHud = false;
     bool bFrustumCullEnabled = true;
     bool bOcclusionCullEnabled = true;
@@ -152,6 +156,9 @@ private:
     bool bConeCullEnabled = true;
     bool bCullFrozen = false;
     bool bShadowsEnabled = true;
+    bool bLodEnabled = true;
+    bool bShadowSubTexelCullEnabled = true;
+    float LodPixelErrorThreshold = 1.25f;
     bool bHasFrozenFrustum = false;
     bool bPrevFreezeKeyDown = false;
     bool bPrevKeyHDown = false;
@@ -161,6 +168,7 @@ private:
     bool bPrevKey4Down = false;
     bool bPrevKey5Down = false;
     bool bPrevKey6Down = false;
+    bool bPrevKey7Down = false;
     bool bPrevKeyMDown = false;
     bool bPrevKeyVDown = false;
     bool bPrevKeyLDown = false;

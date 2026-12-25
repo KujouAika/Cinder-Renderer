@@ -8,11 +8,15 @@
 #include <vector>
 #include <glm/gtc/matrix_transform.hpp>
 
-void FCascadedShadowMap::Init(FRHIDevice& InDevice, uint32_t InMeshCount, uint32_t InInstanceCount)
+void FCascadedShadowMap::Init(
+    FRHIDevice& InDevice,
+    uint32_t InMeshCount,
+    uint32_t InInstanceCount,
+    uint32_t InVisibleIdCapacity)
 {
-    if (InMeshCount == 0U || InInstanceCount == 0U)
+    if (InMeshCount == 0U || InInstanceCount == 0U || InVisibleIdCapacity < InInstanceCount)
     {
-        throw std::runtime_error("错误：FCascadedShadowMap::Init 需要非零的 MeshCount 与 InstanceCount！");
+        throw std::runtime_error("错误：FCascadedShadowMap::Init 需要有效的 MeshCount、InstanceCount 与 VisibleIdCapacity！");
     }
 
     MeshCount = InMeshCount;
@@ -108,7 +112,7 @@ void FCascadedShadowMap::Init(FRHIDevice& InDevice, uint32_t InMeshCount, uint32
 
             ShadowVisibleIdBuffers[FrameIdx][CascadeIdx].Create(
                 InDevice,
-                InstanceCount,
+                InVisibleIdCapacity,
                 ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
                 ERHIMemoryUsage::GPUOnly);
             InDevice.SetResourceName(
@@ -382,7 +386,10 @@ void FCascadedShadowMap::UpdateFrameData(
     const FCamera& InCamera,
     const glm::vec3& InSunDir,
     bool bInEnableShadows,
-    bool bInVizCascades)
+    bool bInVizCascades,
+    bool bInEnableLod,
+    bool bInEnableSubTexelCull,
+    float InShadowSubTexelMin)
 {
     check(bIsInitialized);
     check(InFrameSlot < MAX_FRAMES_IN_FLIGHT);
@@ -395,6 +402,11 @@ void FCascadedShadowMap::UpdateFrameData(
     ShadowData.ShadowSamplerId = ShadowSamplerBindlessId;
     ShadowData.bEnableShadows = bInEnableShadows ? 1U : 0U;
     ShadowData.bVizCascades = bInVizCascades ? 1U : 0U;
+    ShadowData.ShadowLodParams = glm::vec4(
+        InShadowSubTexelMin,
+        bInEnableLod ? 1.0f : 0.0f,
+        bInEnableSubTexelCull ? 1.0f : 0.0f,
+        0.0f);
 
     ShadowDataBuffers[InFrameSlot].Update(ShadowData);
 }

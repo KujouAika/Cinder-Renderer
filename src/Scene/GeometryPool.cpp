@@ -4,7 +4,7 @@
 #include <limits>
 #include <stdexcept>
 
-uint32_t FGeometryPool::AddMesh(const FMeshData& InData)
+uint32_t FGeometryPool::AddMesh(const FMeshData& InData, float InLocalGeometricError)
 {
     if (InData.Vertices.empty() || InData.Indices.empty())
     {
@@ -34,6 +34,7 @@ uint32_t FGeometryPool::AddMesh(const FMeshData& InData)
     Entry.FirstIndex = static_cast<uint32_t>(StagingIndices.size());
     Entry.VertexOffset = static_cast<int32_t>(StagingVertices.size());
     Entry.VertexCount = static_cast<uint32_t>(InData.Vertices.size());
+    Entry.LocalGeometricError = InLocalGeometricError;
     Entry.LocalBoundingSphere = glm::vec4(SphereCenter, std::sqrt(MaxRadiusSq));
     Entry.BoundsMin = BoundsMin;
     Entry.BoundsMax = BoundsMax;
@@ -135,7 +136,8 @@ void FGeometryPool::BuildGpuBuffers(FRHIDevice& InDevice)
         std::cout << "  - Mesh[" << MeshIdx << "]: Verts=" << Meshes[MeshIdx].VertexCount
                   << ", Tris=" << (Meshes[MeshIdx].IndexCount / 3U)
                   << ", Meshlets=" << Meshes[MeshIdx].MeshletCount
-                  << " (Offset=" << Meshes[MeshIdx].MeshletOffset << ")" << std::endl;
+                  << " (Offset=" << Meshes[MeshIdx].MeshletOffset
+                  << ", Err=" << Meshes[MeshIdx].LocalGeometricError << ")" << std::endl;
     }
 
     // 上传完成后释放 CPU 暂存副本

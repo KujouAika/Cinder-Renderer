@@ -65,6 +65,22 @@ namespace
             {
                 Config.bDisableShadows = true;
             }
+            else if (Arg == "--disable-lod")
+            {
+                Config.bDisableLod = true;
+            }
+            else if (Arg == "--disable-shadow-subtexel")
+            {
+                Config.bDisableShadowSubTexelCull = true;
+            }
+            else if (Arg == "--lod-error" && i + 1 < InArgc)
+            {
+                Config.LodPixelErrorThreshold = std::stof(InArgv[++i]);
+            }
+            else if (Arg.rfind("--lod-error=", 0) == 0)
+            {
+                Config.LodPixelErrorThreshold = std::stof(Arg.substr(12));
+            }
             else if (Arg == "--high-poly")
             {
                 Config.bHighPoly = true;
@@ -164,9 +180,13 @@ namespace
                 {
                     Config.VizMode = EDebugVizMode::Cascades;
                 }
+                else if (VizValue == "lod")
+                {
+                    Config.VizMode = EDebugVizMode::Lod;
+                }
                 else
                 {
-                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades）");
+                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades | lod）");
                 }
             }
             else if (Arg == "--viz=shaded")
@@ -192,6 +212,10 @@ namespace
             else if (Arg == "--viz=cascades")
             {
                 Config.VizMode = EDebugVizMode::Cascades;
+            }
+            else if (Arg == "--viz=lod")
+            {
+                Config.VizMode = EDebugVizMode::Lod;
             }
             else if (Arg == "--freeze-cull")
             {

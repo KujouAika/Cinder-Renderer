@@ -3,13 +3,13 @@
 > 本文档用于跨对话继承项目知识，减少重复探索的 token 消耗。
 > 每次架构变更后请同步更新对应章节。
 >
-> **最后更新**: 2026-12-25 (Stage 11 / Phase X-A~D 全面完成: Mesh Shaders + 64-Bit VisBuffer + 3-Cascade CSM + Dear ImGui HUD)
+> **最后更新**: 2026-12-25 (Stage 12 / Phase X-E 完成: GPU-Driven 屏幕空间误差度量 4-Level Multi-LOD + CSM 亚纹素剔除与阴影 LOD 偏移)
 
 ---
 
 ## 1. 项目概览
 
-基于 Vulkan 1.3+ 的现代化 **GPU-Driven 实时渲染器**，采用后端无关 RHI 抽象层设计，完整实现了 **BDA (Buffer Device Address)**、**双模式全局 Bindless 描述符 (`VK_EXT_descriptor_buffer` + `descriptorIndexing`)**、**Reverse-Z Two-Phase Hi-Z 遮挡剔除**、**硬件 `VK_EXT_mesh_shader` Task+Mesh 管线 (64v/124t Meshlets)**、**64-Bit Visibility Buffer (`R32G32_UINT`) + 解析重心 `SampleGrad` 延迟材质重建**、**GPU-Driven 3-Cascade `2048²` CSM 软阴影**、**内置 Dear ImGui (`v1.91.9b`) Vulkan 1.3 Dynamic Rendering 实时分析面板**、**Vulkan 1.3 Sync2 零停顿 GPU 时间戳分析器** 以及 **RenderDoc In-App API 集成**。
+基于 Vulkan 1.3+ 的现代化 **GPU-Driven 实时渲染器**，采用后端无关 RHI 抽象层设计，完整实现了 **BDA (Buffer Device Address)**、**双模式全局 Bindless 描述符 (`VK_EXT_descriptor_buffer` + `descriptorIndexing`)**、**Reverse-Z Two-Phase Hi-Z 遮挡剔除**、**GPU-Driven 屏幕空间误差度量 4-Level Multi-LOD**、**硬件 `VK_EXT_mesh_shader` Task+Mesh 管线 (64v/124t Meshlets)**、**64-Bit Visibility Buffer (`R32G32_UINT`) + 解析重心 `SampleGrad` 延迟材质重建**、**GPU-Driven 3-Cascade `2048²` CSM 软阴影 (含亚纹素投射体剔除与阴影级联 LOD 偏移)**、**内置 Dear ImGui (`v1.91.9b`) Vulkan 1.3 Dynamic Rendering 实时分析面板**、**Vulkan 1.3 Sync2 零停顿 GPU 时间戳分析器** 以及 **RenderDoc In-App API 集成**。
 
 | 项 | 值 |
 |---|---|
@@ -191,12 +191,13 @@ EndFrame()
  └─ Queue Present
 ```
 
-### Stage 7–11 核心数据结构与技术要点
+### Stage 7–12 核心数据结构与技术要点
 - **Stage 7 (`FGpuMeshInfo` 64 B / `FHiZPyramid` 融合 LDS / `DispatchIndirect` Post-HiZ)**: 按 `MeshId` 分区前缀和 `BaseInstanceSlot` 零额外显存合批；`EvenMipSteps` 自适应融合 LDS 乒乓写 Mip `0..4`；静态帧 `PostFrameHiZ` 自动跳过 (`0.006 ms`)。
 - **Stage 8 (Hardware Mesh Shaders — `FMeshletBuilder` + `MeshletPbr.hlsl`)**: 贪心空间连贯聚类（`<= 64` 顶点、`<= 124` 三角形，`FGpuMeshlet` 64 B 含包围球与背面法线圆锥）；`TwoPhaseCull.hlsl` 发射 16 B `FTaskWorkItem`（每 32 线程 Task Group 处理最多 32 个 Meshlet）；Task Shader 执行逐簇视锥、背面圆锥与 Phase 2 Hi-Z 剔除并原子写入 `FGpuCullStats` (`MeshletsTotal/Frustum/Cone/HiZ/Emitted`)。
-- **Stage 9 (64-Bit Visibility Buffer — `VisBufferWriteIndirect/Meshlet.hlsl` + `VisBufferShade.hlsl`)**: 全屏 `R32G32_UINT` 编码 `(InstanceId, PrimitiveId/MeshletId, Phase, PipelineBit)`，支持 Indirect 与 Mesh Shader 双路统一解码；全屏着色使用像素中心对齐齐次裁剪空间解析重心坐标与链式法则屏幕空间偏导 (`dLambda/dx, dLambda/dy`) 驱动各向异性 `SampleGrad`，无 `ddx/ddy` 跨边缘伪影、无近平面奇点、零 Overdraw 着色。
-- **Stage 10 (GPU-Driven 3-Cascade CSM — `FCascadedShadowMap` + `ShadowCommon.hlsli`)**: 3 张 `2048×2048` `D32_SFLOAT` 级联贴图，实用对数/线性混合分割 (`lambda=0.72`, `140m` 视距)，旋转不变包围球 + 光空间纹素对齐消除相机移动闪烁 + `90m` 上游遮挡延伸；每级联独立 GPU Wave 合批剔除（`<= 5` Draw）；着色彩样采用法线偏移防痤疮 + 9-Tap IGN 旋转 Vogel-Disk PCF 软阴影。
-- **Stage 11 (Vendored Dear ImGui `v1.91.9b` HUD — `FDebugHud`)**: 零外部网络依赖离线内置至 `src/ThirdParty/ImGui/` (`CinderImGui` STATIC + `SYSTEM` include 零警告)；独立 `VkDescriptorPool` (`FREE_DESCRIPTOR_SET_BIT`, `maxSets=16`) 在 `RHIDevice->Destroy()` 之前安全销毁；针对 sRGB 交换链内置 sRGB→Linear 配色转换，提供 90 帧曲线、10 Pass GPU 时间条、实时剔除/CSM/Meshlet 遥测与全特性交互开关 (`UiOverlay ≈ 0.019 ms`)。
+- **Stage 9 (64-Bit Visibility Buffer — `VisBufferWriteIndirect/Meshlet.hlsl` + `VisBufferShade.hlsl`)**: 全屏 `R32G32_UINT` 编码 `(PhaseBit[31], LodLevel[29..30], InstanceId+1[0..28] | PipelineBit[31], PrimitiveId/MeshletId)`，支持 Indirect 与 Mesh Shader 双路统一解码与 Bit-Exact 输出；全屏着色使用像素中心对齐齐次裁剪空间解析重心坐标与链式法则屏幕空间偏导 (`dLambda/dx, dLambda/dy`) 驱动各向异性 `SampleGrad`，无 `ddx/ddy` 跨边缘伪影、无近平面奇点、零 Overdraw 着色。
+- **Stage 10 (GPU-Driven 3-Cascade CSM — `FCascadedShadowMap` + `ShadowCommon.hlsli`)**: 3 张 `2048×2048` `D32_SFLOAT` 级联贴图，实用对数/线性混合分割 (`lambda=0.72`, `140m` 视距)，旋转不变包围球 + 光空间纹素对齐消除相机移动闪烁 + `90m` 上游遮挡延伸；每级联独立 GPU Wave 合批剔除；着色彩样采用法线偏移防痤疮 + 9-Tap IGN 旋转 Vogel-Disk PCF 软阴影。
+- **Stage 11 (Vendored Dear ImGui `v1.91.9b` HUD — `FDebugHud`)**: 零外部网络依赖离线内置至 `src/ThirdParty/ImGui/` (`CinderImGui` STATIC + `SYSTEM` include 零警告)；独立 `VkDescriptorPool` (`FREE_DESCRIPTOR_SET_BIT`, `maxSets=16`) 在 `RHIDevice->Destroy()` 之前安全销毁；针对 sRGB 交换链内置 sRGB→Linear 配色转换，提供 90 帧曲线、10 Pass GPU 时间条、实时剔除/LOD/CSM/Meshlet 遥测与全特性交互开关 (`UiOverlay ≈ 0.019 ms`)。
+- **Stage 12 (GPU-Driven Multi-LOD + CSM 亚纹素剔除与阴影 LOD 偏移 — `TwoPhaseCull.hlsl` + `ShadowCull.hlsl`)**: 5 种逻辑基础网格 × `MAX_LOD_LEVELS=4` = `20` 个连续 LOD 桶共享统一 Mega-Buffer；`FGpuMeshInfo` (64 B) 嵌入 `LocalGeometricError`，`FGpuFrameData` (640 B) 携带 `LodParams`，`FGpuCullStats` (80 B) 原子统计 `LodDrawnCounts[4]`；`VisibleInstanceIdBuffer` 采用 `4 × InstanceCount` 分区预留实现动态选级 100% 零溢出，并将 `LodLevel` 打包至 `VisibleId[30..31]` / `TaskWorkItem.w` / `VisBuffer.R[29..30]`；阴影剔除跳过地面、对 C1 (`2.0 px`) / C2 (`3.5 px`) 亚纹素非遮挡体自动剔除，并对级联自动施用 `C0: LOD0/1, C1: LOD2, C2: LOD3` 偏移（100k 高面数 `FrameTotal` 从 `7.624 ms` 降至 **`0.887 ms`**, **8.60× 提速**）。
 
 ---
 
@@ -255,8 +256,8 @@ cmake --build build-clang-release -j
 | Phase II | ✅ 完成 | Dynamic Rendering、Sync2、Timeline Semaphore、Imageless 查询 |
 | Phase III | ✅ 完成 | BDA (`TGpuPtr<T>`)、Bindless 纹理、Texture-ID PBR 材质、`VK_EXT_descriptor_buffer` |
 | Phase V | ✅ 完成 | GPU-Driven Mesh-Batched 合批 (≤5 DrawCalls)、Two-Phase 融合 LDS Hi-Z、DispatchIndirect Post-HiZ 跳过、100k 实例实机基准、GPU Profiler、RenderDoc API |
-| Phase X-A~D | ✅ 完成 | 硬件 Mesh Shaders (`VK_EXT_mesh_shader`)、64-Bit VisBuffer + 解析 `SampleGrad`、GPU-Driven 3-Cascade CSM 软阴影、内置 Dear ImGui (`v1.91.9b`) Vulkan 1.3 Dynamic Rendering HUD |
-| Phase X 后续 | 🔜 计划 | SDF 混合阴影、DAG LOD 流式加载、TaskGraph 调度、DLSS 4 |
+| Phase X-A~E | ✅ 完成 | 硬件 Mesh Shaders (`VK_EXT_mesh_shader`)、64-Bit VisBuffer + 解析 `SampleGrad`、GPU-Driven 3-Cascade CSM 软阴影、内置 Dear ImGui (`v1.91.9b`) HUD、GPU-Driven 4-Level Error-Metric Multi-LOD + CSM 亚纹素剔除与阴影 LOD 偏移 |
+| Phase X 后续 | 🔜 计划 | SDF 混合阴影、DAG 流式加载、TaskGraph 调度、DLSS 4 |
 
 ---
 

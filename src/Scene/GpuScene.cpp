@@ -25,23 +25,25 @@ void FGpuScene::BuildGpuBuffers(
     }
 
     MeshCount = InGeometryPool.GetMeshCount();
-    if (MeshCount == 0)
+    if (MeshCount == 0U || (MeshCount % MAX_LOD_LEVELS) != 0U)
     {
-        throw std::runtime_error("错误：FGpuScene::BuildGpuBuffers 中 GeometryPool 不包含任何网格！");
+        throw std::runtime_error("错误：FGpuScene::BuildGpuBuffers 要求 GeometryPool 网格数为 MAX_LOD_LEVELS 的正整数倍！");
     }
+    BaseMeshCount = MeshCount / MAX_LOD_LEVELS;
 
     CpuInstances = std::move(InInstances);
     OccluderCount = 0;
 
-    // 1. 统计各 MeshId 引用实例数并计算 VisibleInstanceIdBuffer 零浪费分区前缀和 BaseInstanceSlot
-    std::vector<uint32_t> MeshInstanceCounts(MeshCount, 0U);
+    // 1. 统计各逻辑 BaseMeshId 引用实例数；每个 LodMeshId = BaseMeshId * 4 + Lod 均预留 BaseMeshTotal 槽位
+    //    确保 GPU 每帧动态选级时（无论 0% 或 100% 落在任意 LOD）零溢出、零额外前缀和 Pass
+    std::vector<uint32_t> BaseMeshInstanceCounts(BaseMeshCount, 0U);
     for (const FGpuInstanceData& Inst : CpuInstances)
     {
-        if (Inst.MeshId >= MeshCount)
+        if (Inst.MeshId >= BaseMeshCount)
         {
-            throw std::runtime_error("错误：FGpuScene 检测到越界 MeshId=" + std::to_string(Inst.MeshId));
+            throw std::runtime_error("错误：FGpuScene 检测到越界 BaseMeshId=" + std::to_string(Inst.MeshId));
         }
-        ++MeshInstanceCounts[Inst.MeshId];
+        ++BaseMeshInstanceCounts[Inst.MeshId];
         if ((Inst.Flags & INSTANCE_FLAG_OCCLUDER) != 0U)
         {
             ++OccluderCount;
@@ -52,25 +54,38 @@ void FGpuScene::BuildGpuBuffers(
     MeshInfos.reserve(MeshCount);
     uint32_t RunningBaseSlot = 0U;
     MaxTaskWorkItems = 0U;
-    for (uint32_t MeshIdx = 0; MeshIdx < MeshCount; ++MeshIdx)
+
+    for (uint32_t BaseIdx = 0; BaseIdx < BaseMeshCount; ++BaseIdx)
     {
-        const FMeshEntry& Entry = InGeometryPool.GetMesh(MeshIdx);
-        FGpuMeshInfo Info{};
-        Info.IndexCount = Entry.IndexCount;
-        Info.FirstIndex = Entry.FirstIndex;
-        Info.VertexOffset = Entry.VertexOffset;
-        Info.VertexCount = Entry.VertexCount;
-        Info.LocalBoundingSphere = Entry.LocalBoundingSphere;
-        Info.BaseInstanceSlot = RunningBaseSlot;
-        Info.MaxInstanceCount = MeshInstanceCounts[MeshIdx];
-        Info.MeshletOffset = Entry.MeshletOffset;
-        Info.MeshletCount = Entry.MeshletCount;
-        RunningBaseSlot += MeshInstanceCounts[MeshIdx];
-        const uint32_t GroupsPerInstance = (Entry.MeshletCount + 31U) / 32U;
-        MaxTaskWorkItems += MeshInstanceCounts[MeshIdx] * std::max(GroupsPerInstance, 1U);
-        MeshInfos.push_back(Info);
+        const uint32_t BaseInstCount = BaseMeshInstanceCounts[BaseIdx];
+        uint32_t MaxGroupsPerInstance = 1U;
+        for (uint32_t Lod = 0; Lod < MAX_LOD_LEVELS; ++Lod)
+        {
+            const uint32_t LodMeshIdx = BaseIdx * MAX_LOD_LEVELS + Lod;
+            const FMeshEntry& Entry = InGeometryPool.GetMesh(LodMeshIdx);
+
+            FGpuMeshInfo Info{};
+            Info.IndexCount = Entry.IndexCount;
+            Info.FirstIndex = Entry.FirstIndex;
+            Info.VertexOffset = Entry.VertexOffset;
+            Info.VertexCount = Entry.VertexCount;
+            Info.LocalBoundingSphere = Entry.LocalBoundingSphere;
+            Info.BaseInstanceSlot = RunningBaseSlot;
+            Info.MaxInstanceCount = BaseInstCount;
+            Info.MeshletOffset = Entry.MeshletOffset;
+            Info.MeshletCount = Entry.MeshletCount;
+            Info.LocalGeometricError = Entry.LocalGeometricError;
+
+            RunningBaseSlot += BaseInstCount;
+            const uint32_t GroupsThisLod = (Entry.MeshletCount + 31U) / 32U;
+            MaxGroupsPerInstance = std::max(MaxGroupsPerInstance, GroupsThisLod);
+            MeshInfos.push_back(Info);
+        }
+        MaxTaskWorkItems += BaseInstCount * MaxGroupsPerInstance;
     }
-    check(RunningBaseSlot == CpuInstances.size());
+
+    VisibleIdCapacity = RunningBaseSlot;
+    check(VisibleIdCapacity == CpuInstances.size() * MAX_LOD_LEVELS);
     MaxTaskWorkItems = std::max(MaxTaskWorkItems, 1U);
 
     MeshInfoBuffer.Create(
@@ -169,14 +184,14 @@ void FGpuScene::BuildGpuBuffers(
 
         Phase1VisibleIdBuffers[FrameIdx].Create(
             InDevice,
-            InstanceCount,
+            VisibleIdCapacity,
             ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
             ERHIMemoryUsage::GPUOnly);
         InDevice.SetResourceName(Phase1VisibleIdBuffers[FrameIdx].GetBuffer(), ("Phase1VisibleIdBuffer" + Suffix).c_str());
 
         Phase2VisibleIdBuffers[FrameIdx].Create(
             InDevice,
-            InstanceCount,
+            VisibleIdCapacity,
             ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
             ERHIMemoryUsage::GPUOnly);
         InDevice.SetResourceName(Phase2VisibleIdBuffers[FrameIdx].GetBuffer(), ("Phase2VisibleIdBuffer" + Suffix).c_str());
@@ -211,9 +226,12 @@ void FGpuScene::BuildGpuBuffers(
         InDevice.SetResourceName(CullStatsReadbackBuffers[FrameIdx].get(), ("CullStatsReadbackBuffer" + Suffix).c_str());
     }
 
-    std::cout << "GPU-Driven Mesh-Batched Two-Phase 场景缓冲构建完成: 实例数=" << InstanceCount
-              << " (Occluder=" << OccluderCount << ", Meshes=" << MeshCount << ", MaxTaskWorkItems=" << MaxTaskWorkItems << ")"
+    std::cout << "GPU-Driven Multi-LOD Mesh-Batched Two-Phase 场景缓冲构建完成: 实例数=" << InstanceCount
+              << " (Occluder=" << OccluderCount << ", BaseMeshes=" << BaseMeshCount
+              << ", LodBuckets=" << MeshCount << ", VisibleIdCap=" << VisibleIdCapacity
+              << ", MaxTaskWorkItems=" << MaxTaskWorkItems << ")"
               << ", InstanceBuffer=" << (InstanceBuffer.GetByteSize() / 1024.0) << " KB"
+              << ", VisibleIdBuffer=" << (Phase1VisibleIdBuffers[0].GetByteSize() / 1024.0) << " KB x 2"
               << ", TaskWorkBuffer=" << (Phase1TaskWorkBuffers[0].GetByteSize() / 1024.0) << " KB x 2"
               << ", StatsBindlessIds=[" << CullStatsBindlessIds[0] << ", " << CullStatsBindlessIds[1] << "]"
               << std::endl;
@@ -248,6 +266,8 @@ void FGpuScene::ReleaseGpuBuffers()
     MeshInfoBuffer.Reset();
     CpuInstances.clear();
     MeshCount = 0;
+    BaseMeshCount = 0;
+    VisibleIdCapacity = 0;
     OccluderCount = 0;
     MaxTaskWorkItems = 0;
 }

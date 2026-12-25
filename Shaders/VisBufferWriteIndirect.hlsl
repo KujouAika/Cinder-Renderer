@@ -41,9 +41,11 @@ float4 LoadMulMat4(uint64_t MatrixAddr, float4 Vec)
 
 FVSOutput VSMain(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
 {
-    const uint OriginalInstanceId = vk::RawBufferLoad<uint>(
+    const uint PackedEntry = vk::RawBufferLoad<uint>(
         PC.VisibleIdBufferAddr + uint64_t(InstanceID) * 4ULL,
         4);
+    const uint OriginalInstanceId = PackedEntry & 0x3FFFFFFFu;
+    const uint LodLevel           = (PackedEntry >> 30u) & 0x3u;
 
     const uint64_t VertexAddr = PC.VertexBufferAddr + uint64_t(VertexID) * VERTEX_STRIDE_BYTES;
     const float4 PosU = vk::RawBufferLoad<float4>(VertexAddr + 0ULL, 16);
@@ -52,11 +54,13 @@ FVSOutput VSMain(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
     const float4 WorldPos = LoadMulMat4(InstAddr + INST_MODEL_OFFSET, float4(PosU.xyz, 1.0));
     const float4 ClipPos  = LoadMulMat4(PC.FrameDataAddr + FRAME_VIEWPROJ_OFFSET, WorldPos);
 
+    // 统一 64-Bit VisBuffer R 编码: bit 31 = Phase2, bits 29..30 = LodLevel (0..3), bits 0..28 = InstanceId + 1
     const uint PhaseBit = (PC.PassPhase == 2u) ? 0x80000000u : 0u;
+    const uint LodBits  = (LodLevel & 0x3u) << 29u;
 
     FVSOutput Out;
     Out.ClipPos = ClipPos;
-    Out.EncodedInstance = PhaseBit | ((OriginalInstanceId + 1u) & 0x7FFFFFFFu);
+    Out.EncodedInstance = PhaseBit | LodBits | ((OriginalInstanceId + 1u) & 0x1FFFFFFFu);
     return Out;
 }
 

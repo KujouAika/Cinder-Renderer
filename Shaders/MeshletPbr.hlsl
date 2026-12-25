@@ -228,11 +228,13 @@ void ASMain(
     const uint InstanceId    = WorkItem.x;
     const uint MeshletOffset = WorkItem.y;
     const uint MeshletCount  = WorkItem.z;
+    const uint LodLevel      = WorkItem.w & 0x3u;
 
     if (Lane == 0u)
     {
         gVisibleCount = 0u;
-        gPayload.InstanceId = InstanceId;
+        // 打包 ((LodLevel & 0x3) << 30) | (InstanceId & 0x3FFFFFFF) 以零负载增重透传 LOD 级别
+        gPayload.InstanceId = (LodLevel << 30u) | (InstanceId & 0x3FFFFFFFu);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -414,7 +416,8 @@ void MSMain(
     out primitives FMSPrimOut OutPrimitives[124])
 {
     const uint Lane = GroupThreadID.x;
-    const uint InstanceId = Payload.InstanceId;
+    const uint InstanceId = Payload.InstanceId & 0x3FFFFFFFu;
+    const uint LodLevel   = (Payload.InstanceId >> 30u) & 0x3u;
     const uint MeshletId  = Payload.MeshletIds[GroupID.x];
 
     const uint64_t MeshletAddr = PC.MeshletBufferAddr + uint64_t(MeshletId) * MESHLET_STRIDE_BYTES;
@@ -468,7 +471,7 @@ void MSMain(
             (PackedTri >> 16u) & 0xFFu);
 
         FMSPrimOut POut;
-        POut.MeshletId = MeshletId;
+        POut.MeshletId = ((LodLevel & 0x3u) << 30u) | (MeshletId & 0x3FFFFFFFu);
         OutPrimitives[TriIdx] = POut;
     }
 }
@@ -554,10 +557,22 @@ float4 PSMain(
     FMSVertexOut Input,
     [[vk::ext_decorate(5271)]] nointerpolation uint PrimMeshletId : TEXCOORD5) : SV_TARGET
 {
+    const uint MeshletId = PrimMeshletId & 0x3FFFFFFFu;
+    const uint LodLevel  = (PrimMeshletId >> 30u) & 0x3u;
+
+    // GPU-Driven Multi-LOD 调试可视化 (--viz lod 或按 7 键)
+    if (PC.VizMode == 6u)
+    {
+        const float3 GeoN = normalize(Input.WorldNorm);
+        const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET, 16);
+        const float3 SunL = normalize(SunDirIntensity.xyz);
+        return float4(ACESFilm(EvaluateLodVizColor(LodLevel, GeoN, SunL)), 1.0);
+    }
+
     // Meshlet 聚类调试可视化 (--viz meshlets 或按 4 键)
     if (PC.VizMode == 3u)
     {
-        uint Hash = (PrimMeshletId + 1u) * 747796405u + (Input.InstanceIndex + 1u) * 1664525u + 2891336453u;
+        uint Hash = (MeshletId + 1u) * 747796405u + (Input.InstanceIndex + 1u) * 1664525u + 2891336453u;
         Hash = ((Hash >> ((Hash >> 28u) + 4u)) ^ Hash) * 277803737u;
         Hash = (Hash >> 22u) ^ Hash;
 

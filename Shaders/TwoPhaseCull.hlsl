@@ -19,28 +19,33 @@ static const uint VIS_STATE_DRAWN_PHASE1     = 1u;
 static const uint VIS_STATE_TEST_IN_PHASE2   = 2u;
 
 // 结构体字节步长 (与 C++ static_assert 严格一致)
+static const uint     MAX_LOD_LEVELS            = 4u;
 static const uint64_t MESH_INFO_STRIDE_BYTES    = 64ULL;
+static const uint64_t MESH_SPHERE_OFFSET        = 16ULL;
 static const uint64_t MESH_BASE_SLOT_OFFSET     = 32ULL;
 static const uint64_t MESH_MESHLET_OFFSET       = 40ULL;
 static const uint64_t MESH_MESHLET_COUNT        = 44ULL;
+static const uint64_t MESH_ERROR_OFFSET         = 48ULL;
 static const uint64_t INSTANCE_STRIDE_BYTES     = 176ULL;
 static const uint64_t TASK_WORK_STRIDE_BYTES    = 16ULL;
 static const uint     INDIRECT_CMD_STRIDE_BYTES = 20u;
 
-// FGpuFrameData 字节偏移 (严格 608 字节)
+// FGpuFrameData 字节偏移 (严格 640 字节)
 static const uint64_t FRAME_VIEW_OFFSET         = 0ULL;
 static const uint64_t FRAME_PROJ_OFFSET         = 64ULL;
 static const uint64_t FRAME_PREV_VIEW_OFFSET    = 256ULL;
 static const uint64_t FRAME_PREV_PROJ_OFFSET    = 320ULL;
+static const uint64_t FRAME_CAMPOS_OFFSET       = 384ULL;
 static const uint64_t FRAME_NEARFAR_HIZ_OFFSET  = 464ULL; // float4(NearZ, FarZ, HiZWidth, HiZHeight)
 static const uint64_t FRAME_FRUSTUM_OFFSET      = 480ULL; // float4[6]
 static const uint64_t FRAME_HIZ_META_OFFSET     = 592ULL; // uint4(HiZMipCount, bHiZValid, Pad0, Pad1)
+static const uint64_t FRAME_LOD_PARAMS_OFFSET   = 624ULL; // float4(PixelErrorThreshold, bEnableLod, ShadowSubTexelMin, bEnableShadowSubTexelCull)
 
 // FGpuInstanceData 字节偏移 (严格 176 字节)
 static const uint64_t INST_SPHERE_OFFSET        = 128ULL;
-static const uint64_t INST_META_OFFSET          = 160ULL; // x=MeshId, y=MaterialId, z=Flags, w=Padding
+static const uint64_t INST_META_OFFSET          = 160ULL; // x=BaseMeshId, y=MaterialId, z=Flags, w=Padding
 
-// FGpuCullStats 字节偏移 (严格 48 字节)
+// FGpuCullStats 字节偏移 (严格 80 字节)
 static const uint STATS_PHASE1_DRAW_CALLS_OFFSET = 0u;
 static const uint STATS_PHASE2_DRAW_CALLS_OFFSET = 4u;
 static const uint STATS_TOTAL_INSTANCES_OFFSET   = 8u;
@@ -49,6 +54,7 @@ static const uint STATS_PHASE1_DRAWN_INST_OFFSET = 16u;
 static const uint STATS_PHASE2_DRAWN_INST_OFFSET = 20u;
 static const uint STATS_PHASE1_OCCLUDED_OFFSET   = 24u;
 static const uint STATS_FINAL_OCCLUDED_OFFSET    = 28u;
+static const uint STATS_LOD_COUNTS_OFFSET        = 64u; // uint[4] at bytes 64..79
 
 // 全局 Bindless 描述符数组
 [[vk::binding(0, 0)]] SamplerState gSamplers[];
@@ -179,17 +185,92 @@ bool IsSphereOccludedByHiZ(
 }
 
 // =============================================================================
-// Wave 标量化按 MeshId 合批流压缩（必须在 Wave 统一控制流中调用）
-//   - 每 Wave 对每种活跃 MeshId 仅执行 1 次全局原子加 MeshCmdBuf[MeshId].InstanceCount
-//   - 将原始 InstanceId 写入 VisibleIdBuffer[BaseInstanceSlot + BaseLocalSlot + LanePrefix]
+// GPU-Driven 屏幕空间误差度量 Multi-LOD 选择器
+//   - 根据投影像素误差 ScreenErrorPx = (LocalError * WorldScale * ProjScale) / SafeDist
+//     自粗向细 (LOD3 -> LOD1) 选取满足 ScreenErrorPx <= PixelErrorThreshold 的最粗层级
+//   - 若 LocalError == 0（如地面/标准立方体无简化层级）则跳过，保底使用 LOD0
 // =============================================================================
-void WaveCompactMeshBatched(bool bDraw, uint InstanceId, uint MeshId)
+uint SelectScreenSpaceLod(uint BaseMeshId, float4 WorldSphere)
+{
+    const float4 LodParams = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_LOD_PARAMS_OFFSET, 16);
+    const float PixelErrorThreshold = LodParams.x;
+    const bool bEnableLod = (LodParams.y > 0.5);
+
+    if (!bEnableLod)
+    {
+        return 0u;
+    }
+
+    const float3 CameraPos = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_CAMPOS_OFFSET, 16).xyz;
+    const float4 NearFarHiZ = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_NEARFAR_HIZ_OFFSET, 16);
+    const float NearZ = NearFarHiZ.x;
+    const float ScreenHeight = NearFarHiZ.w;
+
+    const float P11 = abs(vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_PROJ_OFFSET + 16ULL, 16).y);
+    const float ProjScale = P11 * ScreenHeight * 0.5;
+
+    const float ViewDist = length(WorldSphere.xyz - CameraPos);
+    const float SafeDist = max(ViewDist - WorldSphere.w, NearZ);
+
+    const uint Lod0MeshId = BaseMeshId * MAX_LOD_LEVELS;
+    const float LocalRadius = vk::RawBufferLoad<float4>(
+        PC.MeshInfoBufferAddr + uint64_t(Lod0MeshId) * MESH_INFO_STRIDE_BYTES + MESH_SPHERE_OFFSET,
+        16).w;
+    const float WorldScale = WorldSphere.w / max(LocalRadius, 1e-4);
+
+    [unroll]
+    for (int Lod = 3; Lod >= 1; --Lod)
+    {
+        const uint CandidateMeshId = Lod0MeshId + uint(Lod);
+        const float LocalError = vk::RawBufferLoad<float>(
+            PC.MeshInfoBufferAddr + uint64_t(CandidateMeshId) * MESH_INFO_STRIDE_BYTES + MESH_ERROR_OFFSET,
+            4);
+        if (LocalError > 0.0)
+        {
+            const float ScreenErrorPx = (LocalError * WorldScale * ProjScale) / SafeDist;
+            if (ScreenErrorPx <= PixelErrorThreshold)
+            {
+                return uint(Lod);
+            }
+        }
+    }
+
+    return 0u;
+}
+
+// =============================================================================
+// Wave 级 LOD 分布原子统计（每 Wave 至多 4 次标量原子加）
+// =============================================================================
+void WaveAccumulateLodStats(bool bDraw, uint SelectedLod)
+{
+    const uint WaveLod0 = WaveActiveCountBits(bDraw && (SelectedLod == 0u));
+    const uint WaveLod1 = WaveActiveCountBits(bDraw && (SelectedLod == 1u));
+    const uint WaveLod2 = WaveActiveCountBits(bDraw && (SelectedLod == 2u));
+    const uint WaveLod3 = WaveActiveCountBits(bDraw && (SelectedLod == 3u));
+
+    if (WaveIsFirstLane())
+    {
+        RWByteAddressBuffer StatsBuf = gStorageBuffers[NonUniformResourceIndex(PC.StatsBufferBindlessId)];
+        uint PrevVal = 0u;
+        if (WaveLod0 > 0u) { StatsBuf.InterlockedAdd(STATS_LOD_COUNTS_OFFSET + 0u,  WaveLod0, PrevVal); }
+        if (WaveLod1 > 0u) { StatsBuf.InterlockedAdd(STATS_LOD_COUNTS_OFFSET + 4u,  WaveLod1, PrevVal); }
+        if (WaveLod2 > 0u) { StatsBuf.InterlockedAdd(STATS_LOD_COUNTS_OFFSET + 8u,  WaveLod2, PrevVal); }
+        if (WaveLod3 > 0u) { StatsBuf.InterlockedAdd(STATS_LOD_COUNTS_OFFSET + 12u, WaveLod3, PrevVal); }
+    }
+}
+
+// =============================================================================
+// Wave 标量化按 LodMeshId 合批流压缩（必须在 Wave 统一控制流中调用）
+//   - 每 Wave 对每种活跃 LodMeshId 仅执行 1 次全局原子加 MeshCmdBuf[LodMeshId].InstanceCount
+//   - 将打包后的 ((SelectedLod & 0x3) << 30) | (InstanceId & 0x3FFFFFFF) 写入 VisibleIdBuffer
+// =============================================================================
+void WaveCompactMeshBatched(bool bDraw, uint InstanceId, uint LodMeshId, uint SelectedLod)
 {
     bool bPending = bDraw;
     while (WaveActiveAnyTrue(bPending))
     {
-        const uint ActiveMesh = WaveActiveMin(bPending ? MeshId : 0xFFFFFFFFu);
-        const bool bMatches = bPending && (MeshId == ActiveMesh);
+        const uint ActiveMesh = WaveActiveMin(bPending ? LodMeshId : 0xFFFFFFFFu);
+        const bool bMatches = bPending && (LodMeshId == ActiveMesh);
         const uint MatchCount = WaveActiveCountBits(bMatches);
         const uint LanePrefix = WavePrefixCountBits(bMatches);
 
@@ -209,9 +290,10 @@ void WaveCompactMeshBatched(bool bDraw, uint InstanceId, uint MeshId)
                 PC.MeshInfoBufferAddr + uint64_t(ActiveMesh) * MESH_INFO_STRIDE_BYTES + MESH_BASE_SLOT_OFFSET,
                 4);
             const uint WriteSlot = BaseInstanceSlot + BaseLocalSlot + LanePrefix;
+            const uint PackedEntry = ((SelectedLod & 0x3u) << 30u) | (InstanceId & 0x3FFFFFFFu);
             vk::RawBufferStore<uint>(
                 PC.VisibleIdBufferAddr + uint64_t(WriteSlot) * 4ULL,
-                InstanceId,
+                PackedEntry,
                 4);
             bPending = false;
         }
@@ -220,10 +302,10 @@ void WaveCompactMeshBatched(bool bDraw, uint InstanceId, uint MeshId)
 
 // =============================================================================
 // Wave 级 Task Work 发射器（用于 VK_EXT_mesh_shader 硬件管线）
-//   - 每个存活实例按 ceil(MeshletCount / 32) 发射 1..N 个 16B FTaskWorkItem
-//   - 每 Wave 仅执行 1 次全局原子加 TaskCmdBuf.GroupCountX
+//   - 每个存活实例按选定 LodMeshId 的 ceil(MeshletCount / 32) 发射 1..N 个 16B FTaskWorkItem
+//   - TaskWorkItem.w 携带 SelectedLod，每 Wave 仅执行 1 次全局原子加 TaskCmdBuf.GroupCountX
 // =============================================================================
-void WaveEmitTaskWork(bool bDraw, uint InstanceId, uint MeshId)
+void WaveEmitTaskWork(bool bDraw, uint InstanceId, uint LodMeshId, uint SelectedLod)
 {
     uint MeshletOffset = 0u;
     uint MeshletCount  = 0u;
@@ -231,7 +313,7 @@ void WaveEmitTaskWork(bool bDraw, uint InstanceId, uint MeshId)
 
     if (bDraw)
     {
-        const uint64_t MeshAddr = PC.MeshInfoBufferAddr + uint64_t(MeshId) * MESH_INFO_STRIDE_BYTES;
+        const uint64_t MeshAddr = PC.MeshInfoBufferAddr + uint64_t(LodMeshId) * MESH_INFO_STRIDE_BYTES;
         MeshletOffset = vk::RawBufferLoad<uint>(MeshAddr + MESH_MESHLET_OFFSET, 4);
         MeshletCount  = vk::RawBufferLoad<uint>(MeshAddr + MESH_MESHLET_COUNT, 4);
         GroupCount    = (MeshletCount + 31u) >> 5;
@@ -261,13 +343,13 @@ void WaveEmitTaskWork(bool bDraw, uint InstanceId, uint MeshId)
             const uint LocalBase = GroupIdx * 32u;
             const uint Count = min(32u, MeshletCount - LocalBase);
             const uint64_t DstAddr = PC.TaskWorkBufferAddr + uint64_t(WaveBaseSlot + LaneGroupOffset + GroupIdx) * TASK_WORK_STRIDE_BYTES;
-            vk::RawBufferStore<uint4>(DstAddr, uint4(InstanceId, MeshletOffset + LocalBase, Count, 0u), 16);
+            vk::RawBufferStore<uint4>(DstAddr, uint4(InstanceId, MeshletOffset + LocalBase, Count, SelectedLod), 16);
         }
     }
 }
 
 // =============================================================================
-// Phase 1 Compute Entry: 当前帧视锥剔除 + 上一帧 Hi-Z 时序重投影预测 + Mesh 合批压缩
+// Phase 1 Compute Entry: 当前帧视锥剔除 + 上一帧 Hi-Z 时序重投影预测 + Multi-LOD 选级与合批压缩
 // =============================================================================
 [numthreads(64, 1, 1)]
 void CSMainPhase1(uint3 DispatchThreadID : SV_DispatchThreadID)
@@ -278,7 +360,8 @@ void CSMainPhase1(uint3 DispatchThreadID : SV_DispatchThreadID)
     bool bFrustumVisible = false;
     bool bPhase1Rejected = false;
     bool bDrawPhase1 = false;
-    uint MeshId = 0u;
+    uint LodMeshId = 0u;
+    uint SelectedLod = 0u;
 
     if (bInBounds)
     {
@@ -314,8 +397,8 @@ void CSMainPhase1(uint3 DispatchThreadID : SV_DispatchThreadID)
         else
         {
             const uint4 InstMeta = vk::RawBufferLoad<uint4>(InstAddr + INST_META_OFFSET, 16);
-            MeshId = InstMeta.x;
-            const uint InstFlags = InstMeta.z;
+            const uint BaseMeshId = InstMeta.x;
+            const uint InstFlags  = InstMeta.z;
 
             const uint4 HiZMeta = vk::RawBufferLoad<uint4>(PC.FrameDataAddr + FRAME_HIZ_META_OFFSET, 16);
             const uint HiZMipCount = HiZMeta.x;
@@ -356,6 +439,8 @@ void CSMainPhase1(uint3 DispatchThreadID : SV_DispatchThreadID)
             else
             {
                 bDrawPhase1 = true;
+                SelectedLod = SelectScreenSpaceLod(BaseMeshId, WorldSphere);
+                LodMeshId   = BaseMeshId * MAX_LOD_LEVELS + SelectedLod;
                 vk::RawBufferStore<uint>(
                     PC.VisibilityStateBufferAddr + uint64_t(InstanceId) * 4ULL,
                     VIS_STATE_DRAWN_PHASE1,
@@ -396,19 +481,21 @@ void CSMainPhase1(uint3 DispatchThreadID : SV_DispatchThreadID)
             PrevVal);
     }
 
-    // 按当前渲染模式分派：Mesh Shader 发射 TaskWorkItem 或 Indirect 按 MeshId 合批压缩
+    WaveAccumulateLodStats(bDrawPhase1, SelectedLod);
+
+    // 按当前渲染模式分派：Mesh Shader 发射 TaskWorkItem 或 Indirect 按 LodMeshId 合批压缩
     if (PC.bEmitTaskWork != 0u)
     {
-        WaveEmitTaskWork(bDrawPhase1, InstanceId, MeshId);
+        WaveEmitTaskWork(bDrawPhase1, InstanceId, LodMeshId, SelectedLod);
     }
     else
     {
-        WaveCompactMeshBatched(bDrawPhase1, InstanceId, MeshId);
+        WaveCompactMeshBatched(bDrawPhase1, InstanceId, LodMeshId, SelectedLod);
     }
 }
 
 // =============================================================================
-// Phase 2 Compute Entry: 对 Phase 1 暂拒实例用当前帧 Hi-Z 精确复测 + Mesh 合批压缩
+// Phase 2 Compute Entry: 对 Phase 1 暂拒实例用当前帧 Hi-Z 精确复测 + Multi-LOD 选级与合批压缩
 // =============================================================================
 [numthreads(64, 1, 1)]
 void CSMainPhase2(uint3 DispatchThreadID : SV_DispatchThreadID)
@@ -418,7 +505,8 @@ void CSMainPhase2(uint3 DispatchThreadID : SV_DispatchThreadID)
 
     bool bDrawPhase2 = false;
     bool bFinalOccluded = false;
-    uint MeshId = 0u;
+    uint LodMeshId = 0u;
+    uint SelectedLod = 0u;
 
     if (bInBounds)
     {
@@ -450,7 +538,9 @@ void CSMainPhase2(uint3 DispatchThreadID : SV_DispatchThreadID)
             else
             {
                 bDrawPhase2 = true;
-                MeshId = vk::RawBufferLoad<uint>(InstAddr + INST_META_OFFSET, 4);
+                const uint BaseMeshId = vk::RawBufferLoad<uint>(InstAddr + INST_META_OFFSET, 4);
+                SelectedLod = SelectScreenSpaceLod(BaseMeshId, WorldSphere);
+                LodMeshId   = BaseMeshId * MAX_LOD_LEVELS + SelectedLod;
             }
         }
     }
@@ -477,13 +567,15 @@ void CSMainPhase2(uint3 DispatchThreadID : SV_DispatchThreadID)
             PrevVal);
     }
 
-    // 按当前渲染模式分派：Mesh Shader 发射 TaskWorkItem 或 Indirect 按 MeshId 合批压缩
+    WaveAccumulateLodStats(bDrawPhase2, SelectedLod);
+
+    // 按当前渲染模式分派：Mesh Shader 发射 TaskWorkItem 或 Indirect 按 LodMeshId 合批压缩
     if (PC.bEmitTaskWork != 0u)
     {
-        WaveEmitTaskWork(bDrawPhase2, InstanceId, MeshId);
+        WaveEmitTaskWork(bDrawPhase2, InstanceId, LodMeshId, SelectedLod);
     }
     else
     {
-        WaveCompactMeshBatched(bDrawPhase2, InstanceId, MeshId);
+        WaveCompactMeshBatched(bDrawPhase2, InstanceId, LodMeshId, SelectedLod);
     }
 }

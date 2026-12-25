@@ -44,7 +44,7 @@ struct FHudState
     // --- 可交互实时渲染控制 ---
     int PipelineMode = 0; // 0 = Indirect, 1 = MeshShader
     int RenderPath = 0;   // 0 = Forward, 1 = VisBuffer
-    int VizMode = 0;      // 0 = Shaded, 1 = Phase, 2 = HiZ, 3 = Meshlets, 4 = VisBuffer, 5 = Cascades
+    int VizMode = 0;      // 0 = Shaded, 1 = Phase, 2 = HiZ, 3 = Meshlets, 4 = VisBuffer, 5 = Cascades, 6 = LOD
     int HiZDebugMip = 0;
     bool bShadowsEnabled = true;
     bool bFrustumCullEnabled = true;
@@ -52,6 +52,9 @@ struct FHudState
     bool bPostHiZSkipEnabled = true;
     bool bConeCullEnabled = true;
     bool bFreezeFrustum = false;
+    bool bLodEnabled = true;
+    float LodErrorThresholdPx = 1.25f;
+    bool bShadowSubTexelCullEnabled = true;
 
     // --- 单帧交互动作请求（由 Application 消费后清零）---
     std::string RequestedCameraPreset;

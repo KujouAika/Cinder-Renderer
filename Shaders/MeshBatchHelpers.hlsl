@@ -54,12 +54,12 @@ void CSPrepareFrame(uint3 DispatchThreadID : SV_DispatchThreadID)
 {
     const uint MeshIdx = DispatchThreadID.x;
 
-    // 线程 0 清零全部 64 字节 CullStatsBuf，填入 TotalInstances，并重置 Mesh Shader 间接任务命令
+    // 线程 0 清零全部 80 字节 CullStatsBuf（含 LodDrawnCounts[0..3]），填入 TotalInstances，并重置 Mesh Shader 间接任务命令
     if (MeshIdx == 0u)
     {
         RWByteAddressBuffer StatsBuf = gStorageBuffers[NonUniformResourceIndex(PC.StatsBufferBindlessId)];
         [unroll]
-        for (uint Offset = 0u; Offset < 64u; Offset += 4u)
+        for (uint Offset = 0u; Offset < 80u; Offset += 4u)
         {
             StatsBuf.Store(Offset, 0u);
         }

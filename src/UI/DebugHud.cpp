@@ -516,6 +516,13 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
                 "Hi-Z Occluded: %u (%.1f%% of Frustum)",
                 Stats.FinalOccluded,
                 OccPct);
+            ImGui::TextColored(
+                AccentAmber,
+                "LOD Dist: L0=%u  L1=%u  L2=%u  L3=%u",
+                Stats.LodDrawnCounts[0],
+                Stats.LodDrawnCounts[1],
+                Stats.LodDrawnCounts[2],
+                Stats.LodDrawnCounts[3]);
 
             if (InOutState.bHasShadowStats && InOutState.bShadowsEnabled)
             {
@@ -589,13 +596,14 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             "Hi-Z Pyramid",
             "Meshlet Clusters",
             "VisBuffer IDs",
-            "CSM Cascades"
+            "CSM Cascades",
+            "Error-Metric LOD"
         };
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Debug Viz:");
         ImGui::SameLine(86.0f);
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 6);
+        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 7);
 
         if (InOutState.VizMode == 2)
         {
@@ -628,8 +636,20 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             ImGui::TableSetColumnIndex(1);
             ImGui::Checkbox("Freeze Frustum", &InOutState.bFreezeFrustum);
 
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::Checkbox("GPU Error-Metric LOD", &InOutState.bLodEnabled);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Checkbox("Shadow Sub-Texel Cull", &InOutState.bShadowSubTexelCullEnabled);
+
             ImGui::EndTable();
         }
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("LOD Error:");
+        ImGui::SameLine(86.0f);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##LodErrorSlider", &InOutState.LodErrorThresholdPx, 0.25f, 4.0f, "%.2f px");
 
         // Camera Presets
         ImGui::AlignTextToFramePadding();

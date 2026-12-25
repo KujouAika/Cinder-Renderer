@@ -10,6 +10,7 @@
 static const float PI = 3.14159265359;
 
 // 结构体字节步长（与 C++ static_assert 严格一致）
+static const uint     MAX_LOD_LEVELS         = 4u;
 static const uint64_t VERTEX_STRIDE_BYTES    = 48ULL;
 static const uint64_t INSTANCE_STRIDE_BYTES  = 176ULL;
 static const uint64_t MATERIAL_STRIDE_BYTES  = 64ULL;
@@ -206,15 +207,17 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         return float4(0.08, 0.14, 0.26, 1.0);
     }
 
-    // 2. 解包 Phase 位、InstanceId 与三角形引用（统一支持 Indirect 与 Mesh Shader）
+    // 2. 解包 Phase 位、LodLevel (bits 29..30)、InstanceId (bits 0..28) 与三角形引用
     const bool bIsPhase2  = (VisSample.x & 0x80000000u) != 0u;
-    const uint InstanceId = (VisSample.x & 0x7FFFFFFFu) - 1u;
+    const uint LodLevel   = (VisSample.x >> 29u) & 0x3u;
+    const uint InstanceId = (VisSample.x & 0x1FFFFFFFu) - 1u;
     const bool bIsMeshlet = (VisSample.y & 0x80000000u) != 0u;
 
     const uint64_t InstAddr = PC.InstanceBufferAddr + uint64_t(InstanceId) * INSTANCE_STRIDE_BYTES;
     const uint4 InstMeta    = vk::RawBufferLoad<uint4>(InstAddr + INST_META_OFFSET, 16);
-    const uint MeshId       = InstMeta.x;
+    const uint BaseMeshId   = InstMeta.x;
     const uint MaterialId   = InstMeta.y;
+    const uint LodMeshId    = BaseMeshId * MAX_LOD_LEVELS + LodLevel;
 
     uint VIdx0 = 0u;
     uint VIdx1 = 0u;
@@ -248,7 +251,7 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
     {
         PrimId = VisSample.y & 0x7FFFFFFFu;
 
-        const uint64_t MeshInfoAddr = PC.MeshInfoBufferAddr + uint64_t(MeshId) * MESH_INFO_STRIDE_BYTES;
+        const uint64_t MeshInfoAddr = PC.MeshInfoBufferAddr + uint64_t(LodMeshId) * MESH_INFO_STRIDE_BYTES;
         const uint4 MeshHeader = vk::RawBufferLoad<uint4>(MeshInfoAddr + 0ULL, 16);
         const uint FirstIndex  = MeshHeader.y;
         const int VertexOffset = asint(MeshHeader.z);
@@ -357,7 +360,7 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
     if (PC.VizMode == 4u)
     {
         const uint TriKey = bIsMeshlet ? ((MeshletId << 8u) | LocalTriIdx) : PrimId;
-        const float3 TriColor = HashVividColor(TriKey, InstanceId * 37u + MeshId, 0.86);
+        const float3 TriColor = HashVividColor(TriKey, InstanceId * 37u + LodMeshId, 0.86);
 
         const float3 GeoN = normalize(InterpWorldNorm);
         const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET, 16);
@@ -367,6 +370,15 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         const float Shade = 0.28 + 0.22 * Hemi + 0.72 * NdotL;
 
         return float4(ACESFilm(TriColor * Shade * 1.35), 1.0);
+    }
+
+    // 5c. GPU-Driven Multi-LOD 分级可视化 (--viz lod 或按 7 键)
+    if (PC.VizMode == 6u)
+    {
+        const float3 GeoN = normalize(InterpWorldNorm);
+        const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET, 16);
+        const float3 SunL = normalize(SunDirIntensity.xyz);
+        return float4(ACESFilm(EvaluateLodVizColor(LodLevel, GeoN, SunL)), 1.0);
     }
 
     // 6. 重建世界坐标、切线与 UV，并解析求得屏幕空间 UV 梯度 (dUV_dx, dUV_dy)

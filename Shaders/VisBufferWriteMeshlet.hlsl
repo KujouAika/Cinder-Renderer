@@ -76,7 +76,8 @@ void MSMain(
     out primitives FMSPrimOut OutPrimitives[124])
 {
     const uint Lane = GroupThreadID.x;
-    const uint InstanceId = Payload.InstanceId;
+    const uint InstanceId = Payload.InstanceId & 0x3FFFFFFFu;
+    const uint LodLevel   = (Payload.InstanceId >> 30u) & 0x3u;
     const uint MeshletId  = Payload.MeshletIds[GroupID.x];
 
     const uint64_t MeshletAddr = PC.MeshletBufferAddr + uint64_t(MeshletId) * MESHLET_STRIDE_BYTES;
@@ -109,8 +110,10 @@ void MSMain(
     }
 
     // 2. 并行解包三角形索引并写入逐图元 64-Bit VisData
+    //    统一 R 编码: bit 31 = Phase2, bits 29..30 = LodLevel (0..3), bits 0..28 = InstanceId + 1
     const uint PhaseBit = (PC.PassPhase == 2u) ? 0x80000000u : 0u;
-    const uint EncodedInstance = PhaseBit | ((InstanceId + 1u) & 0x7FFFFFFFu);
+    const uint LodBits  = (LodLevel & 0x3u) << 29u;
+    const uint EncodedInstance = PhaseBit | LodBits | ((InstanceId + 1u) & 0x1FFFFFFFu);
     const uint MeshletTriPrefix = 0x80000000u | ((MeshletId & 0x7FFFFFu) << 8u);
 
     for (uint TriIdx = Lane; TriIdx < TriangleCount; TriIdx += 64u)

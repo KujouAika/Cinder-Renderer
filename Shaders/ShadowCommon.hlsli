@@ -231,3 +231,26 @@ float3 ApplyCascadeVizTint(float3 MappedColor, uint CascadeIdx)
     const float3 ShadedTint = CascadeTint * (0.45 + 0.75 * Luma);
     return saturate(lerp(MappedColor, ShadedTint, 0.42));
 }
+
+// GPU-Driven Multi-LOD 调试着色 (VizMode == 6: LOD0=Emerald, LOD1=Cyan, LOD2=Amber, LOD3=Coral Red)
+float3 EvaluateLodVizColor(uint LodLevel, float3 GeoN, float3 SunL)
+{
+    float3 LodColor = float3(0.92, 0.08, 0.06); // LOD3: Coral Red
+    if (LodLevel == 0u)
+    {
+        LodColor = float3(0.02, 0.72, 0.16);    // LOD0: Emerald Green
+    }
+    else if (LodLevel == 1u)
+    {
+        LodColor = float3(0.02, 0.56, 0.96);    // LOD1: Bright Cyan
+    }
+    else if (LodLevel == 2u)
+    {
+        LodColor = float3(0.96, 0.52, 0.02);    // LOD2: Warm Amber
+    }
+
+    const float NdotL = saturate(dot(GeoN, SunL));
+    const float Hemi = GeoN.y * 0.5 + 0.5;
+    const float Shade = 0.28 + 0.22 * Hemi + 0.72 * NdotL;
+    return LodColor * Shade * 1.25;
+}

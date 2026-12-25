@@ -64,6 +64,7 @@ struct FVSOutput
     float4 WorldTangent : TEXCOORD2; // xyz = 世界空间切线, w = 副切线手性
     float2 UV           : TEXCOORD3;
     nointerpolation uint InstanceIndex : TEXCOORD4;
+    nointerpolation uint LodLevel      : TEXCOORD5;
 };
 
 // 从列主序 4x4 矩阵地址加载并执行 Matrix * Vector
@@ -89,9 +90,11 @@ float3 LoadMulMat3(uint64_t MatrixAddr, float3 Vec)
 // =============================================================================
 FVSOutput VSMain(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
 {
-    const uint OriginalInstanceId = vk::RawBufferLoad<uint>(
+    const uint PackedEntry = vk::RawBufferLoad<uint>(
         PC.VisibleIdBufferAddr + uint64_t(InstanceID) * 4ULL,
         4);
+    const uint OriginalInstanceId = PackedEntry & 0x3FFFFFFFu;
+    const uint LodLevel           = (PackedEntry >> 30u) & 0x3u;
 
     const uint64_t VertexAddr = PC.VertexBufferAddr + uint64_t(VertexID) * VERTEX_STRIDE_BYTES;
     const float4 PosU    = vk::RawBufferLoad<float4>(VertexAddr + 0ULL,  16);
@@ -112,6 +115,7 @@ FVSOutput VSMain(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
     Out.WorldTangent = float4(WorldTangent, Tangent.w);
     Out.UV = float2(PosU.w, NormV.w);
     Out.InstanceIndex = OriginalInstanceId;
+    Out.LodLevel = LodLevel;
     return Out;
 }
 
@@ -191,6 +195,15 @@ float3 ACESFilm(float3 X)
 // =============================================================================
 float4 PSMain(FVSOutput Input) : SV_TARGET
 {
+    // GPU-Driven Multi-LOD 调试可视化 (--viz lod 或按 7 键)
+    if (PC.VizMode == 6u)
+    {
+        const float3 GeoN = normalize(Input.WorldNorm);
+        const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET, 16);
+        const float3 SunL = normalize(SunDirIntensity.xyz);
+        return float4(ACESFilm(EvaluateLodVizColor(Input.LodLevel, GeoN, SunL)), 1.0);
+    }
+
     const uint64_t InstAddr = PC.InstanceBufferAddr + uint64_t(Input.InstanceIndex) * INSTANCE_STRIDE_BYTES;
     const float4 ColorTint  = vk::RawBufferLoad<float4>(InstAddr + INST_TINT_OFFSET, 16);
     const uint4 InstMeta    = vk::RawBufferLoad<uint4>(InstAddr + INST_META_OFFSET, 16);

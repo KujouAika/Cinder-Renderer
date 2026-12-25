@@ -21,8 +21,8 @@ public:
     FGeometryPool(const FGeometryPool&) = delete;
     FGeometryPool& operator=(const FGeometryPool&) = delete;
 
-    // 注册网格并计算局部 AABB 与包围球，返回 MeshId
-    uint32_t AddMesh(const FMeshData& InData);
+    // 注册网格、局部几何误差并计算局部 AABB 与包围球，返回 MeshId
+    uint32_t AddMesh(const FMeshData& InData, float InLocalGeometricError = 0.0f);
 
     // 将暂存区所有顶点/索引一次性上传至 GPUOnly Mega-Buffer
     void BuildGpuBuffers(FRHIDevice& InDevice);

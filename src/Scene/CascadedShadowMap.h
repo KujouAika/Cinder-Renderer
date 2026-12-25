@@ -29,13 +29,14 @@ struct alignas(16) FShadowDrawStats
 static_assert(sizeof(FShadowDrawStats) == 16, "FShadowDrawStats 必须严格为 16 字节");
 
 // =============================================================================
-// FGpuShadowData: 严格 544 字节、16 字节对齐的 3-Cascade CSM GPU 统一参数缓冲
+// FGpuShadowData: 严格 560 字节、16 字节对齐的 3-Cascade CSM GPU 统一参数缓冲
 //   Bytes [  0..191]: LightViewProj[3]           (3 * 64 = 192 B)
 //   Bytes [192..207]: CascadeSplitDepths         (split0, split1, split2, maxShadowDist)
 //   Bytes [208..223]: CascadeTexelSizes          (texel0, texel1, texel2, shadowMapRes)
 //   Bytes [224..511]: CascadeFrustumPlanes[3][6] (18 * 16 = 288 B)
 //   Bytes [512..527]: ShadowTexIds[3] + ShadowSamplerId (16 B)
 //   Bytes [528..543]: bEnableShadows, bVizCascades, Pad0, Pad1 (16 B)
+//   Bytes [544..559]: ShadowLodParams (ShadowSubTexelMin, bEnableLod, bEnableShadowSubTexelCull, Pad)
 // =============================================================================
 struct alignas(16) FGpuShadowData
 {
@@ -49,13 +50,15 @@ struct alignas(16) FGpuShadowData
     uint32_t bVizCascades = 0;
     uint32_t Pad0 = 0;
     uint32_t Pad1 = 0;
+    glm::vec4 ShadowLodParams = glm::vec4(2.0f, 1.0f, 1.0f, 0.0f);
 };
-static_assert(sizeof(FGpuShadowData) == 544, "FGpuShadowData 必须严格为 544 字节以匹配 HLSL");
+static_assert(sizeof(FGpuShadowData) == 560, "FGpuShadowData 必须严格为 560 字节以匹配 HLSL");
 static_assert(offsetof(FGpuShadowData, CascadeSplitDepths) == 192, "FGpuShadowData::CascadeSplitDepths 偏移必须为 192");
 static_assert(offsetof(FGpuShadowData, CascadeTexelSizes) == 208, "FGpuShadowData::CascadeTexelSizes 偏移必须为 208");
 static_assert(offsetof(FGpuShadowData, CascadeFrustumPlanes) == 224, "FGpuShadowData::CascadeFrustumPlanes 偏移必须为 224");
 static_assert(offsetof(FGpuShadowData, ShadowTexIds) == 512, "FGpuShadowData::ShadowTexIds 偏移必须为 512");
 static_assert(offsetof(FGpuShadowData, bEnableShadows) == 528, "FGpuShadowData::bEnableShadows 偏移必须为 528");
+static_assert(offsetof(FGpuShadowData, ShadowLodParams) == 544, "FGpuShadowData::ShadowLodParams 偏移必须为 544");
 
 // =============================================================================
 // FShadowCullPushConstants: ShadowCull.hlsl 3 个计算核共享推送常量 (严格 72 字节 <= 128 B)
@@ -113,8 +116,8 @@ public:
     FCascadedShadowMap(const FCascadedShadowMap&) = delete;
     FCascadedShadowMap& operator=(const FCascadedShadowMap&) = delete;
 
-    // 创建 3 级联深度贴图、采样器、管线及每帧槽 GPU 阴影剔除缓冲
-    void Init(FRHIDevice& InDevice, uint32_t InMeshCount, uint32_t InInstanceCount);
+    // 创建 3 级联深度贴图、采样器、管线及每帧槽 GPU 阴影剔除缓冲（VisibleIdCapacity = InstanceCount * MAX_LOD_LEVELS）
+    void Init(FRHIDevice& InDevice, uint32_t InMeshCount, uint32_t InInstanceCount, uint32_t InVisibleIdCapacity);
 
     // 显式释放全部 GPU 纹理、管线与缓冲（须在 FRHIDevice::Destroy() 之前调用）
     void Release();
@@ -125,7 +128,10 @@ public:
         const FCamera& InCamera,
         const glm::vec3& InSunDir,
         bool bInEnableShadows,
-        bool bInVizCascades);
+        bool bInVizCascades,
+        bool bInEnableLod = true,
+        bool bInEnableSubTexelCull = true,
+        float InShadowSubTexelMin = 2.0f);
 
     // 录制完整 GPU-Driven 3-Cascade 阴影剔除 + 深度光栅化 Pass（含精确 Sync2 屏障与 GPU 时间戳）
     void RecordShadowPass(

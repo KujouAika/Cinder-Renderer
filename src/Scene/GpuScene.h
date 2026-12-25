@@ -29,17 +29,18 @@ constexpr uint32_t MESHLET_CULL_FLAG_HIZ      = 1U << 2;
 constexpr uint32_t MAX_POST_HIZ_DISPATCH_ENTRIES = 16U;
 
 // =============================================================================
-// FGpuMeshInfo: 严格 64 字节、16 字节对齐的网格几何、合批槽位与 Meshlet 范围描述
+// FGpuMeshInfo: 严格 64 字节、16 字节对齐的网格几何、合批槽位、Meshlet 与 LOD 误差描述
 //   Bytes [ 0.. 3]: uint32_t IndexCount
 //   Bytes [ 4.. 7]: uint32_t FirstIndex
 //   Bytes [ 8..11]: int32_t  VertexOffset
 //   Bytes [12..15]: uint32_t VertexCount
 //   Bytes [16..31]: float4   LocalBoundingSphere (xyz = 局部中心, w = 局部半径)
-//   Bytes [32..35]: uint32_t BaseInstanceSlot (该网格在 VisibleInstanceIdBuffer 中的预留起始偏移)
-//   Bytes [36..39]: uint32_t MaxInstanceCount (场景中引用该网格的实例总数)
+//   Bytes [32..35]: uint32_t BaseInstanceSlot (该 LOD 网格桶在 VisibleInstanceIdBuffer 中的预留起始偏移)
+//   Bytes [36..39]: uint32_t MaxInstanceCount (场景中引用所属 BaseMesh 的实例总数)
 //   Bytes [40..43]: uint32_t MeshletOffset (在 MeshletBuffer 中的起始索引)
-//   Bytes [44..47]: uint32_t MeshletCount (该网格包含的 Meshlet 总数)
-//   Bytes [48..63]: uint32_t Pad0..Pad3
+//   Bytes [44..47]: uint32_t MeshletCount (该 LOD 网格包含的 Meshlet 总数)
+//   Bytes [48..51]: float    LocalGeometricError (相对 LOD0 的局部几何误差)
+//   Bytes [52..63]: uint32_t Pad1..Pad3
 // =============================================================================
 struct alignas(16) FGpuMeshInfo
 {
@@ -52,7 +53,7 @@ struct alignas(16) FGpuMeshInfo
     uint32_t MaxInstanceCount = 0;
     uint32_t MeshletOffset = 0;
     uint32_t MeshletCount = 0;
-    uint32_t Pad0 = 0;
+    float LocalGeometricError = 0.0f;
     uint32_t Pad1 = 0;
     uint32_t Pad2 = 0;
     uint32_t Pad3 = 0;
@@ -61,6 +62,7 @@ static_assert(sizeof(FGpuMeshInfo) == 64, "FGpuMeshInfo 必须严格为 64 字�
 static_assert(offsetof(FGpuMeshInfo, BaseInstanceSlot) == 32, "FGpuMeshInfo::BaseInstanceSlot 偏移必须为 32");
 static_assert(offsetof(FGpuMeshInfo, MeshletOffset) == 40, "FGpuMeshInfo::MeshletOffset 偏移必须为 40");
 static_assert(offsetof(FGpuMeshInfo, MeshletCount) == 44, "FGpuMeshInfo::MeshletCount 偏移必须为 44");
+static_assert(offsetof(FGpuMeshInfo, LocalGeometricError) == 48, "FGpuMeshInfo::LocalGeometricError 偏移必须为 48");
 
 // =============================================================================
 // FGpuInstanceData: 严格 176 字节、16 字节对齐的 GPU-Driven 实例数据
@@ -120,22 +122,23 @@ static_assert(sizeof(FDrawMeshTasksIndirectCommand) == 12, "FDrawMeshTasksIndire
 
 // =============================================================================
 // FTaskWorkItem: 严格 16 字节、16 字节对齐的 GPU-Driven Task Shader 工作单元
-//   每个 Task WorkGroup (32 线程) 处理同一实例的最多 32 个连续 Meshlet
+//   每个 Task WorkGroup (32 线程) 处理同一实例在选定 LOD 下的最多 32 个连续 Meshlet
 // =============================================================================
 struct alignas(16) FTaskWorkItem
 {
     uint32_t InstanceId = 0;
     uint32_t MeshletOffset = 0;
     uint32_t MeshletCount = 0;
-    uint32_t Pad = 0;
+    uint32_t LodLevel = 0;
 };
 static_assert(sizeof(FTaskWorkItem) == 16, "FTaskWorkItem 必须严格为 16 字节以匹配 HLSL");
 
 // =============================================================================
-// FGpuCullStats: 严格 64 字节、16 字节对齐的 Two-Phase GPU 剔除与 Meshlet 统计缓冲
+// FGpuCullStats: 严格 80 字节、16 字节对齐的 Two-Phase GPU 剔除、Meshlet 与 Multi-LOD 统计缓冲
 //   Byte 0: Phase1DrawCallCount -> Phase 1 vkCmdDrawIndexedIndirectCount (CountOffset = 0, <= MeshCount)
 //   Byte 4: Phase2DrawCallCount -> Phase 2 vkCmdDrawIndexedIndirectCount (CountOffset = 4, <= MeshCount)
 //   Bytes [32..51]: Hardware Mesh Shader 逐 Meshlet 剔除统计
+//   Bytes [64..79]: Multi-LOD 逐级绘制实例分布统计 LodDrawnCounts[0..3]
 // =============================================================================
 struct alignas(16) FGpuCullStats
 {
@@ -155,16 +158,18 @@ struct alignas(16) FGpuCullStats
     uint32_t Padding0 = 0;              // Byte 52
     uint32_t Padding1 = 0;              // Byte 56
     uint32_t Padding2 = 0;              // Byte 60
+    uint32_t LodDrawnCounts[MAX_LOD_LEVELS] = { 0, 0, 0, 0 }; // Bytes 64..79: LOD0..LOD3 实际绘制实例数
 };
-static_assert(sizeof(FGpuCullStats) == 64, "FGpuCullStats 必须严格为 64 字节");
+static_assert(sizeof(FGpuCullStats) == 80, "FGpuCullStats 必须严格为 80 字节");
 static_assert(offsetof(FGpuCullStats, Phase2DrawnInstances) == 20, "FGpuCullStats::Phase2DrawnInstances 偏移必须为 20");
 static_assert(offsetof(FGpuCullStats, MeshletsTotal) == 32, "FGpuCullStats::MeshletsTotal 偏移必须为 32");
 static_assert(offsetof(FGpuCullStats, MeshletsEmitted) == 48, "FGpuCullStats::MeshletsEmitted 偏移必须为 48");
+static_assert(offsetof(FGpuCullStats, LodDrawnCounts) == 64, "FGpuCullStats::LodDrawnCounts 偏移必须为 64");
 
 struct FGpuShadowData;
 
 // =============================================================================
-// FGpuFrameData: 严格 624 字节、16 字节对齐的每帧相机/光照/时序重投影/Hi-Z/CSM 参数
+// FGpuFrameData: 严格 640 字节、16 字节对齐的每帧相机/光照/时序重投影/Hi-Z/CSM/LOD 参数
 //   Bytes [  0.. 63]: ViewMatrix
 //   Bytes [ 64..127]: ProjMatrix
 //   Bytes [128..191]: ViewProjMatrix
@@ -181,6 +186,7 @@ struct FGpuShadowData;
 //   Bytes [576..591]: uint4(InstanceCount, CullFlags, VizMode, FrameIndex)
 //   Bytes [592..607]: uint4(HiZMipCount, bHiZValid, Padding0, Padding1)
 //   Bytes [608..623]: TGpuPtr<FGpuShadowData> ShadowDataAddr + uint2 ShadowPad
+//   Bytes [624..639]: float4 LodParams (PixelErrorThreshold, bEnableLod, ShadowSubTexelMin, bEnableShadowSubTexelCull)
 // =============================================================================
 struct alignas(16) FGpuFrameData
 {
@@ -208,8 +214,9 @@ struct alignas(16) FGpuFrameData
     TGpuPtr<FGpuShadowData> ShadowDataAddr;
     uint32_t ShadowPad0 = 0;
     uint32_t ShadowPad1 = 0;
+    glm::vec4 LodParams = glm::vec4(1.25f, 1.0f, 2.0f, 1.0f);
 };
-static_assert(sizeof(FGpuFrameData) == 624, "FGpuFrameData 必须严格为 624 字节以匹配 HLSL");
+static_assert(sizeof(FGpuFrameData) == 640, "FGpuFrameData 必须严格为 640 字节以匹配 HLSL");
 static_assert(offsetof(FGpuFrameData, PrevViewMatrix) == 256, "FGpuFrameData::PrevViewMatrix 偏移必须为 256");
 static_assert(offsetof(FGpuFrameData, PrevProjMatrix) == 320, "FGpuFrameData::PrevProjMatrix 偏移必须为 320");
 static_assert(offsetof(FGpuFrameData, CameraPosTime) == 384, "FGpuFrameData::CameraPosTime 偏移必须为 384");
@@ -217,6 +224,7 @@ static_assert(offsetof(FGpuFrameData, CameraNearFarHiZ) == 464, "FGpuFrameData::
 static_assert(offsetof(FGpuFrameData, FrustumPlanes) == 480, "FGpuFrameData::FrustumPlanes 偏移必须为 480");
 static_assert(offsetof(FGpuFrameData, HiZMipCount) == 592, "FGpuFrameData::HiZMipCount 偏移必须为 592");
 static_assert(offsetof(FGpuFrameData, ShadowDataAddr) == 608, "FGpuFrameData::ShadowDataAddr 偏移必须为 608");
+static_assert(offsetof(FGpuFrameData, LodParams) == 624, "FGpuFrameData::LodParams 偏移必须为 624");
 
 // =============================================================================
 // FMeshBatchHelperPushConstants: MeshBatchHelpers.hlsl 3 个轻量 Compute 核共享推送常量 (严格 88 字节 <= 128 B)
@@ -355,6 +363,8 @@ public:
 
     uint32_t GetInstanceCount() const { return static_cast<uint32_t>(CpuInstances.size()); }
     uint32_t GetMeshCount() const { return MeshCount; }
+    uint32_t GetBaseMeshCount() const { return BaseMeshCount; }
+    uint32_t GetVisibleIdCapacity() const { return VisibleIdCapacity; }
     uint32_t GetOccluderCount() const { return OccluderCount; }
 
     TGpuPtr<FGpuMeshInfo> GetMeshInfoBufferPtr() const { return MeshInfoBuffer.GetGpuPtr(); }
@@ -412,6 +422,8 @@ public:
 private:
     std::vector<FGpuInstanceData> CpuInstances;
     uint32_t MeshCount = 0;
+    uint32_t BaseMeshCount = 0;
+    uint32_t VisibleIdCapacity = 0;
     uint32_t OccluderCount = 0;
     uint32_t MaxTaskWorkItems = 0;
 

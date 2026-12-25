@@ -7,17 +7,21 @@
 //   - 兼容 VK_EXT_descriptor_buffer 与 descriptorIndexing UpdateAfterBind 双模式
 // =============================================================================
 
-static const uint64_t MESH_INFO_STRIDE_BYTES      = 64ULL;
-static const uint64_t MESH_BASE_SLOT_OFFSET       = 32ULL;
-static const uint64_t INSTANCE_STRIDE_BYTES       = 176ULL;
-static const uint64_t INST_SPHERE_OFFSET          = 128ULL;
-static const uint64_t INST_META_OFFSET            = 160ULL;
-static const uint64_t INDIRECT_CMD_STRIDE_BYTES   = 20ULL;
-static const uint     INDIRECT_CMD_STRIDE_UINT    = 20u;
+static const uint     MAX_LOD_LEVELS               = 4u;
+static const uint     INSTANCE_FLAG_OCCLUDER       = 1u << 0;
+static const uint64_t MESH_INFO_STRIDE_BYTES       = 64ULL;
+static const uint64_t MESH_BASE_SLOT_OFFSET        = 32ULL;
+static const uint64_t INSTANCE_STRIDE_BYTES        = 176ULL;
+static const uint64_t INST_SPHERE_OFFSET           = 128ULL;
+static const uint64_t INST_META_OFFSET             = 160ULL;
+static const uint64_t INDIRECT_CMD_STRIDE_BYTES    = 20ULL;
+static const uint     INDIRECT_CMD_STRIDE_UINT     = 20u;
 
-// FGpuShadowData 字节偏移 (严格 544 字节)
+// FGpuShadowData 字节偏移 (严格 560 字节)
+static const uint64_t SHADOW_TEXELS_OFFSET         = 208ULL; // float4(texel0, texel1, texel2, res)
 static const uint64_t SHADOW_FRUSTUM_PLANES_OFFSET = 224ULL; // float4[3][6]
 static const uint64_t SHADOW_CASCADE_PLANES_STRIDE = 96ULL;  // 6 * 16 B
+static const uint64_t SHADOW_LOD_PARAMS_OFFSET     = 544ULL; // float4(ShadowSubTexelMin, bEnableLod, bEnableShadowSubTexelCull, 0)
 
 // FShadowDrawStats 字节偏移 (严格 16 字节)
 static const uint SHADOW_STATS_DRAW_CALLS_OFFSET   = 0u;
@@ -78,15 +82,15 @@ void CSPrepareShadow(uint3 DispatchThreadID : SV_DispatchThreadID)
 }
 
 // =============================================================================
-// Wave 标量化按 MeshId 合批压缩（必须在 Wave 统一控制流中调用）
+// Wave 标量化按 LodMeshId 合批压缩（必须在 Wave 统一控制流中调用）
 // =============================================================================
-void WaveCompactShadowMeshBatched(bool bDraw, uint InstanceId, uint MeshId)
+void WaveCompactShadowMeshBatched(bool bDraw, uint InstanceId, uint LodMeshId, uint ShadowLod)
 {
     bool bPending = bDraw;
     while (WaveActiveAnyTrue(bPending))
     {
-        const uint ActiveMesh = WaveActiveMin(bPending ? MeshId : 0xFFFFFFFFu);
-        const bool bMatches = bPending && (MeshId == ActiveMesh);
+        const uint ActiveMesh = WaveActiveMin(bPending ? LodMeshId : 0xFFFFFFFFu);
+        const bool bMatches = bPending && (LodMeshId == ActiveMesh);
         const uint MatchCount = WaveActiveCountBits(bMatches);
         const uint LanePrefix = WavePrefixCountBits(bMatches);
 
@@ -106,9 +110,10 @@ void WaveCompactShadowMeshBatched(bool bDraw, uint InstanceId, uint MeshId)
                 PC.MeshInfoBufferAddr + uint64_t(ActiveMesh) * MESH_INFO_STRIDE_BYTES + MESH_BASE_SLOT_OFFSET,
                 4);
             const uint WriteSlot = BaseInstanceSlot + BaseLocalSlot + LanePrefix;
+            const uint PackedEntry = ((ShadowLod & 0x3u) << 30u) | (InstanceId & 0x3FFFFFFFu);
             vk::RawBufferStore<uint>(
                 PC.VisibleIdBufferAddr + uint64_t(WriteSlot) * 4ULL,
-                InstanceId,
+                PackedEntry,
                 4);
             bPending = false;
         }
@@ -116,7 +121,7 @@ void WaveCompactShadowMeshBatched(bool bDraw, uint InstanceId, uint MeshId)
 }
 
 // =============================================================================
-// CSCullShadow: 逐实例测试级联正交光空间 6 平面视锥体 + Wave 标量化按网格合批
+// CSCullShadow: 逐实例测试级联正交光空间 6 平面视锥体 + 亚纹素投射体剔除 + 级联 LOD 偏移合批
 // =============================================================================
 [numthreads(64, 1, 1)]
 void CSCullShadow(uint3 DispatchThreadID : SV_DispatchThreadID)
@@ -125,35 +130,80 @@ void CSCullShadow(uint3 DispatchThreadID : SV_DispatchThreadID)
     const bool bInBounds = (InstanceId < PC.InstanceCount);
 
     bool bVisible = false;
-    uint MeshId = 0u;
+    uint LodMeshId = 0u;
+    uint ShadowLod = 0u;
 
     if (bInBounds)
     {
         const uint64_t InstAddr = PC.InstanceBufferAddr + uint64_t(InstanceId) * INSTANCE_STRIDE_BYTES;
-        const float4 WorldSphere = vk::RawBufferLoad<float4>(InstAddr + INST_SPHERE_OFFSET, 16);
-        const uint64_t CascadePlanesBase =
-            PC.ShadowDataAddr +
-            SHADOW_FRUSTUM_PLANES_OFFSET +
-            uint64_t(PC.CascadeIndex) * SHADOW_CASCADE_PLANES_STRIDE;
+        const uint4 InstMeta    = vk::RawBufferLoad<uint4>(InstAddr + INST_META_OFFSET, 16);
+        const uint BaseMeshId   = InstMeta.x;
+        const uint InstFlags    = InstMeta.z;
 
-        bVisible = true;
-        [unroll]
-        for (uint PlaneIdx = 0u; PlaneIdx < 6u; ++PlaneIdx)
+        // 1. 跳过平坦地面 (BaseMeshId == 0)，地面无需向其它几何体投射阴影
+        if (BaseMeshId != 0u)
         {
-            const float4 Plane = vk::RawBufferLoad<float4>(
-                CascadePlanesBase + uint64_t(PlaneIdx) * 16ULL,
-                16);
-            const float Dist = dot(Plane.xyz, WorldSphere.xyz) + Plane.w;
-            if (Dist < -WorldSphere.w)
+            const float4 WorldSphere = vk::RawBufferLoad<float4>(InstAddr + INST_SPHERE_OFFSET, 16);
+            const uint64_t CascadePlanesBase =
+                PC.ShadowDataAddr +
+                SHADOW_FRUSTUM_PLANES_OFFSET +
+                uint64_t(PC.CascadeIndex) * SHADOW_CASCADE_PLANES_STRIDE;
+
+            bVisible = true;
+            [unroll]
+            for (uint PlaneIdx = 0u; PlaneIdx < 6u; ++PlaneIdx)
             {
-                bVisible = false;
-                break;
+                const float4 Plane = vk::RawBufferLoad<float4>(
+                    CascadePlanesBase + uint64_t(PlaneIdx) * 16ULL,
+                    16);
+                const float Dist = dot(Plane.xyz, WorldSphere.xyz) + Plane.w;
+                if (Dist < -WorldSphere.w)
+                {
+                    bVisible = false;
+                    break;
+                }
             }
-        }
 
-        if (bVisible)
-        {
-            MeshId = vk::RawBufferLoad<uint>(InstAddr + INST_META_OFFSET, 4);
+            if (bVisible)
+            {
+                const float4 ShadowLodParams = vk::RawBufferLoad<float4>(PC.ShadowDataAddr + SHADOW_LOD_PARAMS_OFFSET, 16);
+                const float ShadowSubTexelMin = ShadowLodParams.x;
+                const bool bEnableShadowLod = (ShadowLodParams.y > 0.5);
+                const bool bEnableSubTexelCull = (ShadowLodParams.z > 0.5);
+
+                // 2. 亚纹素阴影投射体剔除 (Cascade 0 永不剔除; Occluder 巨墙永不剔除)
+                if (bEnableSubTexelCull && ((InstFlags & INSTANCE_FLAG_OCCLUDER) == 0u) && (PC.CascadeIndex > 0u))
+                {
+                    const float4 TexelSizes = vk::RawBufferLoad<float4>(PC.ShadowDataAddr + SHADOW_TEXELS_OFFSET, 16);
+                    const float CascadeTexelSize = (PC.CascadeIndex == 1u) ? TexelSizes.y : TexelSizes.z;
+                    const float MinTexels = (PC.CascadeIndex == 1u) ? ShadowSubTexelMin : (ShadowSubTexelMin * 1.75);
+                    if ((2.0 * WorldSphere.w) < (MinTexels * CascadeTexelSize))
+                    {
+                        bVisible = false;
+                    }
+                }
+
+                // 3. 级联自动 LOD 偏移 (C0: Hero>1.2m 用 LOD0 其余用 LOD1; C1 -> LOD2; C2 -> LOD3)
+                if (bVisible)
+                {
+                    if (bEnableShadowLod)
+                    {
+                        if (PC.CascadeIndex == 0u)
+                        {
+                            ShadowLod = (WorldSphere.w > 1.2) ? 0u : 1u;
+                        }
+                        else if (PC.CascadeIndex == 1u)
+                        {
+                            ShadowLod = 2u;
+                        }
+                        else
+                        {
+                            ShadowLod = 3u;
+                        }
+                    }
+                    LodMeshId = BaseMeshId * MAX_LOD_LEVELS + ShadowLod;
+                }
+            }
         }
     }
 
@@ -167,7 +217,7 @@ void CSCullShadow(uint3 DispatchThreadID : SV_DispatchThreadID)
             PrevVal);
     }
 
-    WaveCompactShadowMeshBatched(bVisible, InstanceId, MeshId);
+    WaveCompactShadowMeshBatched(bVisible, InstanceId, LodMeshId, ShadowLod);
 }
 
 // =============================================================================

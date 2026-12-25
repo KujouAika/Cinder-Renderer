@@ -18,6 +18,9 @@ FApplication::FApplication(const FAppConfig& InConfig)
     , bConeCullEnabled(!InConfig.bDisableConeCull)
     , bCullFrozen(InConfig.bFreezeCull)
     , bShadowsEnabled(!InConfig.bDisableShadows)
+    , bLodEnabled(!InConfig.bDisableLod)
+    , bShadowSubTexelCullEnabled(!InConfig.bDisableShadowSubTexelCull)
+    , LodPixelErrorThreshold(std::clamp(InConfig.LodPixelErrorThreshold, 0.1f, 20.0f))
     , ActivePipelineMode(InConfig.PipelineMode)
     , ActiveRenderPath(InConfig.RenderPath)
     , ActiveVizMode(InConfig.VizMode)
@@ -549,23 +552,111 @@ void FApplication::BuildScene()
 
     MaterialManager.BuildGpuBuffer(*RHIDevice);
 
-    // 5. 注册 5 种程序化 3D 基础网格到统一 Mega-Buffer 池（地面 180m x 180m 大广场）
+    // 5. 注册 5 种逻辑基础网格的 4 级 Multi-LOD 层次 (20 个连续网格桶: BaseMeshId * 4 + LodLevel)
+    auto RegisterLodGroup = [&](
+        const std::array<FMeshData, MAX_LOD_LEVELS>& InLodMeshes,
+        const std::array<float, MAX_LOD_LEVELS>& InErrors) -> uint32_t
+    {
+        check((GeometryPool.GetMeshCount() % MAX_LOD_LEVELS) == 0U);
+        const uint32_t BaseMeshId = GeometryPool.GetMeshCount() / MAX_LOD_LEVELS;
+        for (uint32_t Lod = 0U; Lod < MAX_LOD_LEVELS; ++Lod)
+        {
+            GeometryPool.AddMesh(InLodMeshes[Lod], InErrors[Lod]);
+        }
+        return BaseMeshId;
+    };
+
     FSceneMeshPalette MeshPalette{};
-    MeshPalette.PlaneMeshId = GeometryPool.AddMesh(FMeshGenerator::CreatePlane(180.0f, 180.0f, 90.0f));
+    // Plane (BaseMeshId = 0): LOD0..3 均保持单面片（Error=0 -> 始终使用 LOD0）
+    {
+        const FMeshData PlaneMesh = FMeshGenerator::CreatePlane(180.0f, 180.0f, 90.0f);
+        MeshPalette.PlaneMeshId = RegisterLodGroup(
+            { PlaneMesh, PlaneMesh, PlaneMesh, PlaneMesh },
+            { 0.0f, 0.0f, 0.0f, 0.0f });
+    }
+
     if (Config.bHighPoly)
     {
-        MeshPalette.CubeMeshId     = GeometryPool.AddMesh(FMeshGenerator::CreateSubdividedCube(1.0f, 4));
-        MeshPalette.SphereMeshId   = GeometryPool.AddMesh(FMeshGenerator::CreateSphere(0.5f, 48, 32));
-        MeshPalette.TorusMeshId    = GeometryPool.AddMesh(FMeshGenerator::CreateTorus(0.45f, 0.17f, 48, 24));
-        MeshPalette.CylinderMeshId = GeometryPool.AddMesh(FMeshGenerator::CreateCylinder(0.4f, 1.0f, 48));
-        std::cout << "已启用高面数模式 (--high-poly): Cube 4x4/face, Sphere 48x32, Torus 48x24, Cylinder 48" << std::endl;
+        // Cube (BaseMeshId = 1): 192 -> 48 -> 12 -> 12 tris
+        const FMeshData BaseCube = FMeshGenerator::CreateCube(1.0f);
+        MeshPalette.CubeMeshId = RegisterLodGroup(
+            {
+                FMeshGenerator::CreateSubdividedCube(1.0f, 4),
+                FMeshGenerator::CreateSubdividedCube(1.0f, 2),
+                BaseCube,
+                BaseCube
+            },
+            { 0.0f, 0.004f, 0.012f, 0.012f });
+
+        // Sphere (BaseMeshId = 2): 48x32 -> 28x18 -> 16x10 -> 8x6
+        MeshPalette.SphereMeshId = RegisterLodGroup(
+            {
+                FMeshGenerator::CreateSphere(0.5f, 48, 32),
+                FMeshGenerator::CreateSphere(0.5f, 28, 18),
+                FMeshGenerator::CreateSphere(0.5f, 16, 10),
+                FMeshGenerator::CreateSphere(0.5f, 8, 6)
+            },
+            { 0.0f, 0.0045f, 0.016f, 0.055f });
+
+        // Torus (BaseMeshId = 3): 48x24 -> 32x16 -> 18x10 -> 10x6
+        MeshPalette.TorusMeshId = RegisterLodGroup(
+            {
+                FMeshGenerator::CreateTorus(0.45f, 0.17f, 48, 24),
+                FMeshGenerator::CreateTorus(0.45f, 0.17f, 32, 16),
+                FMeshGenerator::CreateTorus(0.45f, 0.17f, 18, 10),
+                FMeshGenerator::CreateTorus(0.45f, 0.17f, 10, 6)
+            },
+            { 0.0f, 0.005f, 0.018f, 0.058f });
+
+        // Cylinder (BaseMeshId = 4): 48 -> 24 -> 12 -> 8 segs
+        MeshPalette.CylinderMeshId = RegisterLodGroup(
+            {
+                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 48),
+                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 24),
+                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 12),
+                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 8)
+            },
+            { 0.0f, 0.004f, 0.015f, 0.045f });
+
+        std::cout << "已启用高面数 4-Level Multi-LOD 模式 (--high-poly): 5 基础网格 x 4 LOD = 20 桶" << std::endl;
     }
     else
     {
-        MeshPalette.CubeMeshId     = GeometryPool.AddMesh(FMeshGenerator::CreateCube(1.0f));
-        MeshPalette.SphereMeshId   = GeometryPool.AddMesh(FMeshGenerator::CreateSphere(0.5f, 28, 18));
-        MeshPalette.TorusMeshId    = GeometryPool.AddMesh(FMeshGenerator::CreateTorus(0.45f, 0.17f, 32, 18));
-        MeshPalette.CylinderMeshId = GeometryPool.AddMesh(FMeshGenerator::CreateCylinder(0.4f, 1.0f, 24));
+        // Standard Cube (BaseMeshId = 1): 12 tris across LOD0..3 (Error=0 -> 始终使用 LOD0)
+        const FMeshData BaseCube = FMeshGenerator::CreateCube(1.0f);
+        MeshPalette.CubeMeshId = RegisterLodGroup(
+            { BaseCube, BaseCube, BaseCube, BaseCube },
+            { 0.0f, 0.0f, 0.0f, 0.0f });
+
+        // Standard Sphere (BaseMeshId = 2): 28x18 -> 18x12 -> 12x8 -> 8x6
+        MeshPalette.SphereMeshId = RegisterLodGroup(
+            {
+                FMeshGenerator::CreateSphere(0.5f, 28, 18),
+                FMeshGenerator::CreateSphere(0.5f, 18, 12),
+                FMeshGenerator::CreateSphere(0.5f, 12, 8),
+                FMeshGenerator::CreateSphere(0.5f, 8, 6)
+            },
+            { 0.0f, 0.008f, 0.022f, 0.055f });
+
+        // Standard Torus (BaseMeshId = 3): 32x18 -> 20x12 -> 14x8 -> 10x6
+        MeshPalette.TorusMeshId = RegisterLodGroup(
+            {
+                FMeshGenerator::CreateTorus(0.45f, 0.17f, 32, 18),
+                FMeshGenerator::CreateTorus(0.45f, 0.17f, 20, 12),
+                FMeshGenerator::CreateTorus(0.45f, 0.17f, 14, 8),
+                FMeshGenerator::CreateTorus(0.45f, 0.17f, 10, 6)
+            },
+            { 0.0f, 0.009f, 0.024f, 0.058f });
+
+        // Standard Cylinder (BaseMeshId = 4): 24 -> 16 -> 10 -> 8 segs
+        MeshPalette.CylinderMeshId = RegisterLodGroup(
+            {
+                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 24),
+                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 16),
+                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 10),
+                FMeshGenerator::CreateCylinder(0.4f, 1.0f, 8)
+            },
+            { 0.0f, 0.007f, 0.020f, 0.045f });
     }
 
     GeometryPool.BuildGpuBuffers(*RHIDevice);
@@ -579,8 +670,12 @@ void FApplication::BuildScene()
 
     GpuScene.BuildGpuBuffers(*RHIDevice, GeometryPool, std::move(Instances));
 
-    // 7. 初始化 GPU-Driven 3-Cascade CSM 阴影子系统
-    CascadedShadowMap.Init(*RHIDevice, GpuScene.GetMeshCount(), GpuScene.GetInstanceCount());
+    // 7. 初始化 GPU-Driven 3-Cascade CSM 阴影子系统（按 Multi-LOD 可见槽容量分配）
+    CascadedShadowMap.Init(
+        *RHIDevice,
+        GpuScene.GetMeshCount(),
+        GpuScene.GetInstanceCount(),
+        GpuScene.GetVisibleIdCapacity());
 
     // 8. 创建每帧独立的 CPUToGPU FrameData BDA Buffer
     for (int i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i)
@@ -602,6 +697,9 @@ void FApplication::BuildScene()
               << ", Two-Phase Hi-Z 遮挡剔除=" << (Config.bDisableOcclusionCull ? "关闭" : "开启")
               << ", 背面圆锥剔除=" << (Config.bDisableConeCull ? "关闭" : "开启")
               << ", 3-Cascade CSM 阴影=" << (bShadowsEnabled ? "开启" : "关闭")
+              << ", GPU Error-Metric LOD=" << (bLodEnabled ? "开启" : "关闭")
+              << " (Threshold=" << LodPixelErrorThreshold << " px)"
+              << ", Shadow Sub-Texel Cull=" << (bShadowSubTexelCullEnabled ? "开启" : "关闭")
               << ", 冻结视锥=" << (bCullFrozen ? "开启" : "关闭")
               << std::endl;
 }
@@ -729,6 +827,14 @@ void FApplication::UpdateCameraInput(float InDeltaTime)
         std::cout << "可视化模式已切换: Cascades (3-Cascade CSM 级联着色: 绿/琥珀/蓝)" << std::endl;
     }
     bPrevKey6Down = bKey6Down;
+
+    const bool bKey7Down = AppWindow->IsKeyDown(SDL_SCANCODE_7);
+    if (bKey7Down && !bPrevKey7Down)
+    {
+        ActiveVizMode = EDebugVizMode::Lod;
+        std::cout << "可视化模式已切换: Error-Metric LOD (绿=LOD0 / 青=LOD1 / 琥珀=LOD2 / 珊瑚红=LOD3)" << std::endl;
+    }
+    bPrevKey7Down = bKey7Down;
 
     // 交互式 L 键实时切换 3-Cascade CSM 动态阴影
     const bool bKeyLDown = AppWindow->IsKeyDown(SDL_SCANCODE_L);
@@ -1088,6 +1194,9 @@ int FApplication::Run()
                 HudState.bPostHiZSkipEnabled = bPostHiZSkipEnabled;
                 HudState.bConeCullEnabled = bConeCullEnabled;
                 HudState.bFreezeFrustum = bCullFrozen;
+                HudState.bLodEnabled = bLodEnabled;
+                HudState.LodErrorThresholdPx = LodPixelErrorThreshold;
+                HudState.bShadowSubTexelCullEnabled = bShadowSubTexelCullEnabled;
 
                 DebugHud.BeginFrame(HudState);
 
@@ -1135,6 +1244,9 @@ int FApplication::Run()
                 }
                 bPostHiZSkipEnabled = HudState.bPostHiZSkipEnabled;
                 bConeCullEnabled = HudState.bConeCullEnabled;
+                bLodEnabled = HudState.bLodEnabled;
+                LodPixelErrorThreshold = std::clamp(HudState.LodErrorThresholdPx, 0.1f, 20.0f);
+                bShadowSubTexelCullEnabled = HudState.bShadowSubTexelCullEnabled;
 
                 if (HudState.bFreezeFrustum != bCullFrozen)
                 {
@@ -1209,12 +1321,16 @@ int FApplication::Run()
             const glm::vec3 SunDir = glm::normalize(glm::vec3(0.55f, 0.78f, 0.42f));
 
             // 计算 3-Cascade CSM 光空间正交投影与 6 平面视锥并更新当前帧槽 FGpuShadowData BDA 缓冲
+            constexpr float ShadowSubTexelMin = 2.0f;
             CascadedShadowMap.UpdateFrameData(
                 FrameSlot,
                 Camera,
                 SunDir,
                 bShadowsEnabled,
-                ActiveVizMode == EDebugVizMode::Cascades);
+                ActiveVizMode == EDebugVizMode::Cascades,
+                bLodEnabled,
+                bShadowSubTexelCullEnabled,
+                ShadowSubTexelMin);
 
             // 更新当前 Frame-in-Flight 槽位的 FrameData BDA Buffer
             FGpuFrameData FrameData{};
@@ -1242,6 +1358,11 @@ int FApplication::Run()
             FrameData.HiZMipCount = HiZPyramid.GetMipCount();
             FrameData.bHiZValid = bHiZValidForPhase1 ? 1U : 0U;
             FrameData.ShadowDataAddr = CascadedShadowMap.GetShadowDataPtr(FrameSlot);
+            FrameData.LodParams = glm::vec4(
+                LodPixelErrorThreshold,
+                bLodEnabled ? 1.0f : 0.0f,
+                ShadowSubTexelMin,
+                bShadowSubTexelCullEnabled ? 1.0f : 0.0f);
             FrameDataBuffers[FrameSlot].Update(FrameData);
 
             // 保存本帧相机矩阵供下一帧 Phase 1 时序重投影使用
@@ -2082,6 +2203,12 @@ int FApplication::Run()
               << ", DrawCalls=" << DrawCalls
               << " (P1=" << Phase1DrawCalls << ", P2=" << Phase2DrawCalls << ")"
               << std::defaultfloat << std::endl;
+
+    std::cout << "[LodStats] LOD0=" << FinalStats.LodDrawnCounts[0]
+              << ", LOD1=" << FinalStats.LodDrawnCounts[1]
+              << ", LOD2=" << FinalStats.LodDrawnCounts[2]
+              << ", LOD3=" << FinalStats.LodDrawnCounts[3]
+              << std::endl;
 
     if (ActivePipelineMode == ERenderPipelineMode::MeshShader || FinalStats.MeshletsTotal > 0U)
     {

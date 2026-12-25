@@ -93,7 +93,7 @@ std::vector<FGpuInstanceData> FSceneBuilder::BuildHighDensityScene(
     };
 
     auto AddInstance = [&](
-        uint32_t InMeshId,
+        uint32_t InBaseMeshId,
         const glm::mat4& InModel,
         uint32_t InMaterialId,
         const glm::vec3& InColorTint = glm::vec3(1.0f),
@@ -105,14 +105,15 @@ std::vector<FGpuInstanceData> FSceneBuilder::BuildHighDensityScene(
             return;
         }
 
-        const FMeshEntry& MeshEntry = InGeometryPool.GetMesh(InMeshId);
+        // 所有逻辑基础网格在 GeometryPool 中占据连续 MAX_LOD_LEVELS 个桶，LOD0 提供最保守包围球
+        const FMeshEntry& MeshEntry = InGeometryPool.GetMesh(InBaseMeshId * MAX_LOD_LEVELS);
 
         FGpuInstanceData Inst{};
         Inst.ModelMatrix = InModel;
         Inst.NormalMatrix = glm::transpose(glm::inverse(InModel));
         Inst.WorldBoundingSphere = FGpuScene::ComputeWorldBoundingSphere(MeshEntry.LocalBoundingSphere, InModel);
         Inst.ColorTintAndUvScale = glm::vec4(InColorTint, InUvScaleMul);
-        Inst.MeshId = InMeshId;
+        Inst.MeshId = InBaseMeshId;
         Inst.MaterialId = InMaterialId;
         Inst.Flags = InFlags;
         Inst.Padding = 0;

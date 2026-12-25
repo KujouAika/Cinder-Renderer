@@ -32,9 +32,10 @@ float4 LoadMulMat4(uint64_t MatrixAddr, float4 Vec)
 
 float4 VSMain(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID) : SV_POSITION
 {
-    const uint OriginalInstanceId = vk::RawBufferLoad<uint>(
+    const uint PackedEntry = vk::RawBufferLoad<uint>(
         PC.VisibleIdBufferAddr + uint64_t(InstanceID) * 4ULL,
         4);
+    const uint OriginalInstanceId = PackedEntry & 0x3FFFFFFFu;
 
     const uint64_t VertexAddr = PC.VertexBufferAddr + uint64_t(VertexID) * VERTEX_STRIDE_BYTES;
     const float3 LocalPos = vk::RawBufferLoad<float4>(VertexAddr + 0ULL, 16).xyz;
