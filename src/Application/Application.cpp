@@ -25,6 +25,13 @@ FApplication::FApplication(const FAppConfig& InConfig)
     , ActiveRenderPath(InConfig.RenderPath)
     , ActiveVizMode(InConfig.VizMode)
     , HiZDebugMipLevel(InConfig.HiZMipLevel)
+    , ActiveToneMapper(InConfig.ToneMapper)
+    , ExposureEv(std::clamp(InConfig.ExposureEv, -6.0f, 6.0f))
+    , SunElevationDeg(std::clamp(InConfig.SunElevationDeg, 1.0f, 88.0f))
+    , SunAzimuthDeg(InConfig.SunAzimuthDeg)
+    , bAtmosphereEnabled(!InConfig.bDisableAtmosphere)
+    , bBloomEnabled(!InConfig.bDisableBloom)
+    , BloomIntensity(std::clamp(InConfig.BloomIntensity, 0.0f, 0.5f))
 {
     // 初始化 SDL (SDL_INIT_VIDEO 会自动初始化事件子系统)
     if (SDL_Init(SDL_INIT_VIDEO) != 0)
@@ -71,7 +78,8 @@ void FApplication::Init()
     RHIDevice = std::make_unique<FVulkanDevice>(
         *AppWindow,
         Config.bEnableSyncValidation,
-        Config.DescriptorMode);
+        Config.DescriptorMode,
+        Config.bRequestHdr10);
     RHIDevice->Init();
 
     const FRHIExtent2D Extent = RHIDevice->GetSwapchain()->GetExtent();
@@ -91,11 +99,14 @@ void FApplication::Init()
 
     CreateOrResizeDepthTexture(Extent.Width, Extent.Height);
     CreateOrResizeVisBufferTexture(Extent.Width, Extent.Height);
+    CreateOrResizeHdrColorTexture(Extent.Width, Extent.Height);
     CreateBindlessPbrPipeline();
     CreateMeshletPbrPipeline();
     CreateVisBufferPipelines();
     CreateTwoPhaseCullPipelines();
     CreateHiZDebugPipeline();
+    SkyAtmosphere.Init(*RHIDevice);
+    PostProcess.Init(*RHIDevice, Extent.Width, Extent.Height, RHIDevice->GetSwapchain()->GetFormat());
     BuildScene();
 
     if (ActivePipelineMode == ERenderPipelineMode::MeshShader && !MeshletPbrPipeline)
@@ -210,6 +221,56 @@ void FApplication::CreateOrResizeVisBufferTexture(uint32_t InWidth, uint32_t InH
               << " (R32G32_UINT, BindlessSlot=" << VisBufferBindlessSlot << ")" << std::endl;
 }
 
+void FApplication::CreateOrResizeHdrColorTexture(uint32_t InWidth, uint32_t InHeight)
+{
+    if (InWidth == 0 || InHeight == 0)
+    {
+        return;
+    }
+
+    if (HdrColorTexture &&
+        HdrColorTexture->GetDesc().Width == InWidth &&
+        HdrColorTexture->GetDesc().Height == InHeight)
+    {
+        return;
+    }
+
+    if (HdrColorTexture)
+    {
+        RHIDevice->WaitUntilIdle();
+        HdrColorTexture.reset();
+    }
+
+    FRHITextureDesc HdrDesc{};
+    HdrDesc.Width = InWidth;
+    HdrDesc.Height = InHeight;
+    HdrDesc.MipLevels = 1;
+    HdrDesc.Format = ERHIFormat::R16G16B16A16_SFLOAT;
+    HdrDesc.Usage = ERHITextureUsage::RenderTarget | ERHITextureUsage::ShaderResource | ERHITextureUsage::Storage;
+    HdrDesc.bTransient = false;
+
+    HdrColorTexture = RHIDevice->CreateTexture(HdrDesc);
+    RHIDevice->SetResourceName(HdrColorTexture.get(), "HdrColorTexture");
+    HdrColorTextureState = ERHIResourceState::Undefined;
+
+    // 原地更新 Bindless Sampled (Set 1) 与 Storage (Set 2) 槽位，Resize 零槽位泄漏
+    if (!bHasHdrColorBindlessSlots)
+    {
+        HdrColorSampledSlot = RHIDevice->RegisterBindlessTexture(HdrColorTexture->GetDefaultView());
+        HdrColorUavSlot = RHIDevice->RegisterBindlessStorageTexture(HdrColorTexture->GetDefaultView());
+        bHasHdrColorBindlessSlots = true;
+    }
+    else
+    {
+        RHIDevice->UpdateBindlessTexture(HdrColorSampledSlot, HdrColorTexture->GetDefaultView());
+        RHIDevice->UpdateBindlessStorageTexture(HdrColorUavSlot, HdrColorTexture->GetDefaultView());
+    }
+
+    std::cout << "16-Bit 线性 HDR 颜色目标创建成功: " << InWidth << "x" << InHeight
+              << " (R16G16B16A16_SFLOAT, SampledSlot=" << HdrColorSampledSlot
+              << ", UavSlot=" << HdrColorUavSlot << ")" << std::endl;
+}
+
 void FApplication::CreateBindlessPbrPipeline()
 {
     FRHIGraphicsPipelineDesc Desc{};
@@ -217,7 +278,7 @@ void FApplication::CreateBindlessPbrPipeline()
     Desc.VertexEntryPoint = "VSMain";
     Desc.FragmentShaderPath = "BindlessPbr.frag.spv";
     Desc.FragmentEntryPoint = "PSMain";
-    Desc.ColorAttachmentFormats = { RHIDevice->GetSwapchain()->GetFormat() };
+    Desc.ColorAttachmentFormats = { ERHIFormat::R16G16B16A16_SFLOAT };
     Desc.DepthAttachmentFormat = ERHIFormat::D32_SFLOAT;
     Desc.CullMode = ERHICullMode::Back;
     Desc.FrontFace = ERHIFrontFace::CounterClockwise;
@@ -249,7 +310,7 @@ void FApplication::CreateMeshletPbrPipeline()
     Desc.FragmentShaderPath = "MeshletPbr.frag.spv";
     Desc.FragmentEntryPoint = "PSMain";
     Desc.bUseMeshShader = true;
-    Desc.ColorAttachmentFormats = { RHIDevice->GetSwapchain()->GetFormat() };
+    Desc.ColorAttachmentFormats = { ERHIFormat::R16G16B16A16_SFLOAT };
     Desc.DepthAttachmentFormat = ERHIFormat::D32_SFLOAT;
     Desc.CullMode = ERHICullMode::Back;
     Desc.FrontFace = ERHIFrontFace::CounterClockwise;
@@ -318,14 +379,14 @@ void FApplication::CreateVisBufferPipelines()
         VisBufferWriteMeshletPipeline = RHIDevice->CreateGraphicsPipeline(Desc);
     }
 
-    // 3. 全屏延迟材质重建与解析重心梯度着色管线 (输出至 Swapchain 颜色附件)
+    // 3. 全屏延迟材质重建与解析重心梯度着色管线 (输出至 16-bit 线性 HdrColorTexture)
     {
         FRHIGraphicsPipelineDesc Desc{};
         Desc.VertexShaderPath = "VisBufferShade.vert.spv";
         Desc.VertexEntryPoint = "VSMain";
         Desc.FragmentShaderPath = "VisBufferShade.frag.spv";
         Desc.FragmentEntryPoint = "PSMain";
-        Desc.ColorAttachmentFormats = { RHIDevice->GetSwapchain()->GetFormat() };
+        Desc.ColorAttachmentFormats = { ERHIFormat::R16G16B16A16_SFLOAT };
         Desc.DepthAttachmentFormat = ERHIFormat::Undefined;
         Desc.CullMode = ERHICullMode::None;
         Desc.FrontFace = ERHIFrontFace::CounterClockwise;
@@ -932,6 +993,8 @@ void FApplication::ReleaseSceneResources()
     DebugHud.Destroy();
 
     HiZDebugPipeline.reset();
+    PostProcess.Release();
+    SkyAtmosphere.Release();
     VisBufferShadePipeline.reset();
     VisBufferWriteMeshletPipeline.reset();
     VisBufferWriteIndirectPipeline.reset();
@@ -945,6 +1008,9 @@ void FApplication::ReleaseSceneResources()
     MeshletPbrPipeline.reset();
     BindlessPbrPipeline.reset();
     HiZPyramid.Release();
+    HdrColorTexture.reset();
+    HdrColorTextureState = ERHIResourceState::Undefined;
+    bHasHdrColorBindlessSlots = false;
     VisBufferTexture.reset();
     VisBufferTextureState = ERHIResourceState::Undefined;
     bHasVisBufferBindlessSlot = false;
@@ -1038,6 +1104,8 @@ int FApplication::Run()
             const FRHIExtent2D NewExtent = RHIDevice->GetSwapchain()->GetExtent();
             CreateOrResizeDepthTexture(NewExtent.Width, NewExtent.Height);
             CreateOrResizeVisBufferTexture(NewExtent.Width, NewExtent.Height);
+            CreateOrResizeHdrColorTexture(NewExtent.Width, NewExtent.Height);
+            PostProcess.Resize(*RHIDevice, NewExtent.Width, NewExtent.Height);
             DebugHud.OnSwapchainResized(RHIDevice->GetSwapchain()->GetImageCount());
 
             std::cout << "[ResizeTest] 第 2 帧后动态调整分辨率完成: 目标="
@@ -1064,6 +1132,8 @@ int FApplication::Run()
                     const FRHIExtent2D ActualExtent = RHIDevice->GetSwapchain()->GetExtent();
                     CreateOrResizeDepthTexture(ActualExtent.Width, ActualExtent.Height);
                     CreateOrResizeVisBufferTexture(ActualExtent.Width, ActualExtent.Height);
+                    CreateOrResizeHdrColorTexture(ActualExtent.Width, ActualExtent.Height);
+                    PostProcess.Resize(*RHIDevice, ActualExtent.Width, ActualExtent.Height);
                     DebugHud.OnSwapchainResized(RHIDevice->GetSwapchain()->GetImageCount());
                 }
             }
@@ -1150,6 +1220,13 @@ int FApplication::Run()
             {
                 CreateOrResizeVisBufferTexture(Extent.Width, Extent.Height);
             }
+            if (!HdrColorTexture ||
+                HdrColorTexture->GetDesc().Width != Extent.Width ||
+                HdrColorTexture->GetDesc().Height != Extent.Height)
+            {
+                CreateOrResizeHdrColorTexture(Extent.Width, Extent.Height);
+                PostProcess.Resize(*RHIDevice, Extent.Width, Extent.Height);
+            }
 
             // 反遮挡压力测试：在最终帧瞬间从 occluder 切换至 overview
             if (Config.bTestDisocclusion && RenderedFrames == DisocclusionSnapFrame)
@@ -1167,6 +1244,10 @@ int FApplication::Run()
 
                 FHudState HudState{};
                 HudState.DeviceName = VulkanDevice->GetDeviceName();
+                HudState.SwapchainFormatName = Swapchain->GetFormatName();
+                HudState.SwapchainColorSpaceName = Swapchain->GetColorSpaceName();
+                HudState.bHdr10Active = Swapchain->IsHdr10Active();
+                HudState.bHdrMetadataActive = Swapchain->SupportsHdrMetadata();
                 HudState.Width = Extent.Width;
                 HudState.Height = Extent.Height;
                 HudState.DescriptorMode = RHIDevice->GetDescriptorMode();
@@ -1197,6 +1278,14 @@ int FApplication::Run()
                 HudState.bLodEnabled = bLodEnabled;
                 HudState.LodErrorThresholdPx = LodPixelErrorThreshold;
                 HudState.bShadowSubTexelCullEnabled = bShadowSubTexelCullEnabled;
+
+                HudState.ToneMapper = static_cast<int>(ActiveToneMapper);
+                HudState.ExposureEv = ExposureEv;
+                HudState.SunElevationDeg = SunElevationDeg;
+                HudState.SunAzimuthDeg = SunAzimuthDeg;
+                HudState.bAtmosphereEnabled = bAtmosphereEnabled;
+                HudState.bBloomEnabled = bBloomEnabled;
+                HudState.BloomIntensity = BloomIntensity;
 
                 DebugHud.BeginFrame(HudState);
 
@@ -1247,6 +1336,14 @@ int FApplication::Run()
                 bLodEnabled = HudState.bLodEnabled;
                 LodPixelErrorThreshold = std::clamp(HudState.LodErrorThresholdPx, 0.1f, 20.0f);
                 bShadowSubTexelCullEnabled = HudState.bShadowSubTexelCullEnabled;
+
+                ActiveToneMapper = static_cast<EToneMapper>(std::clamp(HudState.ToneMapper, 0, 3));
+                ExposureEv = std::clamp(HudState.ExposureEv, -6.0f, 6.0f);
+                SunElevationDeg = std::clamp(HudState.SunElevationDeg, 1.0f, 88.0f);
+                SunAzimuthDeg = HudState.SunAzimuthDeg;
+                bAtmosphereEnabled = HudState.bAtmosphereEnabled;
+                bBloomEnabled = HudState.bBloomEnabled;
+                BloomIntensity = std::clamp(HudState.BloomIntensity, 0.0f, 0.5f);
 
                 if (HudState.bFreezeFrustum != bCullFrozen)
                 {
@@ -1318,19 +1415,56 @@ int FApplication::Run()
             }
 
             const bool bHiZValidForPhase1 = bOcclusionEnabled && HiZPyramid.HasValidHistory();
-            const glm::vec3 SunDir = glm::normalize(glm::vec3(0.55f, 0.78f, 0.42f));
+            const glm::vec3 SunDir = FSkyAtmosphere::ComputeSunDirection(SunElevationDeg, SunAzimuthDeg);
+
+            // 保护低太阳仰角下的 CSM 正交投影稳定性：阴影方向仰角钳位至 >= 4.0°，天空圆盘保持真实仰角
+            glm::vec3 ShadowSunDir = SunDir;
+            const float MinShadowSinEl = std::sin(glm::radians(4.0f));
+            if (ShadowSunDir.y < MinShadowSinEl)
+            {
+                glm::vec2 Horiz(ShadowSunDir.x, ShadowSunDir.z);
+                const float HorizLen = glm::length(Horiz);
+                const float TargetHoriz = std::sqrt(std::max(1.0f - MinShadowSinEl * MinShadowSinEl, 0.0f));
+                Horiz = (HorizLen > 1e-5f) ? ((Horiz / HorizLen) * TargetHoriz) : glm::vec2(TargetHoriz, 0.0f);
+                ShadowSunDir = glm::normalize(glm::vec3(Horiz.x, MinShadowSinEl, Horiz.y));
+            }
 
             // 计算 3-Cascade CSM 光空间正交投影与 6 平面视锥并更新当前帧槽 FGpuShadowData BDA 缓冲
             constexpr float ShadowSubTexelMin = 2.0f;
             CascadedShadowMap.UpdateFrameData(
                 FrameSlot,
                 Camera,
-                SunDir,
+                ShadowSunDir,
                 bShadowsEnabled,
                 ActiveVizMode == EDebugVizMode::Cascades,
                 bLodEnabled,
                 bShadowSubTexelCullEnabled,
                 ShadowSubTexelMin);
+
+            // 物理计算随太阳仰角变化的光照、天空与地面反弹色彩，并更新 SkyAtmosphere GPU 参数缓冲
+            glm::vec3 SunColor(1.0f, 0.95f, 0.86f);
+            float SunIntensity = 3.5f;
+            glm::vec3 SkyAmbientColor(0.32f, 0.54f, 0.90f);
+            glm::vec3 GroundAmbientColor(0.14f, 0.12f, 0.11f);
+            if (bAtmosphereEnabled)
+            {
+                SkyAtmosphere.ComputeSunAndSkyColors(
+                    SunDir,
+                    SunColor,
+                    SunIntensity,
+                    SkyAmbientColor,
+                    GroundAmbientColor);
+            }
+
+            SkyAtmosphere.UpdateFrameData(
+                FrameSlot,
+                Camera,
+                SunDir,
+                Extent.Width,
+                Extent.Height,
+                static_cast<uint32_t>(ActiveVizMode),
+                HiZPyramid.GetDepthSampledSlot(),
+                HdrColorUavSlot);
 
             // 更新当前 Frame-in-Flight 槽位的 FrameData BDA Buffer
             FGpuFrameData FrameData{};
@@ -1341,10 +1475,10 @@ int FApplication::Run()
             FrameData.PrevViewMatrix = PrevViewMatrix;
             FrameData.PrevProjMatrix = PrevProjMatrix;
             FrameData.CameraPosTime = glm::vec4(Camera.GetPosition(), ElapsedTime);
-            FrameData.SunDirIntensity = glm::vec4(SunDir, 3.5f);
-            FrameData.SunColorAmbient = glm::vec4(1.0f, 0.95f, 0.86f, 0.58f);
-            FrameData.SkyColor = glm::vec4(0.32f, 0.54f, 0.90f, 1.0f);
-            FrameData.GroundColor = glm::vec4(0.14f, 0.12f, 0.11f, 1.0f);
+            FrameData.SunDirIntensity = glm::vec4(SunDir, SunIntensity);
+            FrameData.SunColorAmbient = glm::vec4(SunColor, 0.58f);
+            FrameData.SkyColor = glm::vec4(SkyAmbientColor, 1.0f);
+            FrameData.GroundColor = glm::vec4(GroundAmbientColor, 1.0f);
             FrameData.CameraNearFarHiZ = glm::vec4(
                 Camera.GetNearZ(),
                 Camera.GetFarZ(),
@@ -1363,6 +1497,8 @@ int FApplication::Run()
                 bLodEnabled ? 1.0f : 0.0f,
                 ShadowSubTexelMin,
                 bShadowSubTexelCullEnabled ? 1.0f : 0.0f);
+            FrameData.SkyDataAddr = SkyAtmosphere.GetSkyDataPtr(FrameSlot);
+            FrameData.SkyFlags = bAtmosphereEnabled ? SKY_FLAG_ENABLE_ATMOSPHERE : 0U;
             FrameDataBuffers[FrameSlot].Update(FrameData);
 
             // 保存本帧相机矩阵供下一帧 Phase 1 时序重投影使用
@@ -1607,9 +1743,11 @@ int FApplication::Run()
             else
             {
                 CmdList->ResourceBarrier({
-                    { DepthTexture.get(), DepthTextureState, ERHIResourceState::DepthStencilWrite }
+                    { DepthTexture.get(), DepthTextureState, ERHIResourceState::DepthStencilWrite },
+                    { HdrColorTexture.get(), HdrColorTextureState, ERHIResourceState::ColorAttachment }
                 });
                 DepthTextureState = ERHIResourceState::DepthStencilWrite;
+                HdrColorTextureState = ERHIResourceState::ColorAttachment;
             }
 
             {
@@ -1627,13 +1765,23 @@ int FApplication::Run()
                 }
                 else
                 {
-                    ColorAttachment.TextureView = Swapchain->GetCurrentTextureView();
+                    ColorAttachment.TextureView = HdrColorTexture->GetDefaultView();
                     ColorAttachment.LoadOp = ERHILoadOp::Clear;
                     ColorAttachment.StoreOp = ERHIStoreOp::Store;
-                    ColorAttachment.ClearValue[0] = 0.08f;
-                    ColorAttachment.ClearValue[1] = 0.14f;
-                    ColorAttachment.ClearValue[2] = 0.26f;
-                    ColorAttachment.ClearValue[3] = 1.0f;
+                    if (bAtmosphereEnabled)
+                    {
+                        ColorAttachment.ClearValue[0] = 0.0f;
+                        ColorAttachment.ClearValue[1] = 0.0f;
+                        ColorAttachment.ClearValue[2] = 0.0f;
+                        ColorAttachment.ClearValue[3] = 1.0f;
+                    }
+                    else
+                    {
+                        ColorAttachment.ClearValue[0] = 0.08f;
+                        ColorAttachment.ClearValue[1] = 0.14f;
+                        ColorAttachment.ClearValue[2] = 0.26f;
+                        ColorAttachment.ClearValue[3] = 1.0f;
+                    }
                 }
 
                 FRHIDepthAttachment DepthAttachment{};
@@ -1848,16 +1996,17 @@ int FApplication::Run()
                 {
                     CmdList->ResourceBarrier({
                         { DepthTexture.get(), DepthTextureState, ERHIResourceState::DepthStencilWrite },
-                        { Swapchain->GetCurrentTexture(), ERHIResourceState::ColorAttachment, ERHIResourceState::ColorAttachment }
+                        { HdrColorTexture.get(), HdrColorTextureState, ERHIResourceState::ColorAttachment }
                     });
                     DepthTextureState = ERHIResourceState::DepthStencilWrite;
+                    HdrColorTextureState = ERHIResourceState::ColorAttachment;
                 }
 
                 {
                     FRHIColorAttachment ColorAttachment{};
                     ColorAttachment.TextureView = bUseVisBuffer
                         ? VisBufferTexture->GetDefaultView()
-                        : Swapchain->GetCurrentTextureView();
+                        : HdrColorTexture->GetDefaultView();
                     ColorAttachment.LoadOp = ERHILoadOp::Load;
                     ColorAttachment.StoreOp = ERHIStoreOp::Store;
 
@@ -1982,18 +2131,20 @@ int FApplication::Run()
             }
 
             // =================================================================
-            // 5. 64-Bit Visibility Buffer 全屏延迟材质重建与解析梯度 PBR 着色 Pass
+            // 5. 64-Bit Visibility Buffer 全屏延迟材质重建与解析梯度 PBR 着色 Pass (写入 16-bit HdrColorTexture)
             // =================================================================
             if (bUseVisBuffer && ActiveVizMode != EDebugVizMode::HiZ)
             {
                 CmdList->BeginGpuTimestamp("VisBufferShade");
                 CmdList->ResourceBarrier({
-                    { VisBufferTexture.get(), VisBufferTextureState, ERHIResourceState::ShaderResource }
+                    { VisBufferTexture.get(), VisBufferTextureState, ERHIResourceState::ShaderResource },
+                    { HdrColorTexture.get(), HdrColorTextureState, ERHIResourceState::ColorAttachment }
                 });
                 VisBufferTextureState = ERHIResourceState::ShaderResource;
+                HdrColorTextureState = ERHIResourceState::ColorAttachment;
 
                 FRHIColorAttachment ColorAttachment{};
-                ColorAttachment.TextureView = Swapchain->GetCurrentTextureView();
+                ColorAttachment.TextureView = HdrColorTexture->GetDefaultView();
                 ColorAttachment.LoadOp = ERHILoadOp::DontCare;
                 ColorAttachment.StoreOp = ERHIStoreOp::Store;
 
@@ -2036,10 +2187,43 @@ int FApplication::Run()
             }
 
             // =================================================================
-            // 6. 可选 Hi-Z 深度金字塔全屏调试可视化 Pass (--viz hiz 或按 3 键)
+            // 6. Hillaire (EGSR 2020) 物理天空大气与空气透视 + Dual-Kawase Bloom & ToneMapping 后处理 Pass
             // =================================================================
-            if (ActiveVizMode == EDebugVizMode::HiZ)
+            if (ActiveVizMode != EDebugVizMode::HiZ)
             {
+                if (bAtmosphereEnabled)
+                {
+                    SkyAtmosphere.RecordPass(
+                        CmdList,
+                        FrameSlot,
+                        DepthTexture.get(),
+                        DepthTextureState,
+                        HdrColorTexture.get(),
+                        HdrColorTextureState,
+                        Extent.Width,
+                        Extent.Height);
+                }
+
+                FPostProcessParams PostParams{};
+                PostParams.ToneMapper = ActiveToneMapper;
+                PostParams.ExposureEv = ExposureEv;
+                PostParams.bBloomEnabled = bBloomEnabled;
+                PostParams.BloomIntensity = BloomIntensity;
+                PostParams.VizMode = static_cast<uint32_t>(ActiveVizMode);
+
+                PostProcess.RecordPass(
+                    CmdList,
+                    HdrColorTexture.get(),
+                    HdrColorTextureState,
+                    HdrColorSampledSlot,
+                    Swapchain,
+                    PostParams);
+            }
+            else
+            {
+                // =============================================================
+                // 6b. 可选 Hi-Z 深度金字塔全屏调试可视化 Pass (--viz hiz 或按 3 键)
+                // =============================================================
                 CmdList->ResourceBarrier({
                     { Swapchain->GetCurrentTexture(), ERHIResourceState::ColorAttachment, ERHIResourceState::ColorAttachment }
                 });

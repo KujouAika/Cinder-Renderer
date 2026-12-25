@@ -97,7 +97,7 @@ flowchart LR
 - [x] **Cascaded Shadow Maps (CSM)**: GPU-driven 3-cascade `2048²` CSM with sub-texel culling, cascade LOD bias, and 9-tap rotated Vogel-Disk PCF.
 - [x] **GPU Multi-LOD**: 4-level screen-space error-metric LOD selection across Indirect, Mesh Shader, and Shadow passes.
 - [x] **Profiling & Runtime Config**: Vendored Dear ImGui (`v1.91.9b`) Dynamic Rendering HUD with live feature toggling and RenderDoc In-App API (`F12`).
-- [ ] **HDR & Sky Atmosphere**: 16-bit HDR pipeline, 10-bit (`A2B10G10R10`) output, ACES/AgX tone mapping, and LUT-based physically based **Sky Atmosphere** (Hillaire 2020).
+- [x] **HDR & Sky Atmosphere**: 16-bit HDR pipeline, 10-bit (`A2B10G10R10`) HDR10 output (`VK_EXT_hdr_metadata`), ACES/AgX/Khronos Neutral tone mapping, Dual-Kawase Bloom, and LUT-based physically based **Sky Atmosphere** (Hillaire 2020) with tiled 32³ Aerial Perspective.
 - [ ] **Software Rasterizer**: Compute Shader 64-bit atomic rasterizer (`shaderBufferInt64Atomics`) for sub-pixel/micro triangles.
 - [ ] **Hybrid Pipeline**: Dynamic per-meshlet switching between Hardware Mesh Shaders and Compute Software Rasterization (Nanite-style).
 - [ ] **Asset Pipeline**: Custom binary `.cmesh` asset format (vertices, multi-LODs, meshlets, bounding cones, and local SDFs).

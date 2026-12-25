@@ -265,6 +265,98 @@ namespace
                     throw std::runtime_error("错误：不支持的 --descriptor-mode 参数值: " + ModeValue + "（仅支持 buffer | set）");
                 }
             }
+            else if (Arg == "--hdr10")
+            {
+                Config.bRequestHdr10 = true;
+            }
+            else if (Arg == "--tonemapper" && i + 1 < InArgc)
+            {
+                std::string TmValue = InArgv[++i];
+                if (TmValue == "aces")
+                {
+                    Config.ToneMapper = EToneMapper::Aces;
+                }
+                else if (TmValue == "agx")
+                {
+                    Config.ToneMapper = EToneMapper::AgX;
+                }
+                else if (TmValue == "neutral")
+                {
+                    Config.ToneMapper = EToneMapper::Neutral;
+                }
+                else if (TmValue == "none")
+                {
+                    Config.ToneMapper = EToneMapper::None;
+                }
+                else
+                {
+                    throw std::runtime_error("错误：不支持的 --tonemapper 参数值: " + TmValue + "（仅支持 aces | agx | neutral | none）");
+                }
+            }
+            else if (Arg.rfind("--tonemapper=", 0) == 0)
+            {
+                std::string TmValue = Arg.substr(13);
+                if (TmValue == "aces")
+                {
+                    Config.ToneMapper = EToneMapper::Aces;
+                }
+                else if (TmValue == "agx")
+                {
+                    Config.ToneMapper = EToneMapper::AgX;
+                }
+                else if (TmValue == "neutral")
+                {
+                    Config.ToneMapper = EToneMapper::Neutral;
+                }
+                else if (TmValue == "none")
+                {
+                    Config.ToneMapper = EToneMapper::None;
+                }
+                else
+                {
+                    throw std::runtime_error("错误：不支持的 --tonemapper 参数值: " + TmValue + "（仅支持 aces | agx | neutral | none）");
+                }
+            }
+            else if (Arg == "--exposure" && i + 1 < InArgc)
+            {
+                Config.ExposureEv = std::stof(InArgv[++i]);
+            }
+            else if (Arg.rfind("--exposure=", 0) == 0)
+            {
+                Config.ExposureEv = std::stof(Arg.substr(11));
+            }
+            else if (Arg == "--sun-elevation" && i + 1 < InArgc)
+            {
+                Config.SunElevationDeg = std::stof(InArgv[++i]);
+            }
+            else if (Arg.rfind("--sun-elevation=", 0) == 0)
+            {
+                Config.SunElevationDeg = std::stof(Arg.substr(16));
+            }
+            else if (Arg == "--sun-azimuth" && i + 1 < InArgc)
+            {
+                Config.SunAzimuthDeg = std::stof(InArgv[++i]);
+            }
+            else if (Arg.rfind("--sun-azimuth=", 0) == 0)
+            {
+                Config.SunAzimuthDeg = std::stof(Arg.substr(14));
+            }
+            else if (Arg == "--disable-atmosphere")
+            {
+                Config.bDisableAtmosphere = true;
+            }
+            else if (Arg == "--disable-bloom")
+            {
+                Config.bDisableBloom = true;
+            }
+            else if (Arg == "--bloom-intensity" && i + 1 < InArgc)
+            {
+                Config.BloomIntensity = std::stof(InArgv[++i]);
+            }
+            else if (Arg.rfind("--bloom-intensity=", 0) == 0)
+            {
+                Config.BloomIntensity = std::stof(Arg.substr(18));
+            }
             else
             {
                 std::cerr << "警告：忽略未知命令行参数: " << Arg << std::endl;

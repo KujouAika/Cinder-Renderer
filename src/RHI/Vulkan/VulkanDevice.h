@@ -40,7 +40,8 @@ public:
     explicit FVulkanDevice(
         FWindow& InWindowObj,
         bool bInEnableSyncValidation = false,
-        ERHIDescriptorMode InRequestedDescriptorMode = ERHIDescriptorMode::DescriptorBuffer);
+        ERHIDescriptorMode InRequestedDescriptorMode = ERHIDescriptorMode::DescriptorBuffer,
+        bool bInRequestHdr10 = false);
     virtual ~FVulkanDevice() override;
 
     virtual void Init() override;
@@ -109,8 +110,11 @@ public:
     uint32_t GetGraphicsQueueFamilyIndex() const { return QueueIndices.GraphicsFamily.value(); }
     const std::string& GetDeviceName() const { return DeviceName; }
 
-    // Imageless Framebuffer 支持查询
+    // Imageless Framebuffer 与 HDR10 扩展支持查询
     bool SupportsImagelessFramebuffer() const { return bSupportsImagelessFramebuffer; }
+    bool IsSwapchainColorSpaceEnabled() const { return bSwapchainColorSpaceEnabled; }
+    bool HasHdrMetadataExtension() const { return bSupportsHdrMetadata; }
+    PFN_vkSetHdrMetadataEXT GetSetHdrMetadataEXTFn() const { return SetHdrMetadataEXTFn; }
 
     static FSelectionResult Select(VkInstance InInstance, VkSurfaceKHR InSurface);
 
@@ -136,7 +140,12 @@ private:
     FWindow& WindowRef;
     bool bEnableSyncValidation = false;
     bool bValidationActive = false;
+    bool bRequestHdr10 = false;
     bool bIsDestroyed = false;
+
+    bool bSwapchainColorSpaceEnabled = false;
+    bool bSupportsHdrMetadata = false;
+    PFN_vkSetHdrMetadataEXT SetHdrMetadataEXTFn = nullptr;
 
     ERHIDescriptorMode RequestedDescriptorMode = ERHIDescriptorMode::DescriptorBuffer;
     ERHIDescriptorMode ActiveDescriptorMode = ERHIDescriptorMode::DescriptorSet;

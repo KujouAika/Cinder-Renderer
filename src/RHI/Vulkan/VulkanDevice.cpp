@@ -21,6 +21,7 @@
 #include "RHI/Vulkan/VulkanTexture.h"
 #include "Application/Window.h"
 #include "Core/ImageWriter.h"
+#include <cmath>
 
 namespace
 {
@@ -181,10 +182,12 @@ namespace
 FVulkanDevice::FVulkanDevice(
     FWindow& InWindowObj,
     bool bInEnableSyncValidation,
-    ERHIDescriptorMode InRequestedDescriptorMode)
+    ERHIDescriptorMode InRequestedDescriptorMode,
+    bool bInRequestHdr10)
     : WindowRef(InWindowObj)
     , bEnableSyncValidation(bInEnableSyncValidation)
     , bValidationActive(bEnableRHIValidation || bInEnableSyncValidation)
+    , bRequestHdr10(bInRequestHdr10)
     , RequestedDescriptorMode(InRequestedDescriptorMode)
 {
 }
@@ -220,7 +223,8 @@ void FVulkanDevice::Init()
         static_cast<uint32_t>(std::max(InitWidth, 1)),
         static_cast<uint32_t>(std::max(InitHeight, 1)),
         *this,
-        WindowRef);
+        WindowRef,
+        bRequestHdr10);
 
     CreateTrianglePipeline();
     CreateCommandPools();
@@ -377,13 +381,22 @@ void FVulkanDevice::CreateInstance()
     }
 
     bDebugUtilsEnabled = false;
+    bSwapchainColorSpaceEnabled = false;
     for (const auto& Ext : AvailExtensions)
     {
         if (std::strcmp(Ext.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0)
         {
             bDebugUtilsEnabled = true;
-            break;
         }
+        if (std::strcmp(Ext.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0)
+        {
+            bSwapchainColorSpaceEnabled = true;
+        }
+    }
+
+    if (bSwapchainColorSpaceEnabled)
+    {
+        Extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     }
 
     VkDebugUtilsMessengerCreateInfoEXT DebugCreateInfo{};
@@ -491,11 +504,16 @@ void FVulkanDevice::CreateLogicalDevice()
 
     bool bHasDescriptorBufferExt = false;
     bool bHasMeshShaderExt = false;
+    bool bHasHdrMetadataExt = false;
     for (const auto& Ext : AvailableExtensions)
     {
         if (std::strcmp(Ext.extensionName, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME) == 0)
         {
             bHasDescriptorBufferExt = true;
+        }
+        if (std::strcmp(Ext.extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME) == 0)
+        {
+            bHasHdrMetadataExt = true;
         }
 #ifdef VK_EXT_mesh_shader
         if (std::strcmp(Ext.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME) == 0)
@@ -661,6 +679,10 @@ void FVulkanDevice::CreateLogicalDevice()
 #endif
 
     void* EnabledExtraFeatureTail = nullptr;
+    if (bHasHdrMetadataExt)
+    {
+        EnabledExtensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    }
     if (ActiveDescriptorMode == ERHIDescriptorMode::DescriptorBuffer)
     {
         EnabledExtensions.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
@@ -732,6 +754,15 @@ void FVulkanDevice::CreateLogicalDevice()
     {
         SetDebugUtilsObjectNameFn = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
             vkGetInstanceProcAddr(Instance, "vkSetDebugUtilsObjectNameEXT"));
+    }
+
+    bSupportsHdrMetadata = false;
+    SetHdrMetadataEXTFn = nullptr;
+    if (bHasHdrMetadataExt)
+    {
+        SetHdrMetadataEXTFn = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(
+            vkGetDeviceProcAddr(LogicalDevice, "vkSetHdrMetadataEXT"));
+        bSupportsHdrMetadata = (SetHdrMetadataEXTFn != nullptr);
     }
 
 #ifdef VK_EXT_mesh_shader
@@ -1159,9 +1190,88 @@ void FVulkanDevice::EndFrame()
         std::vector<uint8_t> RgbaBytes(PixelCount * 4);
 
         const VkFormat VkFmt = Swapchain->GetVkFormat();
-        const bool bNeedsBgraSwizzle = (VkFmt == VK_FORMAT_B8G8R8A8_SRGB || VkFmt == VK_FORMAT_B8G8R8A8_UNORM);
+        if (VkFmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+        {
+            const auto* SrcPixels = reinterpret_cast<const uint32_t*>(SrcBytes);
+            const bool bIsHdr10Pq = Swapchain->IsHdr10Active();
 
-        if (bNeedsBgraSwizzle)
+            auto LinearToSrgbByte = [](float InLinear) -> uint8_t
+            {
+                const float Clamped = std::clamp(InLinear, 0.0f, 1.0f);
+                const float Srgb = (Clamped <= 0.0031308f)
+                    ? (Clamped * 12.92f)
+                    : (1.055f * std::pow(Clamped, 1.0f / 2.4f) - 0.055f);
+                return static_cast<uint8_t>(std::clamp(std::lround(Srgb * 255.0f), 0L, 255L));
+            };
+
+            if (bIsHdr10Pq)
+            {
+                constexpr double M1 = 2610.0 / 16384.0;
+                constexpr double M2 = 2523.0 / 32.0;
+                constexpr double C1 = 3424.0 / 4096.0;
+                constexpr double C2 = 2413.0 / 128.0;
+                constexpr double C3 = 2392.0 / 128.0;
+
+                auto PqToNits = [](double InPq) -> double
+                {
+                    const double Vp = std::pow(std::clamp(InPq, 0.0, 1.0), 1.0 / M2);
+                    const double Num = std::max(Vp - C1, 0.0);
+                    const double Den = std::max(C2 - C3 * Vp, 1e-6);
+                    return 10000.0 * std::pow(Num / Den, 1.0 / M1);
+                };
+
+                for (size_t i = 0; i < PixelCount; ++i)
+                {
+                    const uint32_t Pixel = SrcPixels[i];
+                    const double R2020 = PqToNits(static_cast<double>(Pixel & 0x3FFu) / 1023.0);
+                    const double G2020 = PqToNits(static_cast<double>((Pixel >> 10u) & 0x3FFu) / 1023.0);
+                    const double B2020 = PqToNits(static_cast<double>((Pixel >> 20u) & 0x3FFu) / 1023.0);
+                    const uint32_t A2  = (Pixel >> 30u) & 0x3u;
+
+                    // Rec.2020 线性尼特 -> Rec.709 线性并除以 203 nits 纸白
+                    const double R709 = ( 1.6604910 * R2020 - 0.5876411 * G2020 - 0.0728499 * B2020) / 203.0;
+                    const double G709 = (-0.1245505 * R2020 + 1.1328999 * G2020 - 0.0083494 * B2020) / 203.0;
+                    const double B709 = (-0.0181508 * R2020 - 0.1005789 * G2020 + 1.1187297 * B2020) / 203.0;
+
+                    // 高光平滑压缩至 [0..1] SDR 预览范围，同时保持 0..0.85 纸白以下 1:1 准确还原
+                    auto SoftPreview = [](double InVal) -> float
+                    {
+                        const double V = std::max(InVal, 0.0);
+                        if (V <= 0.85)
+                        {
+                            return static_cast<float>(V);
+                        }
+                        const double Excess = V - 0.85;
+                        return static_cast<float>(0.85 + 0.15 * (Excess / (Excess + 0.35)));
+                    };
+
+                    RgbaBytes[i * 4 + 0] = LinearToSrgbByte(SoftPreview(R709));
+                    RgbaBytes[i * 4 + 1] = LinearToSrgbByte(SoftPreview(G709));
+                    RgbaBytes[i * 4 + 2] = LinearToSrgbByte(SoftPreview(B709));
+                    RgbaBytes[i * 4 + 3] = static_cast<uint8_t>((A2 * 255u + 1u) / 3u);
+                }
+
+                std::cout << "提示：当前为 HDR10 ST2084 交换链，输出 PNG 为 PQ->Rec.709 色调映射后的 8-bit sRGB 预览图" << std::endl;
+            }
+            else
+            {
+                // 10-bit SDR (A2B10G10R10_UNORM_PACK32 + SRGB_NONLINEAR): 像素已由后处理编码为 sRGB
+                for (size_t i = 0; i < PixelCount; ++i)
+                {
+                    const uint32_t Pixel = SrcPixels[i];
+                    const uint32_t R10 = Pixel & 0x3FFu;
+                    const uint32_t G10 = (Pixel >> 10u) & 0x3FFu;
+                    const uint32_t B10 = (Pixel >> 20u) & 0x3FFu;
+                    const uint32_t A2  = (Pixel >> 30u) & 0x3u;
+
+                    RgbaBytes[i * 4 + 0] = static_cast<uint8_t>((R10 * 255u + 511u) / 1023u);
+                    RgbaBytes[i * 4 + 1] = static_cast<uint8_t>((G10 * 255u + 511u) / 1023u);
+                    RgbaBytes[i * 4 + 2] = static_cast<uint8_t>((B10 * 255u + 511u) / 1023u);
+                    RgbaBytes[i * 4 + 3] = static_cast<uint8_t>((A2 * 255u + 1u) / 3u);
+                }
+            }
+        }
+        else if (VkFmt == VK_FORMAT_B8G8R8A8_SRGB || VkFmt == VK_FORMAT_B8G8R8A8_UNORM)
         {
             for (size_t i = 0; i < PixelCount; ++i)
             {

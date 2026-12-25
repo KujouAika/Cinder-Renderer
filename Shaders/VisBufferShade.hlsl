@@ -17,13 +17,14 @@ static const uint64_t MATERIAL_STRIDE_BYTES  = 64ULL;
 static const uint64_t MESH_INFO_STRIDE_BYTES = 64ULL;
 static const uint64_t MESHLET_STRIDE_BYTES   = 64ULL;
 
-// FGpuFrameData 字节偏移 (严格 608 字节)
+// FGpuFrameData 字节偏移 (严格 656 字节)
 static const uint64_t FRAME_VIEWPROJ_OFFSET = 128ULL;
 static const uint64_t FRAME_CAMPOS_OFFSET   = 384ULL;
 static const uint64_t FRAME_SUNDIR_OFFSET   = 400ULL;
 static const uint64_t FRAME_SUNCOLOR_OFFSET = 416ULL;
 static const uint64_t FRAME_SKYCOLOR_OFFSET = 432ULL;
 static const uint64_t FRAME_GNDCOLOR_OFFSET = 448ULL;
+static const uint64_t FRAME_SKYFLAGS_OFFSET = 648ULL;
 
 // FGpuInstanceData 字节偏移 (严格 176 字节)
 static const uint64_t INST_MODEL_OFFSET     = 0ULL;
@@ -167,16 +168,6 @@ float3 EvaluateDirectionalLight(
     return (Diffuse + Specular) * LightRadiance * NdotL;
 }
 
-float3 ACESFilm(float3 X)
-{
-    const float A = 2.51;
-    const float B = 0.03;
-    const float C = 2.43;
-    const float D = 0.59;
-    const float E = 0.14;
-    return saturate((X * (A * X + B)) / (X * (C * X + D) + E));
-}
-
 float3 HashVividColor(uint KeyA, uint KeyB, float SaturationMix)
 {
     uint Hash = (KeyA + 1u) * 747796405u + (KeyB + 1u) * 1664525u + 2891336453u;
@@ -201,9 +192,14 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
     const int2 PixelCoord = int2(Input.Position.xy);
     const uint2 VisSample = gUintTextures[NonUniformResourceIndex(PC.VisBufferTexBindlessId)].Load(int3(PixelCoord, 0));
 
-    // 1. 天空/远平面背景（与 Forward PBR 清屏颜色严格一致）
+    // 1. 天空/远平面背景（开启物理大气时输出 0 等待 SkyAtmosphere 合成，关闭时输出回退线性天蓝）
+    const uint SkyFlags = vk::RawBufferLoad<uint>(PC.FrameDataAddr + FRAME_SKYFLAGS_OFFSET, 4);
     if (VisSample.x == 0u)
     {
+        if ((SkyFlags & 1u) != 0u)
+        {
+            return float4(0.0, 0.0, 0.0, 1.0);
+        }
         return float4(0.08, 0.14, 0.26, 1.0);
     }
 
@@ -353,7 +349,7 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         const float Hemi = GeoN.y * 0.5 + 0.5;
         const float Shade = 0.30 + 0.20 * Hemi + 0.70 * NdotL;
 
-        return float4(ACESFilm(ClusterColor * Shade * 1.35), 1.0);
+        return float4(ClusterColor * Shade * 1.35, 1.0);
     }
 
     // 5b. 64-Bit Visibility Buffer 逐三角形 ID 可视化 (--viz visbuffer 或按 5 键)
@@ -369,7 +365,7 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         const float Hemi = GeoN.y * 0.5 + 0.5;
         const float Shade = 0.28 + 0.22 * Hemi + 0.72 * NdotL;
 
-        return float4(ACESFilm(TriColor * Shade * 1.35), 1.0);
+        return float4(TriColor * Shade * 1.35, 1.0);
     }
 
     // 5c. GPU-Driven Multi-LOD 分级可视化 (--viz lod 或按 7 键)
@@ -378,7 +374,7 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         const float3 GeoN = normalize(InterpWorldNorm);
         const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET, 16);
         const float3 SunL = normalize(SunDirIntensity.xyz);
-        return float4(ACESFilm(EvaluateLodVizColor(LodLevel, GeoN, SunL)), 1.0);
+        return float4(EvaluateLodVizColor(LodLevel, GeoN, SunL), 1.0);
     }
 
     // 6. 重建世界坐标、切线与 UV，并解析求得屏幕空间 UV 梯度 (dUV_dx, dUV_dy)
@@ -485,31 +481,31 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
 
     float3 LinearColor = DirectLight + AmbientDiff + AmbientSpec + Emissive;
 
-    const float FogFactor = 1.0 - exp(-pow(max(ViewDist - 42.0, 0.0) * 0.0085, 2.0));
-    const float3 FogColor = SkyColor.rgb * 0.58;
-    LinearColor = lerp(LinearColor, FogColor, saturate(FogFactor * 0.65));
-
-    float3 MappedColor = ACESFilm(LinearColor);
+    if ((SkyFlags & 1u) == 0u)
+    {
+        const float FogFactor = 1.0 - exp(-pow(max(ViewDist - 42.0, 0.0) * 0.0085, 2.0));
+        const float3 FogColor = SkyColor.rgb * 0.58;
+        LinearColor = lerp(LinearColor, FogColor, saturate(FogFactor * 0.65));
+    }
 
     if (PC.VizMode == 1u)
     {
+        const float Luma = saturate(dot(LinearColor, float3(0.2126, 0.7152, 0.0722)));
         if (bIsPhase2)
         {
-            const float Luma = dot(MappedColor, float3(0.299, 0.587, 0.114));
-            const float3 Phase2Tint = float3(1.0, 0.24, 0.72) * (0.55 + 0.75 * Luma);
-            MappedColor = saturate(lerp(MappedColor, Phase2Tint, 0.78));
+            const float3 Phase2Tint = float3(1.15, 0.16, 0.68) * (0.45 + 0.85 * Luma);
+            LinearColor = lerp(LinearColor, Phase2Tint, 0.80);
         }
         else
         {
-            const float Luma = dot(MappedColor, float3(0.299, 0.587, 0.114));
-            const float3 Phase1Tint = float3(0.22, 0.58, 0.90) * (0.40 + 0.70 * Luma);
-            MappedColor = saturate(lerp(MappedColor, Phase1Tint, 0.35));
+            const float3 Phase1Tint = float3(0.16, 0.50, 0.92) * (0.35 + 0.75 * Luma);
+            LinearColor = lerp(LinearColor, Phase1Tint, 0.40);
         }
     }
     else if (PC.VizMode == 5u)
     {
-        MappedColor = ApplyCascadeVizTint(MappedColor, CascadeIdx);
+        LinearColor = ApplyCascadeVizTint(LinearColor, CascadeIdx);
     }
 
-    return float4(MappedColor, 1.0);
+    return float4(max(LinearColor, 0.0), 1.0);
 }

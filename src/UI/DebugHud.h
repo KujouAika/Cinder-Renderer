@@ -22,6 +22,10 @@ struct FHudState
 {
     // --- 硬件与上下文摘要 ---
     std::string DeviceName;
+    std::string SwapchainFormatName;
+    std::string SwapchainColorSpaceName;
+    bool bHdr10Active = false;
+    bool bHdrMetadataActive = false;
     uint32_t Width = 0;
     uint32_t Height = 0;
     ERHIDescriptorMode DescriptorMode = ERHIDescriptorMode::DescriptorBuffer;
@@ -55,6 +59,15 @@ struct FHudState
     bool bLodEnabled = true;
     float LodErrorThresholdPx = 1.25f;
     bool bShadowSubTexelCullEnabled = true;
+
+    // --- Stage 13: HDR 后处理与物理天空大气控制 ---
+    int ToneMapper = 0; // 0 = ACES, 1 = AgX, 2 = Khronos Neutral, 3 = Linear
+    float ExposureEv = 0.0f;
+    float SunElevationDeg = 51.3f;
+    float SunAzimuthDeg = 37.4f;
+    bool bAtmosphereEnabled = true;
+    bool bBloomEnabled = true;
+    float BloomIntensity = 0.04f;
 
     // --- 单帧交互动作请求（由 Application 消费后清零）---
     std::string RequestedCameraPreset;
@@ -113,6 +126,7 @@ private:
     bool bInitialized = false;
     bool bHasFrameData = false;
     bool bSwapchainIsSrgb = true;
+    bool bSwapchainIsHdr10 = false;
 
     std::array<float, FRAME_HISTORY_SIZE> FrameTimeHistory{};
     size_t FrameHistoryOffset = 0;

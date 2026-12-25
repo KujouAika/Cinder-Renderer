@@ -54,3 +54,13 @@ All measurements were recorded on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×7
 | 100,000 | `overview` | Baseline (`--disable-lod --disable-shadow-subtexel`) | 6.678 | 0.705 | 0.115 | 7.624 | 1.00× | `11,499 / 0 / 0 / 0` |
 | 100,000 | `street` | **Multi-LOD + Shadow Opt ON** | **0.376** | **0.104** | 0.103 | **0.671** | **8.36×** | `8 / 50 / 209 / 2,824` |
 | 100,000 | `street` | Baseline (`--disable-lod --disable-shadow-subtexel`) | 5.341 | 0.053 | 0.104 | 5.611 | 1.00× | `3,028 / 0 / 0 / 0` |
+
+---
+
+## 3. Stage 13 — Linear HDR + Hillaire (2020) Sky Atmosphere + Dual-Kawase Bloom + HDR10
+
+| Config (1280×720, Release, 58 Steady Frames) | Swapchain | SkyAtmosphere (ms) | PostProcess (ms) | Combined (ms) | FrameTotal (ms) |
+|---|---|---:|---:|---:|---:|
+| 10k High-Poly (MeshShader + VisBuffer + CSM + HUD + ACES) | `BGRA8_SRGB` | 0.027 | 0.052 | **0.079** | 0.673 |
+| 10k Standard Sunset (MeshShader + VisBuffer + CSM + HUD + AgX) | `A2B10G10R10 HDR10` | 0.028 | 0.087 | **0.115** | 0.599 |
+| 50k High-Poly (MeshShader + VisBuffer + CSM + HUD + AgX) | `BGRA8_SRGB` | 0.120 | 0.046 | 0.166 | 1.067 |

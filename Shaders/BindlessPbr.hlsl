@@ -16,13 +16,14 @@ static const uint64_t VERTEX_STRIDE_BYTES   = 48ULL;
 static const uint64_t INSTANCE_STRIDE_BYTES = 176ULL;
 static const uint64_t MATERIAL_STRIDE_BYTES = 64ULL;
 
-// FGpuFrameData 字节偏移 (严格 608 字节)
+// FGpuFrameData 字节偏移 (严格 656 字节)
 static const uint64_t FRAME_VIEWPROJ_OFFSET = 128ULL;
 static const uint64_t FRAME_CAMPOS_OFFSET   = 384ULL;
 static const uint64_t FRAME_SUNDIR_OFFSET   = 400ULL;
 static const uint64_t FRAME_SUNCOLOR_OFFSET = 416ULL;
 static const uint64_t FRAME_SKYCOLOR_OFFSET = 432ULL;
 static const uint64_t FRAME_GNDCOLOR_OFFSET = 448ULL;
+static const uint64_t FRAME_SKYFLAGS_OFFSET = 648ULL;
 
 // FGpuInstanceData 字节偏移 (严格 176 字节)
 static const uint64_t INST_MODEL_OFFSET     = 0ULL;
@@ -179,19 +180,8 @@ float3 EvaluateDirectionalLight(
     return (Diffuse + Specular) * LightRadiance * NdotL;
 }
 
-// ACES Filmic 色调映射
-float3 ACESFilm(float3 X)
-{
-    const float A = 2.51;
-    const float B = 0.03;
-    const float C = 2.43;
-    const float D = 0.59;
-    const float E = 0.14;
-    return saturate((X * (A * X + B)) / (X * (C * X + D) + E));
-}
-
 // =============================================================================
-// Pixel Shader: BDA 拉取实例与材质 ID -> Bindless 采样 Albedo/Normal/ORM -> PBR 着色
+// Pixel Shader: BDA 拉取实例与材质 ID -> Bindless 采样 Albedo/Normal/ORM -> 线性 HDR 输出
 // =============================================================================
 float4 PSMain(FVSOutput Input) : SV_TARGET
 {
@@ -201,7 +191,7 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
         const float3 GeoN = normalize(Input.WorldNorm);
         const float4 SunDirIntensity = vk::RawBufferLoad<float4>(PC.FrameDataAddr + FRAME_SUNDIR_OFFSET, 16);
         const float3 SunL = normalize(SunDirIntensity.xyz);
-        return float4(ACESFilm(EvaluateLodVizColor(Input.LodLevel, GeoN, SunL)), 1.0);
+        return float4(EvaluateLodVizColor(Input.LodLevel, GeoN, SunL), 1.0);
     }
 
     const uint64_t InstAddr = PC.InstanceBufferAddr + uint64_t(Input.InstanceIndex) * INSTANCE_STRIDE_BYTES;
@@ -293,34 +283,34 @@ float4 PSMain(FVSOutput Input) : SV_TARGET
 
     float3 LinearColor = DirectLight + AmbientDiff + AmbientSpec + Emissive;
 
-    // 6. 远景大气雾化（适配 180m 级城市尺度）
-    const float FogFactor = 1.0 - exp(-pow(max(ViewDist - 42.0, 0.0) * 0.0085, 2.0));
-    const float3 FogColor = SkyColor.rgb * 0.58;
-    LinearColor = lerp(LinearColor, FogColor, saturate(FogFactor * 0.65));
+    // 6. 当物理大气关闭时保留回退距离雾化；开启物理大气时由 CSSkyAerialComposite 统一合成空气透视
+    const uint SkyFlags = vk::RawBufferLoad<uint>(PC.FrameDataAddr + FRAME_SKYFLAGS_OFFSET, 4);
+    if ((SkyFlags & 1u) == 0u)
+    {
+        const float FogFactor = 1.0 - exp(-pow(max(ViewDist - 42.0, 0.0) * 0.0085, 2.0));
+        const float3 FogColor = SkyColor.rgb * 0.58;
+        LinearColor = lerp(LinearColor, FogColor, saturate(FogFactor * 0.65));
+    }
 
-    // 7. ACES Filmic 色调映射
-    float3 MappedColor = ACESFilm(LinearColor);
-
-    // 8. 可选 Two-Phase 调试着色可视化 (VizMode == 1: Phase 2 新显露物体高亮品红/琥珀色)
+    // 7. 可选 Two-Phase / CSM 级联调试叠色（保持线性 HDR 空间，由后处理统一 ToneMapping）
     if (PC.VizMode == 1u)
     {
+        const float Luma = saturate(dot(LinearColor, float3(0.2126, 0.7152, 0.0722)));
         if (PC.PassPhase == 2u)
         {
-            const float Luma = dot(MappedColor, float3(0.299, 0.587, 0.114));
-            const float3 Phase2Tint = float3(1.0, 0.24, 0.72) * (0.55 + 0.75 * Luma);
-            MappedColor = saturate(lerp(MappedColor, Phase2Tint, 0.78));
+            const float3 Phase2Tint = float3(1.15, 0.16, 0.68) * (0.45 + 0.85 * Luma);
+            LinearColor = lerp(LinearColor, Phase2Tint, 0.80);
         }
         else
         {
-            const float Luma = dot(MappedColor, float3(0.299, 0.587, 0.114));
-            const float3 Phase1Tint = float3(0.22, 0.58, 0.90) * (0.40 + 0.70 * Luma);
-            MappedColor = saturate(lerp(MappedColor, Phase1Tint, 0.35));
+            const float3 Phase1Tint = float3(0.16, 0.50, 0.92) * (0.35 + 0.75 * Luma);
+            LinearColor = lerp(LinearColor, Phase1Tint, 0.40);
         }
     }
     else if (PC.VizMode == 5u)
     {
-        MappedColor = ApplyCascadeVizTint(MappedColor, CascadeIdx);
+        LinearColor = ApplyCascadeVizTint(LinearColor, CascadeIdx);
     }
 
-    return float4(MappedColor, 1.0);
+    return float4(max(LinearColor, 0.0), 1.0);
 }

@@ -66,7 +66,10 @@ function(compile_shader SHADER_SOURCE PROFILE ENTRY_POINT OUTPUT_FILENAME)
         COMMAND ${DXC_EXECUTABLE} -T ${PROFILE} -E ${ENTRY_POINT} -spirv -fspv-target-env=vulkan1.3 ${EXTRA_DXC_ARGS} -Fo ${FULL_OUTPUT_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE}
         COMMAND ${SPIRV_VAL_EXECUTABLE} --target-env vulkan1.3 ${FULL_OUTPUT_PATH}
         MAIN_DEPENDENCY ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SOURCE}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ShadowCommon.hlsli
+        DEPENDS
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ShadowCommon.hlsli
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/SkyAtmosphereCommon.hlsli
+            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/ToneMapping.hlsli
         COMMENT "Compiling & Validating HLSL: ${SHADER_SOURCE} -> ${OUTPUT_FILENAME}"
     )
 
@@ -107,6 +110,15 @@ compile_shader("shaders/ShadowCull.hlsl"             "cs_6_6" "CSPrepareShadow" 
 compile_shader("shaders/ShadowCull.hlsl"             "cs_6_6" "CSCullShadow"    "ShadowCull.comp.spv")
 compile_shader("shaders/ShadowCull.hlsl"             "cs_6_6" "CSCompactShadow" "ShadowCompact.comp.spv")
 compile_shader("shaders/ShadowDepth.hlsl"            "vs_6_6" "VSMain"          "ShadowDepth.vert.spv")
+compile_shader("shaders/SkyAtmosphere.hlsl"          "cs_6_6" "CSTransmittanceLUT"     "SkyTransmittanceLUT.comp.spv")
+compile_shader("shaders/SkyAtmosphere.hlsl"          "cs_6_6" "CSMultiScatteringLUT"   "SkyMultiScatteringLUT.comp.spv")
+compile_shader("shaders/SkyAtmosphere.hlsl"          "cs_6_6" "CSSkyViewLUT"           "SkyViewLUT.comp.spv")
+compile_shader("shaders/SkyAtmosphere.hlsl"          "cs_6_6" "CSAerialPerspectiveLUT" "SkyAerialPerspectiveLUT.comp.spv")
+compile_shader("shaders/SkyAtmosphere.hlsl"          "cs_6_6" "CSSkyAerialComposite"   "SkyAerialComposite.comp.spv")
+compile_shader("shaders/PostProcessBloom.hlsl"       "cs_6_6" "CSBloomDownsample"      "PostProcessBloomDownsample.comp.spv")
+compile_shader("shaders/PostProcessBloom.hlsl"       "cs_6_6" "CSBloomUpsample"        "PostProcessBloomUpsample.comp.spv")
+compile_shader("shaders/PostProcessToneMap.hlsl"     "vs_6_6" "VSMain"                 "PostProcessToneMap.vert.spv")
+compile_shader("shaders/PostProcessToneMap.hlsl"     "ps_6_6" "PSMain"                 "PostProcessToneMap.frag.spv")
 
 # Target 管理 Shader 任务
 add_custom_target(CompileShaders ALL DEPENDS ${ALL_GENERATED_SPV_FILES})
@@ -205,8 +217,12 @@ add_library(CinderScene STATIC
     src/Scene/Mesh.h
     src/Scene/MeshletBuilder.cpp
     src/Scene/MeshletBuilder.h
+    src/Scene/PostProcess.cpp
+    src/Scene/PostProcess.h
     src/Scene/SceneBuilder.cpp
     src/Scene/SceneBuilder.h
+    src/Scene/SkyAtmosphere.cpp
+    src/Scene/SkyAtmosphere.h
     src/Scene/TextureGenerator.cpp
     src/Scene/TextureGenerator.h
 )

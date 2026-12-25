@@ -166,10 +166,14 @@ static_assert(offsetof(FGpuCullStats, MeshletsTotal) == 32, "FGpuCullStats::Mesh
 static_assert(offsetof(FGpuCullStats, MeshletsEmitted) == 48, "FGpuCullStats::MeshletsEmitted 偏移必须为 48");
 static_assert(offsetof(FGpuCullStats, LodDrawnCounts) == 64, "FGpuCullStats::LodDrawnCounts 偏移必须为 64");
 
+// 天空大气控制标志位
+constexpr uint32_t SKY_FLAG_ENABLE_ATMOSPHERE = 1U << 0;
+
 struct FGpuShadowData;
+struct FGpuSkyAtmosphereData;
 
 // =============================================================================
-// FGpuFrameData: 严格 640 字节、16 字节对齐的每帧相机/光照/时序重投影/Hi-Z/CSM/LOD 参数
+// FGpuFrameData: 严格 656 字节、16 字节对齐的每帧相机/光照/时序重投影/Hi-Z/CSM/LOD/大气参数
 //   Bytes [  0.. 63]: ViewMatrix
 //   Bytes [ 64..127]: ProjMatrix
 //   Bytes [128..191]: ViewProjMatrix
@@ -187,6 +191,7 @@ struct FGpuShadowData;
 //   Bytes [592..607]: uint4(HiZMipCount, bHiZValid, Padding0, Padding1)
 //   Bytes [608..623]: TGpuPtr<FGpuShadowData> ShadowDataAddr + uint2 ShadowPad
 //   Bytes [624..639]: float4 LodParams (PixelErrorThreshold, bEnableLod, ShadowSubTexelMin, bEnableShadowSubTexelCull)
+//   Bytes [640..655]: TGpuPtr<FGpuSkyAtmosphereData> SkyDataAddr + uint2(SkyFlags, SkyPad0)
 // =============================================================================
 struct alignas(16) FGpuFrameData
 {
@@ -215,8 +220,11 @@ struct alignas(16) FGpuFrameData
     uint32_t ShadowPad0 = 0;
     uint32_t ShadowPad1 = 0;
     glm::vec4 LodParams = glm::vec4(1.25f, 1.0f, 2.0f, 1.0f);
+    TGpuPtr<FGpuSkyAtmosphereData> SkyDataAddr;
+    uint32_t SkyFlags = 0;
+    uint32_t SkyPad0 = 0;
 };
-static_assert(sizeof(FGpuFrameData) == 640, "FGpuFrameData 必须严格为 640 字节以匹配 HLSL");
+static_assert(sizeof(FGpuFrameData) == 656, "FGpuFrameData 必须严格为 656 字节以匹配 HLSL");
 static_assert(offsetof(FGpuFrameData, PrevViewMatrix) == 256, "FGpuFrameData::PrevViewMatrix 偏移必须为 256");
 static_assert(offsetof(FGpuFrameData, PrevProjMatrix) == 320, "FGpuFrameData::PrevProjMatrix 偏移必须为 320");
 static_assert(offsetof(FGpuFrameData, CameraPosTime) == 384, "FGpuFrameData::CameraPosTime 偏移必须为 384");
@@ -225,6 +233,8 @@ static_assert(offsetof(FGpuFrameData, FrustumPlanes) == 480, "FGpuFrameData::Fru
 static_assert(offsetof(FGpuFrameData, HiZMipCount) == 592, "FGpuFrameData::HiZMipCount 偏移必须为 592");
 static_assert(offsetof(FGpuFrameData, ShadowDataAddr) == 608, "FGpuFrameData::ShadowDataAddr 偏移必须为 608");
 static_assert(offsetof(FGpuFrameData, LodParams) == 624, "FGpuFrameData::LodParams 偏移必须为 624");
+static_assert(offsetof(FGpuFrameData, SkyDataAddr) == 640, "FGpuFrameData::SkyDataAddr 偏移必须为 640");
+static_assert(offsetof(FGpuFrameData, SkyFlags) == 648, "FGpuFrameData::SkyFlags 偏移必须为 648");
 
 // =============================================================================
 // FMeshBatchHelperPushConstants: MeshBatchHelpers.hlsl 3 个轻量 Compute 核共享推送常量 (严格 88 字节 <= 128 B)

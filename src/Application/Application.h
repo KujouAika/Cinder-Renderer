@@ -10,6 +10,8 @@
 #include "Scene/GpuScene.h"
 #include "Scene/HiZPyramid.h"
 #include "Scene/Material.h"
+#include "Scene/PostProcess.h"
+#include "Scene/SkyAtmosphere.h"
 #include "Scene/TextureGenerator.h"
 #include "UI/DebugHud.h"
 #include <array>
@@ -77,6 +79,16 @@ struct FAppConfig
     EDebugVizMode VizMode = EDebugVizMode::Shaded;
     uint32_t HiZMipLevel = 0;
     ERHIDescriptorMode DescriptorMode = ERHIDescriptorMode::DescriptorBuffer;
+
+    // Stage 13: HDR10 交换链、色调映射、Bloom 与 Hillaire 物理天空大气参数
+    bool bRequestHdr10 = false;
+    EToneMapper ToneMapper = EToneMapper::Aces;
+    float ExposureEv = 0.0f;
+    float SunElevationDeg = 51.3f;
+    float SunAzimuthDeg = 37.4f;
+    bool bDisableAtmosphere = false;
+    bool bDisableBloom = false;
+    float BloomIntensity = 0.04f;
 };
 
 struct FBindlessPbrTextureIds
@@ -106,6 +118,7 @@ private:
     void CreateHiZDebugPipeline();
     void CreateOrResizeDepthTexture(uint32_t InWidth, uint32_t InHeight);
     void CreateOrResizeVisBufferTexture(uint32_t InWidth, uint32_t InHeight);
+    void CreateOrResizeHdrColorTexture(uint32_t InWidth, uint32_t InHeight);
     void UpdateCameraInput(float InDeltaTime);
     void ReleaseSceneResources();
 
@@ -122,6 +135,8 @@ private:
     FGpuScene GpuScene;
     FHiZPyramid HiZPyramid;
     FCascadedShadowMap CascadedShadowMap;
+    FSkyAtmosphere SkyAtmosphere;
+    FPostProcess PostProcess;
 
     std::unique_ptr<FRHISampler> AnisoSampler;
     uint32_t DefaultSamplerId = 0;
@@ -133,6 +148,11 @@ private:
     ERHIResourceState VisBufferTextureState = ERHIResourceState::Undefined;
     uint32_t VisBufferBindlessSlot = 0;
     bool bHasVisBufferBindlessSlot = false;
+    std::unique_ptr<FRHITexture> HdrColorTexture;
+    ERHIResourceState HdrColorTextureState = ERHIResourceState::Undefined;
+    uint32_t HdrColorSampledSlot = 0;
+    uint32_t HdrColorUavSlot = 0;
+    bool bHasHdrColorBindlessSlots = false;
 
     std::unique_ptr<FRHIPipeline> BindlessPbrPipeline;
     std::unique_ptr<FRHIPipeline> MeshletPbrPipeline;
@@ -179,6 +199,15 @@ private:
     ERenderPath ActiveRenderPath = ERenderPath::Forward;
     EDebugVizMode ActiveVizMode = EDebugVizMode::Shaded;
     uint32_t HiZDebugMipLevel = 0;
+
+    // Stage 13: HDR 后处理与物理天空大气运行时交互状态
+    EToneMapper ActiveToneMapper = EToneMapper::Aces;
+    float ExposureEv = 0.0f;
+    float SunElevationDeg = 51.3f;
+    float SunAzimuthDeg = 37.4f;
+    bool bAtmosphereEnabled = true;
+    bool bBloomEnabled = true;
+    float BloomIntensity = 0.04f;
 
     std::array<glm::vec4, 6> FrozenFrustumPlanes{};
     glm::mat4 PrevViewMatrix = glm::mat4(1.0f);

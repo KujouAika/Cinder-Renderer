@@ -33,9 +33,32 @@ namespace
         return std::pow((InSrgb + 0.055f) / 1.055f, 2.4f);
     }
 
-    // 当交换链为 sRGB 格式时，将目标视觉 sRGB 颜色转换到线性空间，避免 ImGui 颜色被硬件二次 Gamma 提亮发灰
-    ImVec4 MakeUiColor(float InR, float InG, float InB, float InA, bool bInConvertSrgbToLinear)
+    float LinearToPqChannel(float InLinearNits)
     {
+        constexpr float M1 = 2610.0f / 16384.0f;
+        constexpr float M2 = 2523.0f / 32.0f;
+        constexpr float C1 = 3424.0f / 4096.0f;
+        constexpr float C2 = 2413.0f / 128.0f;
+        constexpr float C3 = 2392.0f / 128.0f;
+        const float Norm = std::clamp(InLinearNits / 10000.0f, 0.0f, 1.0f);
+        const float Lp = std::pow(Norm, M1);
+        return std::pow(std::clamp((C1 + C2 * Lp) / (1.0f + C3 * Lp), 0.0f, 1.0f), M2);
+    }
+
+    // 统一将目标视觉 sRGB UI 颜色适配至当前交换链色彩空间 (8-bit sRGB / 10-bit SDR / 10-bit HDR10 PQ)
+    ImVec4 MakeUiColor(float InR, float InG, float InB, float InA, bool bInConvertSrgbToLinear, bool bInEncodeHdr10Pq)
+    {
+        if (bInEncodeHdr10Pq)
+        {
+            const float Lr = SrgbChannelToLinear(InR);
+            const float Lg = SrgbChannelToLinear(InG);
+            const float Lb = SrgbChannelToLinear(InB);
+            // Rec.709 -> Rec.2020 并以 185 nits 纸白编码为 ST2084 PQ，避免 UI 在 HDR 显示器上过曝
+            const float R2020 = std::max(0.6274040f * Lr + 0.3292820f * Lg + 0.0433136f * Lb, 0.0f) * 185.0f;
+            const float G2020 = std::max(0.0690970f * Lr + 0.9195400f * Lg + 0.0113612f * Lb, 0.0f) * 185.0f;
+            const float B2020 = std::max(0.0163916f * Lr + 0.0880132f * Lg + 0.8955950f * Lb, 0.0f) * 185.0f;
+            return ImVec4(LinearToPqChannel(R2020), LinearToPqChannel(G2020), LinearToPqChannel(B2020), InA);
+        }
         if (!bInConvertSrgbToLinear)
         {
             return ImVec4(InR, InG, InB, InA);
@@ -85,6 +108,7 @@ void FDebugHud::Init(FVulkanDevice& InDevice, FWindow& InWindow)
     FVulkanSwapchain& VulkanSwapchain = InDevice.GetVulkanSwapchain();
     SwapchainColorFormat = VulkanSwapchain.GetVkFormat();
     bSwapchainIsSrgb = IsSrgbVkFormat(SwapchainColorFormat);
+    bSwapchainIsHdr10 = VulkanSwapchain.IsHdr10Active();
 
     // 1. 创建独立管理的 VkDescriptorPool（仅服务于 ImGui 字体纹理与少量 UI 槽位）
     VkDescriptorPoolSize PoolSizes[] =
@@ -180,7 +204,8 @@ void FDebugHud::Init(FVulkanDevice& InDevice, FWindow& InWindow)
     bInitialized = true;
 
     std::cout << "Dear ImGui (v1.91.9b) Vulkan 1.3 Dynamic Rendering HUD 初始化成功 (SwapchainImages="
-              << ImageCount << ", sRGB=" << (bSwapchainIsSrgb ? "Yes" : "No") << ")" << std::endl;
+              << ImageCount << ", sRGB=" << (bSwapchainIsSrgb ? "Yes" : "No")
+              << ", HDR10=" << (bSwapchainIsHdr10 ? "Yes" : "No") << ")" << std::endl;
 }
 
 void FDebugHud::Destroy()
@@ -266,37 +291,38 @@ void FDebugHud::ApplyDarkEngineTheme() const
     Style.ScrollbarSize = 10.0f;
 
     const bool bLinear = bSwapchainIsSrgb;
+    const bool bHdr10 = bSwapchainIsHdr10;
     ImVec4* Colors = Style.Colors;
-    Colors[ImGuiCol_Text]                 = MakeUiColor(0.93f, 0.95f, 0.98f, 1.00f, bLinear);
-    Colors[ImGuiCol_TextDisabled]         = MakeUiColor(0.52f, 0.57f, 0.65f, 1.00f, bLinear);
-    Colors[ImGuiCol_WindowBg]             = MakeUiColor(0.08f, 0.10f, 0.14f, 0.88f, bLinear);
-    Colors[ImGuiCol_ChildBg]              = MakeUiColor(0.06f, 0.08f, 0.11f, 0.65f, bLinear);
-    Colors[ImGuiCol_PopupBg]              = MakeUiColor(0.09f, 0.11f, 0.16f, 0.96f, bLinear);
-    Colors[ImGuiCol_Border]               = MakeUiColor(0.24f, 0.30f, 0.40f, 0.55f, bLinear);
-    Colors[ImGuiCol_BorderShadow]         = MakeUiColor(0.00f, 0.00f, 0.00f, 0.00f, bLinear);
-    Colors[ImGuiCol_FrameBg]              = MakeUiColor(0.14f, 0.17f, 0.23f, 0.90f, bLinear);
-    Colors[ImGuiCol_FrameBgHovered]       = MakeUiColor(0.20f, 0.25f, 0.34f, 0.95f, bLinear);
-    Colors[ImGuiCol_FrameBgActive]        = MakeUiColor(0.25f, 0.33f, 0.45f, 1.00f, bLinear);
-    Colors[ImGuiCol_TitleBg]              = MakeUiColor(0.06f, 0.08f, 0.12f, 0.94f, bLinear);
-    Colors[ImGuiCol_TitleBgActive]        = MakeUiColor(0.10f, 0.14f, 0.21f, 0.96f, bLinear);
-    Colors[ImGuiCol_TitleBgCollapsed]     = MakeUiColor(0.06f, 0.08f, 0.12f, 0.78f, bLinear);
-    Colors[ImGuiCol_ScrollbarBg]          = MakeUiColor(0.05f, 0.07f, 0.10f, 0.50f, bLinear);
-    Colors[ImGuiCol_ScrollbarGrab]        = MakeUiColor(0.26f, 0.32f, 0.42f, 0.85f, bLinear);
-    Colors[ImGuiCol_ScrollbarGrabHovered] = MakeUiColor(0.34f, 0.42f, 0.56f, 0.95f, bLinear);
-    Colors[ImGuiCol_ScrollbarGrabActive]  = MakeUiColor(0.42f, 0.54f, 0.72f, 1.00f, bLinear);
-    Colors[ImGuiCol_CheckMark]            = MakeUiColor(0.32f, 0.78f, 0.98f, 1.00f, bLinear);
-    Colors[ImGuiCol_SliderGrab]           = MakeUiColor(0.28f, 0.68f, 0.92f, 0.95f, bLinear);
-    Colors[ImGuiCol_SliderGrabActive]     = MakeUiColor(0.42f, 0.80f, 1.00f, 1.00f, bLinear);
-    Colors[ImGuiCol_Button]               = MakeUiColor(0.16f, 0.21f, 0.29f, 0.95f, bLinear);
-    Colors[ImGuiCol_ButtonHovered]        = MakeUiColor(0.24f, 0.34f, 0.48f, 1.00f, bLinear);
-    Colors[ImGuiCol_ButtonActive]         = MakeUiColor(0.28f, 0.48f, 0.68f, 1.00f, bLinear);
-    Colors[ImGuiCol_Header]               = MakeUiColor(0.15f, 0.21f, 0.30f, 0.88f, bLinear);
-    Colors[ImGuiCol_HeaderHovered]        = MakeUiColor(0.22f, 0.31f, 0.44f, 0.95f, bLinear);
-    Colors[ImGuiCol_HeaderActive]         = MakeUiColor(0.26f, 0.39f, 0.56f, 1.00f, bLinear);
-    Colors[ImGuiCol_Separator]            = MakeUiColor(0.22f, 0.28f, 0.38f, 0.60f, bLinear);
-    Colors[ImGuiCol_PlotLines]            = MakeUiColor(0.34f, 0.82f, 0.98f, 1.00f, bLinear);
-    Colors[ImGuiCol_PlotLinesHovered]     = MakeUiColor(0.98f, 0.72f, 0.26f, 1.00f, bLinear);
-    Colors[ImGuiCol_PlotHistogram]        = MakeUiColor(0.26f, 0.68f, 0.92f, 0.95f, bLinear);
+    Colors[ImGuiCol_Text]                 = MakeUiColor(0.93f, 0.95f, 0.98f, 1.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_TextDisabled]         = MakeUiColor(0.52f, 0.57f, 0.65f, 1.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_WindowBg]             = MakeUiColor(0.08f, 0.10f, 0.14f, 0.88f, bLinear, bHdr10);
+    Colors[ImGuiCol_ChildBg]              = MakeUiColor(0.06f, 0.08f, 0.11f, 0.65f, bLinear, bHdr10);
+    Colors[ImGuiCol_PopupBg]              = MakeUiColor(0.09f, 0.11f, 0.16f, 0.96f, bLinear, bHdr10);
+    Colors[ImGuiCol_Border]               = MakeUiColor(0.24f, 0.30f, 0.40f, 0.55f, bLinear, bHdr10);
+    Colors[ImGuiCol_BorderShadow]         = MakeUiColor(0.00f, 0.00f, 0.00f, 0.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_FrameBg]              = MakeUiColor(0.14f, 0.17f, 0.23f, 0.90f, bLinear, bHdr10);
+    Colors[ImGuiCol_FrameBgHovered]       = MakeUiColor(0.20f, 0.25f, 0.34f, 0.95f, bLinear, bHdr10);
+    Colors[ImGuiCol_FrameBgActive]        = MakeUiColor(0.25f, 0.33f, 0.45f, 1.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_TitleBg]              = MakeUiColor(0.06f, 0.08f, 0.12f, 0.94f, bLinear, bHdr10);
+    Colors[ImGuiCol_TitleBgActive]        = MakeUiColor(0.10f, 0.14f, 0.21f, 0.96f, bLinear, bHdr10);
+    Colors[ImGuiCol_TitleBgCollapsed]     = MakeUiColor(0.06f, 0.08f, 0.12f, 0.78f, bLinear, bHdr10);
+    Colors[ImGuiCol_ScrollbarBg]          = MakeUiColor(0.05f, 0.07f, 0.10f, 0.50f, bLinear, bHdr10);
+    Colors[ImGuiCol_ScrollbarGrab]        = MakeUiColor(0.26f, 0.32f, 0.42f, 0.85f, bLinear, bHdr10);
+    Colors[ImGuiCol_ScrollbarGrabHovered] = MakeUiColor(0.34f, 0.42f, 0.56f, 0.95f, bLinear, bHdr10);
+    Colors[ImGuiCol_ScrollbarGrabActive]  = MakeUiColor(0.42f, 0.54f, 0.72f, 1.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_CheckMark]            = MakeUiColor(0.32f, 0.78f, 0.98f, 1.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_SliderGrab]           = MakeUiColor(0.28f, 0.68f, 0.92f, 0.95f, bLinear, bHdr10);
+    Colors[ImGuiCol_SliderGrabActive]     = MakeUiColor(0.42f, 0.80f, 1.00f, 1.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_Button]               = MakeUiColor(0.16f, 0.21f, 0.29f, 0.95f, bLinear, bHdr10);
+    Colors[ImGuiCol_ButtonHovered]        = MakeUiColor(0.24f, 0.34f, 0.48f, 1.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_ButtonActive]         = MakeUiColor(0.28f, 0.48f, 0.68f, 1.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_Header]               = MakeUiColor(0.15f, 0.21f, 0.30f, 0.88f, bLinear, bHdr10);
+    Colors[ImGuiCol_HeaderHovered]        = MakeUiColor(0.22f, 0.31f, 0.44f, 0.95f, bLinear, bHdr10);
+    Colors[ImGuiCol_HeaderActive]         = MakeUiColor(0.26f, 0.39f, 0.56f, 1.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_Separator]            = MakeUiColor(0.22f, 0.28f, 0.38f, 0.60f, bLinear, bHdr10);
+    Colors[ImGuiCol_PlotLines]            = MakeUiColor(0.34f, 0.82f, 0.98f, 1.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_PlotLinesHovered]     = MakeUiColor(0.98f, 0.72f, 0.26f, 1.00f, bLinear, bHdr10);
+    Colors[ImGuiCol_PlotHistogram]        = MakeUiColor(0.26f, 0.68f, 0.92f, 0.95f, bLinear, bHdr10);
 }
 
 void FDebugHud::RecordFrameTimeSample(float InFrameTimeMs)
@@ -336,10 +362,11 @@ void FDebugHud::BeginFrame(FHudState& InOutState)
 void FDebugHud::BuildHudWindow(FHudState& InOutState)
 {
     const bool bLinear = bSwapchainIsSrgb;
-    const ImVec4 AccentCyan   = MakeUiColor(0.36f, 0.84f, 0.98f, 1.00f, bLinear);
-    const ImVec4 AccentGreen  = MakeUiColor(0.30f, 0.86f, 0.56f, 1.00f, bLinear);
-    const ImVec4 AccentAmber  = MakeUiColor(0.96f, 0.74f, 0.28f, 1.00f, bLinear);
-    const ImVec4 AccentMuted  = MakeUiColor(0.62f, 0.68f, 0.78f, 1.00f, bLinear);
+    const bool bHdr10 = bSwapchainIsHdr10;
+    const ImVec4 AccentCyan   = MakeUiColor(0.36f, 0.84f, 0.98f, 1.00f, bLinear, bHdr10);
+    const ImVec4 AccentGreen  = MakeUiColor(0.30f, 0.86f, 0.56f, 1.00f, bLinear, bHdr10);
+    const ImVec4 AccentAmber  = MakeUiColor(0.96f, 0.74f, 0.28f, 1.00f, bLinear, bHdr10);
+    const ImVec4 AccentMuted  = MakeUiColor(0.62f, 0.68f, 0.78f, 1.00f, bLinear, bHdr10);
 
     const float DisplayHeight = std::max(ImGui::GetIO().DisplaySize.y, 240.0f);
     const float MaxPanelHeight = std::max(DisplayHeight - 24.0f, 180.0f);
@@ -430,7 +457,7 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             float G;
             float B;
         };
-        static constexpr std::array<FPassVisualSpec, 10> PassSpecs =
+        static constexpr std::array<FPassVisualSpec, 12> PassSpecs =
         {{
             { "FrameTotal",     0.32f, 0.78f, 0.96f },
             { "ShadowCSM",      0.95f, 0.66f, 0.22f },
@@ -441,6 +468,8 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             { "Phase2Draw",     0.42f, 0.86f, 0.44f },
             { "PostFrameHiZ",   0.22f, 0.58f, 0.78f },
             { "VisBufferShade", 0.94f, 0.46f, 0.52f },
+            { "SkyAtmosphere",  0.34f, 0.64f, 0.98f },
+            { "PostProcess",    0.98f, 0.54f, 0.30f },
             { "UiOverlay",      0.66f, 0.74f, 0.86f }
         }};
 
@@ -472,7 +501,7 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
                     ImGui::TableSetColumnIndex(1);
                     ImGui::PushStyleColor(
                         ImGuiCol_PlotHistogram,
-                        MakeUiColor(Spec.R, Spec.G, Spec.B, 0.88f, bLinear));
+                        MakeUiColor(Spec.R, Spec.G, Spec.B, 0.88f, bLinear, bHdr10));
                     ImGui::ProgressBar(Fraction, ImVec2(-1.0f, 13.0f), BarText);
                     ImGui::PopStyleColor();
                 }
@@ -483,7 +512,95 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
     }
 
     // =========================================================================
-    // 3. Culling & Geometry Telemetry (Instances / CSM Shadows / Meshlets)
+    // 3. HDR & Sky Atmosphere (Stage 13: Swapchain HDR10 / Hillaire LUT / ToneMap / Bloom)
+    // =========================================================================
+    if (ImGui::CollapsingHeader("HDR & Sky Atmosphere", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        // Swapchain 状态行 + VK_EXT_hdr_metadata 徽标
+        ImGui::TextColored(AccentMuted, "Output:");
+        ImGui::SameLine();
+        ImGui::TextColored(
+            InOutState.bHdr10Active ? AccentAmber : AccentCyan,
+            "%s | %s",
+            InOutState.SwapchainFormatName.empty() ? "Unknown" : InOutState.SwapchainFormatName.c_str(),
+            InOutState.SwapchainColorSpaceName.empty() ? "SRGB" : InOutState.SwapchainColorSpaceName.c_str());
+
+        ImGui::TextColored(AccentMuted, "HDR Metadata:");
+        ImGui::SameLine();
+        ImGui::TextColored(
+            InOutState.bHdrMetadataActive ? AccentGreen : AccentMuted,
+            "%s",
+            InOutState.bHdrMetadataActive ? "VK_EXT_hdr_metadata [Active]" : "Off / SDR");
+
+        // 太阳仰角与方位角
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Sun Elev:");
+        ImGui::SameLine(86.0f);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##SunElevSlider", &InOutState.SunElevationDeg, 1.0f, 88.0f, "%.1f deg");
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Sun Azim:");
+        ImGui::SameLine(86.0f);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##SunAzimSlider", &InOutState.SunAzimuthDeg, 0.0f, 360.0f, "%.1f deg");
+
+        // 时间预设按钮: Sunrise / Noon / Sunset
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Time Preset:");
+        ImGui::SameLine(86.0f);
+        if (ImGui::SmallButton("Sunrise"))
+        {
+            InOutState.SunElevationDeg = 6.0f;
+            InOutState.SunAzimuthDeg = 65.0f;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Noon"))
+        {
+            InOutState.SunElevationDeg = 62.0f;
+            InOutState.SunAzimuthDeg = 38.0f;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Sunset"))
+        {
+            InOutState.SunElevationDeg = 4.5f;
+            InOutState.SunAzimuthDeg = 215.0f;
+        }
+
+        // ToneMapper 选择下拉框
+        static constexpr const char* ToneMapperLabels[] =
+        {
+            "ACES Filmic",
+            "AgX",
+            "Khronos Neutral",
+            "Linear"
+        };
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("ToneMapper:");
+        ImGui::SameLine(86.0f);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::Combo("##ToneMapperCombo", &InOutState.ToneMapper, ToneMapperLabels, 4);
+
+        // 曝光控制 EV
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Exposure:");
+        ImGui::SameLine(86.0f);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("##ExposureSlider", &InOutState.ExposureEv, -4.0f, 4.0f, "%+.2f EV");
+
+        // 大气与 Bloom 开关
+        ImGui::Checkbox("Sky Atmosphere & Aerial", &InOutState.bAtmosphereEnabled);
+        ImGui::Checkbox("HDR Bloom", &InOutState.bBloomEnabled);
+        if (InOutState.bBloomEnabled)
+        {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##BloomIntensitySlider", &InOutState.BloomIntensity, 0.0f, 0.25f, "Int: %.3f");
+        }
+    }
+
+    // =========================================================================
+    // 4. Culling & Geometry Telemetry (Instances / CSM Shadows / Meshlets)
     // =========================================================================
     if (ImGui::CollapsingHeader("Culling & Geometry Telemetry", ImGuiTreeNodeFlags_DefaultOpen))
     {
@@ -560,9 +677,9 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
     }
 
     // =========================================================================
-    // 4. Interactive Runtime Controls
+    // 5. Interactive Runtime Controls (默认折叠以保证 720p 下全 HUD 面板零滚动展示)
     // =========================================================================
-    if (ImGui::CollapsingHeader("Runtime Controls", ImGuiTreeNodeFlags_DefaultOpen))
+    if (ImGui::CollapsingHeader("Runtime Controls"))
     {
         // Pipeline selector
         ImGui::AlignTextToFramePadding();

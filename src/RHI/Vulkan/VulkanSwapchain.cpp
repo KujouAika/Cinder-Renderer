@@ -7,12 +7,14 @@ FVulkanSwapchain::FVulkanSwapchain(
     uint32_t InWidth,
     uint32_t InHeight,
     FVulkanDevice& InDeviceRef,
-    FWindow& InWindowRef)
+    FWindow& InWindowRef,
+    bool bInRequestHdr10)
     : DeviceRef(InDeviceRef)
     , WindowRef(InWindowRef)
     , InstanceRef(InInstanceRef)
     , LogicalDevice(InDeviceRef.GetLogicalDevice())
     , PhysicalDevice(InDeviceRef.GetPhysicalDevice())
+    , bRequestHdr10(bInRequestHdr10)
 {
     Create(InInstanceRef, InWidth, InHeight);
 }
@@ -42,7 +44,10 @@ bool FVulkanSwapchain::Present(uint32_t InImageIndex, void* InWaitSemaphore)
 void FVulkanSwapchain::Create(VkInstance& InInstanceRef, uint32_t InWidth, uint32_t InHeight)
 {
     FSwapchainSupportDetails SupportDetails = QuerySwapChainSupport(PhysicalDevice, DeviceRef.GetSurface());
-    VkSurfaceFormatKHR SurfaceFormat = ChooseSwapSurfaceFormat(SupportDetails.Formats);
+    VkSurfaceFormatKHR SurfaceFormat = ChooseSwapSurfaceFormat(
+        SupportDetails.Formats,
+        bRequestHdr10,
+        DeviceRef.IsSwapchainColorSpaceEnabled());
     VkPresentModeKHR PresentMode = ChooseSwapPresentMode(SupportDetails.PresentModes);
     VkExtent2D SwapchainExtent = ChooseSwapExtent(SupportDetails.Capabilities, WindowRef, static_cast<int>(InWidth), static_cast<int>(InHeight));
 
@@ -122,14 +127,42 @@ void FVulkanSwapchain::Create(VkInstance& InInstanceRef, uint32_t InWidth, uint3
     }
 
     ImageFormat = SurfaceFormat.format;
+    ColorSpace = SurfaceFormat.colorSpace;
     Extent = SwapchainExtent;
+    bHdrMetadataApplied = false;
+
+    // 当 HDR10 ST2084 激活且设备支持 VK_EXT_hdr_metadata 时，下发 Rec.2020 主控显示元数据
+    if (IsHdr10Active() && DeviceRef.HasHdrMetadataExtension() && DeviceRef.GetSetHdrMetadataEXTFn() != nullptr)
+    {
+        VkHdrMetadataEXT HdrMetadata{};
+        ZeroVulkanStruct(HdrMetadata, VK_STRUCTURE_TYPE_HDR_METADATA_EXT);
+        HdrMetadata.displayPrimaryRed = { 0.708f, 0.292f };
+        HdrMetadata.displayPrimaryGreen = { 0.170f, 0.797f };
+        HdrMetadata.displayPrimaryBlue = { 0.131f, 0.046f };
+        HdrMetadata.whitePoint = { 0.3127f, 0.3290f };
+        HdrMetadata.maxLuminance = 1000.0f;
+        HdrMetadata.minLuminance = 0.001f;
+        HdrMetadata.maxContentLightLevel = 1000.0f;
+        HdrMetadata.maxFrameAverageLightLevel = 400.0f;
+
+        DeviceRef.GetSetHdrMetadataEXTFn()(LogicalDevice, 1, &Swapchain, &HdrMetadata);
+        bHdrMetadataApplied = true;
+    }
 
     vkGetSwapchainImagesKHR(LogicalDevice, Swapchain, &ImageCount, nullptr);
     Images.resize(ImageCount);
     vkGetSwapchainImagesKHR(LogicalDevice, Swapchain, &ImageCount, Images.data());
 
+    const char* OutputModeLabel = IsHdr10Active()
+        ? "HDR10 ST2084 (10-bit PQ Rec.2020)"
+        : ((ImageFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? "10-bit SDR (Manual sRGB)" : "8-bit sRGB");
+
     std::cout << "交换链创建成功！" << std::endl;
-    std::cout << "  - 格式: " << ImageFormat << std::endl;
+    std::cout << "  - 格式: " << GetFormatName() << " (" << ImageFormat << ")" << std::endl;
+    std::cout << "  - 色彩空间: " << GetColorSpaceName() << " -> " << OutputModeLabel << std::endl;
+    std::cout << "  - VK_EXT_hdr_metadata: "
+              << (bHdrMetadataApplied ? "已应用 (1000 nits Rec.2020)" : (DeviceRef.HasHdrMetadataExtension() ? "已支持(未激活HDR10)" : "不可用"))
+              << std::endl;
     std::cout << "  - 分辨率: " << Extent.width << "x" << Extent.height << std::endl;
     std::cout << "  - 图像数量: " << Images.size() << std::endl;
 
@@ -251,20 +284,78 @@ FSwapchainSupportDetails FVulkanSwapchain::QuerySwapChainSupport(VkPhysicalDevic
     return Details;
 }
 
-VkSurfaceFormatKHR FVulkanSwapchain::ChooseSwapSurfaceFormat(std::span<const VkSurfaceFormatKHR> InAvailableFormats)
+std::string FVulkanSwapchain::GetFormatName() const
+{
+    switch (ImageFormat)
+    {
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return "A2B10G10R10_UNORM_PACK32";
+    case VK_FORMAT_B8G8R8A8_SRGB:            return "B8G8R8A8_SRGB";
+    case VK_FORMAT_B8G8R8A8_UNORM:           return "B8G8R8A8_UNORM";
+    case VK_FORMAT_R8G8B8A8_SRGB:            return "R8G8B8A8_SRGB";
+    case VK_FORMAT_R8G8B8A8_UNORM:           return "R8G8B8A8_UNORM";
+    case VK_FORMAT_R16G16B16A16_SFLOAT:      return "R16G16B16A16_SFLOAT";
+    default:                                 return "VkFormat(" + std::to_string(static_cast<int>(ImageFormat)) + ")";
+    }
+}
+
+std::string FVulkanSwapchain::GetColorSpaceName() const
+{
+    switch (ColorSpace)
+    {
+    case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:  return "SRGB_NONLINEAR_KHR";
+    case VK_COLOR_SPACE_HDR10_ST2084_EXT:    return "HDR10_ST2084_EXT";
+    case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT: return "EXTENDED_SRGB_LINEAR_EXT";
+    default:                                 return "VkColorSpace(" + std::to_string(static_cast<int>(ColorSpace)) + ")";
+    }
+}
+
+VkSurfaceFormatKHR FVulkanSwapchain::ChooseSwapSurfaceFormat(
+    std::span<const VkSurfaceFormatKHR> InAvailableFormats,
+    bool bInRequestHdr10,
+    bool bInSwapchainColorSpaceEnabled)
 {
     if (InAvailableFormats.empty())
     {
         throw std::runtime_error("错误：未找到任何支持的表面格式 (Surface Format)！");
     }
 
-    // 优先寻找：B8G8R8A8_SRGB + SRGB_NONLINEAR
+    if (bInRequestHdr10)
+    {
+        // 1. 优先寻找 10-bit HDR10 ST2084（仅在启用 VK_EXT_swapchain_colorspace 实例扩展时有效）
+        if (bInSwapchainColorSpaceEnabled)
+        {
+            for (const auto& AvailableFormat : InAvailableFormats)
+            {
+                if (AvailableFormat.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                    AvailableFormat.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT)
+                {
+                    std::cout << "交换链格式: VK_FORMAT_A2B10G10R10_UNORM_PACK32 + HDR10_ST2084_EXT (HDR10 激活)" << std::endl;
+                    return AvailableFormat;
+                }
+            }
+        }
+
+        // 2. 次选 10-bit SDR 输出（A2B10G10R10_UNORM_PACK32 + SRGB_NONLINEAR）
+        for (const auto& AvailableFormat : InAvailableFormats)
+        {
+            if (AvailableFormat.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                AvailableFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+            {
+                std::cout << "交换链格式: VK_FORMAT_A2B10G10R10_UNORM_PACK32 + SRGB_NONLINEAR (10-bit SDR 回退)" << std::endl;
+                return AvailableFormat;
+            }
+        }
+
+        std::cout << "提示：当前显示器/Surface 未暴露 10-bit 格式，回退至 8-bit sRGB 交换链" << std::endl;
+    }
+
+    // 默认优先寻找：B8G8R8A8_SRGB + SRGB_NONLINEAR
     for (const auto& AvailableFormat : InAvailableFormats)
     {
         if (AvailableFormat.format == VK_FORMAT_B8G8R8A8_SRGB &&
             AvailableFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
         {
-            std::cout << "交换链格式: VK_FORMAT_B8G8R8A8_SRGB (最佳)" << std::endl;
+            std::cout << "交换链格式: VK_FORMAT_B8G8R8A8_SRGB (8-bit sRGB)" << std::endl;
             return AvailableFormat;
         }
     }

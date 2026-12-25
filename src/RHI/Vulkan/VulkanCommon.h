@@ -32,16 +32,17 @@ namespace VulkanUtils
     {
         switch (InFormat)
         {
-        case ERHIFormat::Undefined:           return VK_FORMAT_UNDEFINED;
-        case ERHIFormat::R8G8B8A8_UNORM:      return VK_FORMAT_R8G8B8A8_UNORM;
-        case ERHIFormat::R8G8B8A8_SRGB:       return VK_FORMAT_R8G8B8A8_SRGB;
-        case ERHIFormat::B8G8R8A8_UNORM:      return VK_FORMAT_B8G8R8A8_UNORM;
-        case ERHIFormat::B8G8R8A8_SRGB:       return VK_FORMAT_B8G8R8A8_SRGB;
-        case ERHIFormat::R16G16B16A16_SFLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
-        case ERHIFormat::R32_SFLOAT:          return VK_FORMAT_R32_SFLOAT;
-        case ERHIFormat::R32G32_UINT:         return VK_FORMAT_R32G32_UINT;
-        case ERHIFormat::D32_SFLOAT:          return VK_FORMAT_D32_SFLOAT;
-        default:                              return VK_FORMAT_UNDEFINED;
+        case ERHIFormat::Undefined:                return VK_FORMAT_UNDEFINED;
+        case ERHIFormat::R8G8B8A8_UNORM:           return VK_FORMAT_R8G8B8A8_UNORM;
+        case ERHIFormat::R8G8B8A8_SRGB:            return VK_FORMAT_R8G8B8A8_SRGB;
+        case ERHIFormat::B8G8R8A8_UNORM:           return VK_FORMAT_B8G8R8A8_UNORM;
+        case ERHIFormat::B8G8R8A8_SRGB:            return VK_FORMAT_B8G8R8A8_SRGB;
+        case ERHIFormat::A2B10G10R10_UNORM_PACK32: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        case ERHIFormat::R16G16B16A16_SFLOAT:      return VK_FORMAT_R16G16B16A16_SFLOAT;
+        case ERHIFormat::R32_SFLOAT:               return VK_FORMAT_R32_SFLOAT;
+        case ERHIFormat::R32G32_UINT:              return VK_FORMAT_R32G32_UINT;
+        case ERHIFormat::D32_SFLOAT:               return VK_FORMAT_D32_SFLOAT;
+        default:                                   return VK_FORMAT_UNDEFINED;
         }
     }
 
@@ -49,15 +50,16 @@ namespace VulkanUtils
     {
         switch (InFormat)
         {
-        case VK_FORMAT_R8G8B8A8_UNORM:      return ERHIFormat::R8G8B8A8_UNORM;
-        case VK_FORMAT_R8G8B8A8_SRGB:       return ERHIFormat::R8G8B8A8_SRGB;
-        case VK_FORMAT_B8G8R8A8_UNORM:      return ERHIFormat::B8G8R8A8_UNORM;
-        case VK_FORMAT_B8G8R8A8_SRGB:       return ERHIFormat::B8G8R8A8_SRGB;
-        case VK_FORMAT_R16G16B16A16_SFLOAT: return ERHIFormat::R16G16B16A16_SFLOAT;
-        case VK_FORMAT_R32_SFLOAT:          return ERHIFormat::R32_SFLOAT;
-        case VK_FORMAT_R32G32_UINT:         return ERHIFormat::R32G32_UINT;
-        case VK_FORMAT_D32_SFLOAT:          return ERHIFormat::D32_SFLOAT;
-        default:                            return ERHIFormat::Undefined;
+        case VK_FORMAT_R8G8B8A8_UNORM:           return ERHIFormat::R8G8B8A8_UNORM;
+        case VK_FORMAT_R8G8B8A8_SRGB:            return ERHIFormat::R8G8B8A8_SRGB;
+        case VK_FORMAT_B8G8R8A8_UNORM:           return ERHIFormat::B8G8R8A8_UNORM;
+        case VK_FORMAT_B8G8R8A8_SRGB:            return ERHIFormat::B8G8R8A8_SRGB;
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return ERHIFormat::A2B10G10R10_UNORM_PACK32;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:      return ERHIFormat::R16G16B16A16_SFLOAT;
+        case VK_FORMAT_R32_SFLOAT:               return ERHIFormat::R32_SFLOAT;
+        case VK_FORMAT_R32G32_UINT:              return ERHIFormat::R32G32_UINT;
+        case VK_FORMAT_D32_SFLOAT:               return ERHIFormat::D32_SFLOAT;
+        default:                                 return ERHIFormat::Undefined;
         }
     }
 
