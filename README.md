@@ -78,6 +78,12 @@ flowchart LR
 - [x] **Material System**: Texture-ID based Bindless PBR material system (`Albedo` / `Normal` / `ORM` + GPU Mipmaps).
 - [x] **Descriptor Buffers**: Explicit GPU descriptor memory management via `VK_EXT_descriptor_buffer` with automatic fallback.
 
+### Phase IV: Shader Infrastructure (Slang & GPL)
+- [ ] **Graphics Pipeline Library (GPL)**: Integrate `VK_EXT_graphics_pipeline_library` for fast modular PSO linking.
+- [ ] **Slang Integration**: Integrate `slangc` (`2025.17+` in Vulkan SDK) alongside/replacing HLSL build chain.
+- [ ] **Modern Shader Interface**: Wrap BDA and Bindless resources into Slang `Parameter Blocks`.
+- [ ] **Shader Modularization**: Refactor core geometry & material logic using Slang Interfaces (`IGeometry`, `IMaterial`).
+
 ### Phase V: GPU-Driven Rendering
 - [x] **Indirect Drawing**: Wave-scalarized mesh-batched `vkCmdDrawIndexedIndirectCount`.
 - [x] **Compute Culling**: GPU frustum culling and stream compaction (`TwoPhaseCull.hlsl`).
@@ -85,15 +91,23 @@ flowchart LR
 - [x] **High-Density Scene Management**: Scalable 10k–100k+ instance rendering with dynamic resize support.
 - [x] **Profiling & Diagnostics**: `vkCmdWriteTimestamp2` GPU Profiler, `VK_EXT_debug_utils` naming, and Synchronization Validation cleanliness.
 
-### Phase X: Next-Gen Extensions
+### Phase X: Next-Gen Rendering (Nanite / Lumen / RTX 40)
 - [x] **Mesh Shaders**: Hardware `VK_EXT_mesh_shader` Task+Mesh pipeline with 64v/124t meshlets and backface normal-cone culling.
 - [x] **Visibility Buffer**: 64-Bit `R32G32_UINT` VisBuffer & fullscreen analytical barycentric `SampleGrad` material reconstruction.
 - [x] **Cascaded Shadow Maps (CSM)**: GPU-driven 3-cascade `2048²` CSM with sub-texel culling, cascade LOD bias, and 9-tap rotated Vogel-Disk PCF.
 - [x] **GPU Multi-LOD**: 4-level screen-space error-metric LOD selection across Indirect, Mesh Shader, and Shadow passes.
-- [x] **Profiling UI & RenderDoc**: Vendored Dear ImGui (`v1.91.9b`) Dynamic Rendering HUD and RenderDoc In-App API (`F12`).
-- [ ] **Render Graph & Async Compute**: Automatic barrier deduction and compute/graphics queue overlap.
-- [ ] **Hardware Ray Tracing**: `VK_KHR_ray_query` hybrid shadows / RTAO.
-- [ ] **Asset & Geometry Streaming**: glTF loader and Meshlet DAG streaming.
+- [x] **Profiling & Runtime Config**: Vendored Dear ImGui (`v1.91.9b`) Dynamic Rendering HUD with live feature toggling and RenderDoc In-App API (`F12`).
+- [ ] **HDR & Sky Atmosphere**: 16-bit HDR pipeline, 10-bit (`A2B10G10R10`) output, ACES/AgX tone mapping, and LUT-based physically based **Sky Atmosphere** (Hillaire 2020).
+- [ ] **Software Rasterizer**: Compute Shader 64-bit atomic rasterizer (`shaderBufferInt64Atomics`) for sub-pixel/micro triangles.
+- [ ] **Hybrid Pipeline**: Dynamic per-meshlet switching between Hardware Mesh Shaders and Compute Software Rasterization (Nanite-style).
+- [ ] **Asset Pipeline**: Custom binary `.cmesh` asset format (vertices, multi-LODs, meshlets, bounding cones, and local SDFs).
+- [ ] **SDF**: Per-mesh Signed Distance Field baking & Global 3-Clipmap SDF composition.
+- [ ] **SWRT**: Software Ray Tracing via SDF Sphere Tracing.
+- [ ] **Hybrid Shadows**: Seamless blending of near-field CSM + far/contact SDF ray-traced soft shadows.
+- [ ] **Radiance Cache**: World-space 3D irradiance probe hierarchy (Lumen-style indirect GI).
+- [ ] **Denoising**: Spatio-temporal filter chain (temporal reprojection + variance-guided À-Trous spatial filter).
+- [ ] **RTX 40 Hardware RT**: `VK_KHR_ray_query`, Shader Execution Reordering (`VK_NV_ray_tracing_invocation_reorder` SER), and Opacity Micromaps (`VK_EXT_opacity_micromap` OMM).
+- [ ] **Streaming & Optimization**: Render Graph automatic barriers, Async Compute overlap, Meshlet DAG streaming, and TaskGraph / LRU memory management.
 - [ ] **DLSS 4**: Streamline SDK integration (SR + FG).
 
 ---
