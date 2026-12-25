@@ -178,6 +178,7 @@ compile_shader("shaders/RadianceCache.hlsl"          "cs_6_6" "CSUpdateRadianceC
 compile_shader("shaders/Denoiser.hlsl"               "cs_6_6" "CSTemporalAccumulate"    "DenoiserTemporal.comp.spv"    -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 compile_shader("shaders/Denoiser.hlsl"               "cs_6_6" "CSATrousFilter"          "DenoiserATrous.comp.spv"      -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
 compile_shader("shaders/Denoiser.hlsl"               "cs_6_6" "CSDenoiserComposite"     "DenoiserComposite.comp.spv"   -fspv-extension=SPV_EXT_descriptor_indexing -fspv-extension=SPV_KHR_physical_storage_buffer)
+compile_shader("shaders/HardwareRayQuery.hlsl"       "cs_6_6" "CSRayQueryShadowAo"      "RayQueryShadowAo.comp.spv"    -fspv-extension=SPV_KHR_ray_query -fspv-extension=SPV_KHR_physical_storage_buffer)
 
 # Stage 18: Slang 模块化接口与 ParameterBlock 着色器编译任务 (slangc + spirv-val vulkan1.3)
 compile_slang_shader("shaders/slang/PostProcessToneMap.slang"   "vertex"   "VSMain" "PostProcessToneMap.slang.vert.spv")
@@ -215,18 +216,24 @@ if(NOT MSVC)
 endif()
 
 # ==============================================================================
-# 8. RHI 抽象层
+# 8. RHI 抽象层与轻量 RenderGraph
 # ==============================================================================
-add_library(CinderRHI INTERFACE
+add_library(CinderRHI STATIC
     src/RHI/DynamicRHI.h
     src/RHI/GpuPtr.h
+    src/RHI/RenderGraph.cpp
+    src/RHI/RenderGraph.h
     src/RHI/RHIDefinitions.h
     src/RHI/RHICommandList.h
     src/RHI/RHIDevice.h
     src/RHI/RHIResources.h
     src/RHI/RHISwapchain.h
 )
-target_link_libraries(CinderRHI INTERFACE CinderCore)
+target_link_libraries(CinderRHI PUBLIC CinderCore)
+target_include_directories(CinderRHI PUBLIC src)
+if(NOT MSVC)
+    target_compile_options(CinderRHI PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
 
 # ==============================================================================
 # 9. Vulkan RHI 实现
@@ -293,6 +300,8 @@ add_library(CinderScene STATIC
     src/Scene/PostProcess.h
     src/Scene/RadianceCache.cpp
     src/Scene/RadianceCache.h
+    src/Scene/RayTracingScene.cpp
+    src/Scene/RayTracingScene.h
     src/Scene/SceneBuilder.cpp
     src/Scene/SceneBuilder.h
     src/Scene/SkyAtmosphere.cpp
@@ -302,8 +311,9 @@ add_library(CinderScene STATIC
     src/Scene/TextureGenerator.cpp
     src/Scene/TextureGenerator.h
 )
-target_link_libraries(CinderScene PUBLIC CinderRHI)
+target_link_libraries(CinderScene PUBLIC CinderRHI PRIVATE CinderVulkanRHI Vulkan::Vulkan)
 target_include_directories(CinderScene PUBLIC src)
+target_include_directories(CinderScene SYSTEM PRIVATE src/ThirdParty/VMA)
 if(NOT MSVC)
     target_compile_options(CinderScene PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()

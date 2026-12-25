@@ -3,7 +3,7 @@
 > 本文档用于跨对话继承项目知识，减少重复探索的 token 消耗。
 > 每次架构变更后请同步更新对应章节。
 >
-> **最后更新**: 2026-12-25 (Stage 12 / Phase X-E 完成: GPU-Driven 屏幕空间误差度量 4-Level Multi-LOD + CSM 亚纹素剔除与阴影 LOD 偏移)
+> **最后更新**: 2026-12-25 (Stages 1–19 全部完成: Phase I / II / III / IV / V + Phase X 核心与前沿光追特性均已落地并通过 RTX 4070 Ti SUPER `--validation-sync` 全量验证)
 
 ---
 
@@ -255,9 +255,12 @@ cmake --build build-clang-release -j
 | Phase I | ✅ 完成 | Vulkan 上下文、Swapchain、Hello Triangle、基础 RHI |
 | Phase II | ✅ 完成 | Dynamic Rendering、Sync2、Timeline Semaphore、Imageless 查询 |
 | Phase III | ✅ 完成 | BDA (`TGpuPtr<T>`)、Bindless 纹理、Texture-ID PBR 材质、`VK_EXT_descriptor_buffer` |
+| Phase IV (Stage 18) | ✅ 完成 | Slang `2025.17.2` 工具链 (`IGeometry`/`IMaterial`/`IToneMapper`/`ParameterBlock`)、`VK_EXT_graphics_pipeline_library` (`0.005 ms` 增量链接) |
 | Phase V | ✅ 完成 | GPU-Driven Mesh-Batched 合批 (≤5 DrawCalls)、Two-Phase 融合 LDS Hi-Z、DispatchIndirect Post-HiZ 跳过、100k 实例实机基准、GPU Profiler、RenderDoc API |
-| Phase X-A~E | ✅ 完成 | 硬件 Mesh Shaders (`VK_EXT_mesh_shader`)、64-Bit VisBuffer + 解析 `SampleGrad`、GPU-Driven 3-Cascade CSM 软阴影、内置 Dear ImGui (`v1.91.9b`) HUD、GPU-Driven 4-Level Error-Metric Multi-LOD + CSM 亚纹素剔除与阴影 LOD 偏移 |
-| Phase X 后续 | 🔜 计划 | SDF 混合阴影、DAG 流式加载、TaskGraph 调度、DLSS 4 |
+| Phase X-A~E (Stages 8–12) | ✅ 完成 | 硬件 Mesh Shaders、64-Bit VisBuffer + 解析 `SampleGrad`、3-Cascade CSM 软阴影、Dear ImGui HUD、GPU 4-Level Multi-LOD |
+| Phase X Stages 13–17 | ✅ 完成 | 16-bit HDR + 10-bit HDR10 (`VK_EXT_hdr_metadata`) + ACES/AgX/Neutral + Bloom + Hillaire 2020 大气散射、64-Bit 原子 SW 光栅化与 Hybrid 管线 (`.cmesh` + Global 3-Clipmap SDF + AlbedoVol)、SWRT 软阴影 + Hybrid CSM/SDF + 3D Radiance Cache L1 SH GI、SVGF 时空降噪 (`2042×` 方差降低) |
+| Phase X Stage 19 | ✅ 完成 | RTX 40 `VK_KHR_ray_query` (零复制 BLAS/TLAS + SER + OMM)、轻量 `FRenderGraph` (自动 Sync2 屏障推导与消除)、Async Compute Queue Family 2 Timeline 重叠 (`+10.9% FPS`) |
+| 外部扩展远景 | 🔜 计划 | Meshlet DAG 流式加载 / LRU 内存管理、Streamline SDK DLSS 4 (SR + FG) |
 
 ---
 

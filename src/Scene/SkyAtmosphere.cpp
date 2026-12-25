@@ -34,6 +34,7 @@ void FSkyAtmosphere::Init(FRHIDevice& InDevice)
         Desc.Format = ERHIFormat::R16G16B16A16_SFLOAT;
         Desc.Usage = ERHITextureUsage::ShaderResource | ERHITextureUsage::Storage;
         Desc.bTransient = false;
+        Desc.bConcurrentQueueAccess = true;
 
         auto Tex = InDevice.CreateTexture(Desc);
         InDevice.SetResourceName(Tex.get(), InName);
@@ -101,7 +102,9 @@ void FSkyAtmosphere::Init(FRHIDevice& InDevice)
             InDevice,
             1,
             ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
-            ERHIMemoryUsage::CPUToGPU);
+            ERHIMemoryUsage::CPUToGPU,
+            nullptr,
+            true);
         const std::string BufName = "SkyAtmosphereDataBuffer_" + std::to_string(FrameIdx);
         InDevice.SetResourceName(SkyDataBuffers[FrameIdx].GetBuffer(), BufName.c_str());
     }
@@ -392,7 +395,8 @@ void FSkyAtmosphere::RecordCompositePass(
     FRHITexture* InHdrColorTexture,
     ERHIResourceState& InOutHdrColorState,
     uint32_t InScreenWidth,
-    uint32_t InScreenHeight)
+    uint32_t InScreenHeight,
+    bool bInManagedByRenderGraph)
 {
     check(bIsInitialized);
     check(InCmdList != nullptr);
@@ -404,17 +408,20 @@ void FSkyAtmosphere::RecordCompositePass(
     InCmdList->BeginGpuTimestamp("SkyAtmosphere");
     InCmdList->BeginDebugLabel("HillaireSkyAerialCompositePass");
 
-    // 1. 精确 Sync2 屏障准备全屏合成：Depth -> ComputeShaderResource, HdrColor -> UnorderedAccess
-    std::vector<FRHITextureBarrier> CompositeBarriers;
-    CompositeBarriers.reserve(2);
-    if (InOutDepthState != ERHIResourceState::ComputeShaderResource)
+    // 1. 精确 Sync2 屏障准备全屏合成：若已由 FRenderGraph 托管则跳过冗余屏障
+    if (!bInManagedByRenderGraph)
     {
-        CompositeBarriers.push_back({ InDepthTexture, InOutDepthState, ERHIResourceState::ComputeShaderResource });
-        InOutDepthState = ERHIResourceState::ComputeShaderResource;
+        std::vector<FRHITextureBarrier> CompositeBarriers;
+        CompositeBarriers.reserve(2);
+        if (InOutDepthState != ERHIResourceState::ComputeShaderResource)
+        {
+            CompositeBarriers.push_back({ InDepthTexture, InOutDepthState, ERHIResourceState::ComputeShaderResource });
+            InOutDepthState = ERHIResourceState::ComputeShaderResource;
+        }
+        CompositeBarriers.push_back({ InHdrColorTexture, InOutHdrColorState, ERHIResourceState::UnorderedAccess });
+        InCmdList->ResourceBarrier(CompositeBarriers);
+        InOutHdrColorState = ERHIResourceState::UnorderedAccess;
     }
-    CompositeBarriers.push_back({ InHdrColorTexture, InOutHdrColorState, ERHIResourceState::UnorderedAccess });
-    InCmdList->ResourceBarrier(CompositeBarriers);
-    InOutHdrColorState = ERHIResourceState::UnorderedAccess;
 
     // 2. 全屏 Compute 合成天空穹顶、物理太阳圆盘与几何体空气透视至 HdrColorTexture
     InCmdList->BindPipeline(CompositePipeline.get());

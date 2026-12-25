@@ -36,7 +36,8 @@ void FGlobalSdfClipmap::Init(
         LocalSdfVoxels.size(),
         ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress | ERHIBufferUsage::TransferDst,
         ERHIMemoryUsage::GPUOnly,
-        LocalSdfVoxels.data());
+        LocalSdfVoxels.data(),
+        true);
     InDevice.SetResourceName(LocalSdfBuffer.GetBuffer(), "LocalSdfBuffer32");
 
     std::vector<FGpuSdfMeshMeta> GpuMetas;
@@ -59,7 +60,8 @@ void FGlobalSdfClipmap::Init(
         GpuMetas.size(),
         ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress | ERHIBufferUsage::TransferDst,
         ERHIMemoryUsage::GPUOnly,
-        GpuMetas.data());
+        GpuMetas.data(),
+        true);
     InDevice.SetResourceName(SdfMeshMetaBuffer.GetBuffer(), "SdfMeshMetaBuffer");
 
     // 2. 分配 3 级嵌套 Global SDF Clipmap (每级 128 x 64 x 128 x 4B = 4 MB，总计 12 MB) 并注册至 Bindless Set 3
@@ -69,7 +71,9 @@ void FGlobalSdfClipmap::Init(
             InDevice,
             CLIPMAP_VOXEL_COUNT,
             ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
-            ERHIMemoryUsage::GPUOnly);
+            ERHIMemoryUsage::GPUOnly,
+            nullptr,
+            true);
         const std::string Name = "GlobalSdfClipmap_" + std::to_string(c);
         InDevice.SetResourceName(ClipmapBuffers[c].GetBuffer(), Name.c_str());
 
@@ -84,7 +88,9 @@ void FGlobalSdfClipmap::Init(
         InDevice,
         ALBEDO_VOXEL_COUNT,
         ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
-        ERHIMemoryUsage::GPUOnly);
+        ERHIMemoryUsage::GPUOnly,
+        nullptr,
+        true);
     InDevice.SetResourceName(AlbedoVolumeBuffer.GetBuffer(), "GlobalAlbedoVolume64x32x64");
     AlbedoVolumeBindlessId = InDevice.RegisterBindlessStorageBuffer(AlbedoVolumeBuffer.GetBuffer());
     AlbedoVolumeState = ERHIResourceState::Undefined;
@@ -114,7 +120,9 @@ void FGlobalSdfClipmap::Init(
             InDevice,
             1,
             ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
-            ERHIMemoryUsage::CPUToGPU);
+            ERHIMemoryUsage::CPUToGPU,
+            nullptr,
+            true);
         const std::string Name = "GlobalSdfDataBuffer_" + std::to_string(i);
         InDevice.SetResourceName(GlobalSdfDataBuffers[i].GetBuffer(), Name.c_str());
     }

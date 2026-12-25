@@ -16,13 +16,14 @@ struct FGpuGlobalSdfData;
 struct FGpuSkyAtmosphereData;
 
 // =============================================================================
-// EShadowMode: Stage 16 SWRT 阴影与混合阴影模式
+// EShadowMode: Stage 16/19 阴影模式 (CSM / SDF / Hybrid / RTX 40 RayQuery)
 // =============================================================================
 enum class EShadowMode : uint8_t
 {
-    Csm = 0,    // 3-Cascade 2048^2 CSM PCF 软阴影
-    Sdf = 1,    // Global 3-Clipmap SDF SWRT Sphere Tracing 软阴影
-    Hybrid = 2  // 混合阴影 (< 26m CSM, 26..48m 平滑融合, >= 48m SDF 无缝延展)
+    Csm = 0,      // 3-Cascade 2048^2 CSM PCF 软阴影
+    Sdf = 1,      // Global 3-Clipmap SDF SWRT Sphere Tracing 软阴影
+    Hybrid = 2,   // 混合阴影 (< 26m CSM, 26..48m 平滑融合, >= 48m SDF 无缝延展)
+    RayQuery = 3  // Stage 19 RTX 40 硬件 RayQuery 精确光追阴影 + RTAO
 };
 
 // =============================================================================

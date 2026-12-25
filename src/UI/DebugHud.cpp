@@ -418,6 +418,18 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
         ImGui::TextColored(AccentAmber, "| PSO: Monolithic");
     }
 
+    // Stage 19: RTX 40 硬件光追 (RayQuery / SER / OMM) 状态徽标
+    ImGui::TextColored(AccentMuted, "RTX 40:");
+    ImGui::SameLine();
+    ImGui::TextColored(InOutState.bSupportsRayQuery ? AccentGreen : AccentAmber,
+                       "RayQuery [%s]", InOutState.bSupportsRayQuery ? "Yes" : "No");
+    ImGui::SameLine();
+    ImGui::TextColored(InOutState.bSupportsSer ? AccentGreen : AccentMuted,
+                       "| SER [%s]", InOutState.bSupportsSer ? "Yes" : "No");
+    ImGui::SameLine();
+    ImGui::TextColored(InOutState.bSupportsOmm ? AccentGreen : AccentMuted,
+                       "| OMM [%s]", InOutState.bSupportsOmm ? "Yes" : "No");
+
     ImGui::Separator();
 
     // =========================================================================
@@ -476,7 +488,7 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             float G;
             float B;
         };
-        static constexpr std::array<FPassVisualSpec, 18> PassSpecs =
+        static constexpr std::array<FPassVisualSpec, 19> PassSpecs =
         {{
             { "FrameTotal",     0.32f, 0.78f, 0.96f },
             { "GlobalSdf",      0.24f, 0.92f, 0.84f },
@@ -490,6 +502,7 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             { "Phase2Cull",     0.72f, 0.50f, 0.92f },
             { "Phase2Draw",     0.42f, 0.86f, 0.44f },
             { "PostFrameHiZ",   0.22f, 0.58f, 0.78f },
+            { "RtRayQuery",     0.22f, 0.96f, 0.52f },
             { "VisBufferShade", 0.94f, 0.46f, 0.52f },
             { "Denoiser",       0.20f, 0.88f, 0.68f },
             { "SkyAtmosphere",  0.34f, 0.64f, 0.98f },
@@ -633,13 +646,14 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
         {
             "CSM Only",
             "SDF Only",
-            "Hybrid CSM+SDF"
+            "Hybrid CSM+SDF",
+            "RTX RayQuery (HW)"
         };
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Shadow Mode:");
         ImGui::SameLine(98.0f);
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::Combo("##ShadowModeCombo", &InOutState.ShadowMode, ShadowModeLabels, 3);
+        ImGui::Combo("##ShadowModeCombo", &InOutState.ShadowMode, ShadowModeLabels, InOutState.bSupportsRayQuery ? 4 : 3);
 
         ImGui::Checkbox("Enable 3D Radiance Cache GI", &InOutState.bGiEnabled);
         ImGui::Checkbox("Enable SVGF Denoiser", &InOutState.bDenoiserEnabled);
@@ -840,13 +854,14 @@ void FDebugHud::BuildHudWindow(FHudState& InOutState)
             "Shadow Factor",
             "Denoiser Raw",
             "Denoiser Clean",
-            "Denoiser Split"
+            "Denoiser Split",
+            "RTX HW RTAO"
         };
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Debug Viz:");
         ImGui::SameLine(86.0f);
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 14);
+        ImGui::Combo("##DebugVizCombo", &InOutState.VizMode, VizLabels, 15);
 
         if (InOutState.VizMode == 2)
         {

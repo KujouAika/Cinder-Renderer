@@ -248,7 +248,20 @@ void FVulkanDevice::Init()
         VK_NULL_HANDLE,
         BindlessManager.get(),
         Profiler.get(),
-        bSupportsMeshShader);
+        bSupportsMeshShader,
+        false);
+
+    if (HasDedicatedAsyncCompute())
+    {
+        AsyncComputeCmdList = std::make_unique<FVulkanCommandBuffer>(
+            LogicalDevice,
+            Instance,
+            VK_NULL_HANDLE,
+            BindlessManager.get(),
+            nullptr, // 独立计算队列不写入 Graphics 查询池，避免跨队列 QueryPool 风险
+            false,
+            true);
+    }
 }
 
 void FVulkanDevice::Destroy()
@@ -264,12 +277,19 @@ void FVulkanDevice::Destroy()
         vkDeviceWaitIdle(LogicalDevice);
     }
 
+    AsyncComputeCmdList.reset();
     CurrentFrameCmdList.reset();
 
     if (ImmediateFence != VK_NULL_HANDLE)
     {
         vkDestroyFence(LogicalDevice, ImmediateFence, nullptr);
         ImmediateFence = VK_NULL_HANDLE;
+    }
+
+    if (AsyncComputeTimelineSemaphore != VK_NULL_HANDLE)
+    {
+        vkDestroySemaphore(LogicalDevice, AsyncComputeTimelineSemaphore, nullptr);
+        AsyncComputeTimelineSemaphore = VK_NULL_HANDLE;
     }
 
     if (GraphicsTimelineSemaphore != VK_NULL_HANDLE)
@@ -290,6 +310,13 @@ void FVulkanDevice::Destroy()
     }
     ImageAvailableSemaphores.clear();
 
+    if (AsyncComputeCommandPool != VK_NULL_HANDLE)
+    {
+        vkDestroyCommandPool(LogicalDevice, AsyncComputeCommandPool, nullptr);
+        AsyncComputeCommandPool = VK_NULL_HANDLE;
+    }
+    AsyncComputeCommandBuffers.clear();
+
     if (ImmediateCommandPool != VK_NULL_HANDLE)
     {
         vkDestroyCommandPool(LogicalDevice, ImmediateCommandPool, nullptr);
@@ -302,6 +329,7 @@ void FVulkanDevice::Destroy()
         CommandPool = VK_NULL_HANDLE;
     }
     CommandBuffers.clear();
+    SecondaryGraphicsCommandBuffers.clear();
 
     TrianglePipeline.reset();
     if (GplCache)
@@ -524,6 +552,12 @@ void FVulkanDevice::CreateLogicalDevice()
     bool bHasShaderImageAtomicInt64Ext = false;
     bool bHasPipelineLibraryExt = false;
     bool bHasGplExt = false;
+    bool bHasDeferredHostOpsExt = false;
+    bool bHasAccelStructExt = false;
+    bool bHasRayQueryExt = false;
+    bool bHasRayTracingPipelineExt = false;
+    bool bHasSerExt = false;
+    bool bHasOmmExt = false;
     for (const auto& Ext : AvailableExtensions)
     {
         if (std::strcmp(Ext.extensionName, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME) == 0)
@@ -546,14 +580,52 @@ void FVulkanDevice::CreateLogicalDevice()
             bHasMeshShaderExt = true;
         }
 #endif
-#ifdef VK_EXT_graphics_pipeline_library
+#ifdef VK_KHR_pipeline_library
         if (std::strcmp(Ext.extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) == 0)
         {
             bHasPipelineLibraryExt = true;
         }
+#endif
+#ifdef VK_EXT_graphics_pipeline_library
         if (std::strcmp(Ext.extensionName, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) == 0)
         {
             bHasGplExt = true;
+        }
+#endif
+#ifdef VK_KHR_deferred_host_operations
+        if (std::strcmp(Ext.extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0)
+        {
+            bHasDeferredHostOpsExt = true;
+        }
+#endif
+#ifdef VK_KHR_acceleration_structure
+        if (std::strcmp(Ext.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0)
+        {
+            bHasAccelStructExt = true;
+        }
+#endif
+#ifdef VK_KHR_ray_query
+        if (std::strcmp(Ext.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0)
+        {
+            bHasRayQueryExt = true;
+        }
+#endif
+#ifdef VK_KHR_ray_tracing_pipeline
+        if (std::strcmp(Ext.extensionName, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) == 0)
+        {
+            bHasRayTracingPipelineExt = true;
+        }
+#endif
+#ifdef VK_NV_ray_tracing_invocation_reorder
+        if (std::strcmp(Ext.extensionName, VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME) == 0)
+        {
+            bHasSerExt = true;
+        }
+#endif
+#ifdef VK_EXT_opacity_micromap
+        if (std::strcmp(Ext.extensionName, VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME) == 0)
+        {
+            bHasOmmExt = true;
         }
 #endif
     }
@@ -575,6 +647,26 @@ void FVulkanDevice::CreateLogicalDevice()
 #ifdef VK_EXT_graphics_pipeline_library
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT SupportedGplFeatures{};
     ZeroVulkanStruct(SupportedGplFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
+#endif
+
+#ifdef VK_KHR_acceleration_structure
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR SupportedAccelStructFeatures{};
+    ZeroVulkanStruct(SupportedAccelStructFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR);
+#endif
+
+#ifdef VK_KHR_ray_query
+    VkPhysicalDeviceRayQueryFeaturesKHR SupportedRayQueryFeatures{};
+    ZeroVulkanStruct(SupportedRayQueryFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR);
+#endif
+
+#ifdef VK_NV_ray_tracing_invocation_reorder
+    VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV SupportedSerFeatures{};
+    ZeroVulkanStruct(SupportedSerFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV);
+#endif
+
+#ifdef VK_EXT_opacity_micromap
+    VkPhysicalDeviceOpacityMicromapFeaturesEXT SupportedOmmFeatures{};
+    ZeroVulkanStruct(SupportedOmmFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT);
 #endif
 
     void* SupportedFeatureTail = nullptr;
@@ -604,6 +696,34 @@ void FVulkanDevice::CreateLogicalDevice()
         SupportedFeatureTail = &SupportedGplFeatures;
     }
 #endif
+#ifdef VK_KHR_acceleration_structure
+    if (bHasDeferredHostOpsExt && bHasAccelStructExt)
+    {
+        SupportedAccelStructFeatures.pNext = SupportedFeatureTail;
+        SupportedFeatureTail = &SupportedAccelStructFeatures;
+    }
+#endif
+#ifdef VK_KHR_ray_query
+    if (bHasRayQueryExt)
+    {
+        SupportedRayQueryFeatures.pNext = SupportedFeatureTail;
+        SupportedFeatureTail = &SupportedRayQueryFeatures;
+    }
+#endif
+#ifdef VK_NV_ray_tracing_invocation_reorder
+    if (bHasSerExt)
+    {
+        SupportedSerFeatures.pNext = SupportedFeatureTail;
+        SupportedFeatureTail = &SupportedSerFeatures;
+    }
+#endif
+#ifdef VK_EXT_opacity_micromap
+    if (bHasOmmExt)
+    {
+        SupportedOmmFeatures.pNext = SupportedFeatureTail;
+        SupportedFeatureTail = &SupportedOmmFeatures;
+    }
+#endif
 
     VkPhysicalDeviceVulkan13Features SupportedVulkan13{};
     ZeroVulkanStruct(SupportedVulkan13, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
@@ -623,7 +743,7 @@ void FVulkanDevice::CreateLogicalDevice()
 
     vkGetPhysicalDeviceFeatures2(PhysicalDevice, &SupportedFeatures2);
 
-    // 查询 Descriptor Buffer、Mesh Shader 与 GPL 物理设备属性
+    // 查询 Descriptor Buffer、Mesh Shader、GPL 与 RTX 40 光追物理设备属性
     ZeroVulkanStruct(DescriptorBufferProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT);
 #ifdef VK_EXT_mesh_shader
     ZeroVulkanStruct(MeshShaderProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT);
@@ -632,7 +752,20 @@ void FVulkanDevice::CreateLogicalDevice()
     VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT GplProps{};
     ZeroVulkanStruct(GplProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT);
 #endif
-    if (bHasDescriptorBufferExt || bHasMeshShaderExt || (bHasPipelineLibraryExt && bHasGplExt))
+#ifdef VK_KHR_acceleration_structure
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR AccelStructProps{};
+    ZeroVulkanStruct(AccelStructProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR);
+#endif
+#ifdef VK_NV_ray_tracing_invocation_reorder
+    VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV SerProps{};
+    ZeroVulkanStruct(SerProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV);
+#endif
+#ifdef VK_EXT_opacity_micromap
+    VkPhysicalDeviceOpacityMicromapPropertiesEXT OmmProps{};
+    ZeroVulkanStruct(OmmProps, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT);
+#endif
+    if (bHasDescriptorBufferExt || bHasMeshShaderExt || (bHasPipelineLibraryExt && bHasGplExt) ||
+        bHasAccelStructExt || bHasSerExt || bHasOmmExt)
     {
         void* SupportedPropsTail = nullptr;
         if (bHasDescriptorBufferExt)
@@ -652,6 +785,27 @@ void FVulkanDevice::CreateLogicalDevice()
         {
             GplProps.pNext = SupportedPropsTail;
             SupportedPropsTail = &GplProps;
+        }
+#endif
+#ifdef VK_KHR_acceleration_structure
+        if (bHasAccelStructExt)
+        {
+            AccelStructProps.pNext = SupportedPropsTail;
+            SupportedPropsTail = &AccelStructProps;
+        }
+#endif
+#ifdef VK_NV_ray_tracing_invocation_reorder
+        if (bHasSerExt)
+        {
+            SerProps.pNext = SupportedPropsTail;
+            SupportedPropsTail = &SerProps;
+        }
+#endif
+#ifdef VK_EXT_opacity_micromap
+        if (bHasOmmExt)
+        {
+            OmmProps.pNext = SupportedPropsTail;
+            SupportedPropsTail = &OmmProps;
         }
 #endif
         VkPhysicalDeviceProperties2 SupportedProps2{};
@@ -691,6 +845,45 @@ void FVulkanDevice::CreateLogicalDevice()
     {
         std::cout << "提示：当前 GPU 不支持 VK_EXT_graphics_pipeline_library，自动回退至 Monolithic 单体 PSO 模式" << std::endl;
     }
+
+#if defined(VK_KHR_deferred_host_operations) && defined(VK_KHR_acceleration_structure) && defined(VK_KHR_ray_query)
+    bSupportsRayQuery =
+        bHasDeferredHostOpsExt &&
+        bHasAccelStructExt &&
+        bHasRayQueryExt &&
+        (SupportedAccelStructFeatures.accelerationStructure == VK_TRUE) &&
+        (SupportedRayQueryFeatures.rayQuery == VK_TRUE);
+    if (bSupportsRayQuery)
+    {
+        MinAsScratchOffsetAlignment = std::max(AccelStructProps.minAccelerationStructureScratchOffsetAlignment, 256U);
+    }
+#else
+    bSupportsRayQuery = false;
+#endif
+
+#if defined(VK_NV_ray_tracing_invocation_reorder) && defined(VK_KHR_ray_tracing_pipeline) && defined(VK_KHR_pipeline_library)
+    bSupportsSer =
+        bSupportsRayQuery &&
+        bHasSerExt &&
+        bHasRayTracingPipelineExt &&
+        bHasPipelineLibraryExt &&
+        (SupportedSerFeatures.rayTracingInvocationReorder == VK_TRUE);
+    if (bSupportsSer)
+    {
+        SerReorderingHint = SerProps.rayTracingInvocationReorderReorderingHint;
+    }
+#else
+    bSupportsSer = false;
+#endif
+
+#ifdef VK_EXT_opacity_micromap
+    bSupportsOmm =
+        bSupportsRayQuery &&
+        bHasOmmExt &&
+        (SupportedOmmFeatures.micromap == VK_TRUE);
+#else
+    bSupportsOmm = false;
+#endif
 
     bSupportsBufferInt64Atomics = (SupportedVulkan12.shaderBufferInt64Atomics == VK_TRUE);
 #ifdef VK_EXT_shader_image_atomic_int64
@@ -768,6 +961,17 @@ void FVulkanDevice::CreateLogicalDevice()
 
     // 3. 启用已验证支持的现代 Vulkan 1.2 / 1.3 及扩展特性
     std::vector<const char*> EnabledExtensions = DeviceExtensions;
+    auto AddUniqueExtension = [&EnabledExtensions](const char* InExtName)
+    {
+        for (const char* Existing : EnabledExtensions)
+        {
+            if (std::strcmp(Existing, InExtName) == 0)
+            {
+                return;
+            }
+        }
+        EnabledExtensions.push_back(InExtName);
+    };
 
     VkPhysicalDeviceDescriptorBufferFeaturesEXT EnabledDescBufferFeatures{};
     ZeroVulkanStruct(EnabledDescBufferFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT);
@@ -787,14 +991,34 @@ void FVulkanDevice::CreateLogicalDevice()
     ZeroVulkanStruct(EnabledGplFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
 #endif
 
+#ifdef VK_KHR_acceleration_structure
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR EnabledAccelStructFeatures{};
+    ZeroVulkanStruct(EnabledAccelStructFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR);
+#endif
+
+#ifdef VK_KHR_ray_query
+    VkPhysicalDeviceRayQueryFeaturesKHR EnabledRayQueryFeatures{};
+    ZeroVulkanStruct(EnabledRayQueryFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR);
+#endif
+
+#ifdef VK_NV_ray_tracing_invocation_reorder
+    VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV EnabledSerFeatures{};
+    ZeroVulkanStruct(EnabledSerFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV);
+#endif
+
+#ifdef VK_EXT_opacity_micromap
+    VkPhysicalDeviceOpacityMicromapFeaturesEXT EnabledOmmFeatures{};
+    ZeroVulkanStruct(EnabledOmmFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT);
+#endif
+
     void* EnabledExtraFeatureTail = nullptr;
     if (bHasHdrMetadataExt)
     {
-        EnabledExtensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+        AddUniqueExtension(VK_EXT_HDR_METADATA_EXTENSION_NAME);
     }
     if (ActiveDescriptorMode == ERHIDescriptorMode::DescriptorBuffer)
     {
-        EnabledExtensions.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+        AddUniqueExtension(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
         EnabledDescBufferFeatures.descriptorBuffer = VK_TRUE;
         EnabledDescBufferFeatures.pNext = EnabledExtraFeatureTail;
         EnabledExtraFeatureTail = &EnabledDescBufferFeatures;
@@ -803,7 +1027,7 @@ void FVulkanDevice::CreateLogicalDevice()
 #ifdef VK_EXT_shader_image_atomic_int64
     if (bSupportsImageInt64Atomics)
     {
-        EnabledExtensions.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+        AddUniqueExtension(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
         EnabledImageAtomicInt64Features.shaderImageInt64Atomics = VK_TRUE;
         EnabledImageAtomicInt64Features.sparseImageInt64Atomics = SupportedImageAtomicInt64Features.sparseImageInt64Atomics;
         EnabledImageAtomicInt64Features.pNext = EnabledExtraFeatureTail;
@@ -814,7 +1038,7 @@ void FVulkanDevice::CreateLogicalDevice()
 #ifdef VK_EXT_mesh_shader
     if (bSupportsMeshShader)
     {
-        EnabledExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        AddUniqueExtension(VK_EXT_MESH_SHADER_EXTENSION_NAME);
         EnabledMeshShaderFeatures.taskShader = VK_TRUE;
         EnabledMeshShaderFeatures.meshShader = VK_TRUE;
         EnabledMeshShaderFeatures.pNext = EnabledExtraFeatureTail;
@@ -825,11 +1049,49 @@ void FVulkanDevice::CreateLogicalDevice()
 #ifdef VK_EXT_graphics_pipeline_library
     if (bSupportsGpl)
     {
-        EnabledExtensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
-        EnabledExtensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+        AddUniqueExtension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        AddUniqueExtension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
         EnabledGplFeatures.graphicsPipelineLibrary = VK_TRUE;
         EnabledGplFeatures.pNext = EnabledExtraFeatureTail;
         EnabledExtraFeatureTail = &EnabledGplFeatures;
+    }
+#endif
+
+#if defined(VK_KHR_deferred_host_operations) && defined(VK_KHR_acceleration_structure) && defined(VK_KHR_ray_query)
+    if (bSupportsRayQuery)
+    {
+        AddUniqueExtension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        AddUniqueExtension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+        AddUniqueExtension(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        EnabledAccelStructFeatures.accelerationStructure = VK_TRUE;
+        EnabledAccelStructFeatures.pNext = EnabledExtraFeatureTail;
+        EnabledExtraFeatureTail = &EnabledAccelStructFeatures;
+
+        EnabledRayQueryFeatures.rayQuery = VK_TRUE;
+        EnabledRayQueryFeatures.pNext = EnabledExtraFeatureTail;
+        EnabledExtraFeatureTail = &EnabledRayQueryFeatures;
+    }
+#endif
+
+#if defined(VK_NV_ray_tracing_invocation_reorder) && defined(VK_KHR_ray_tracing_pipeline) && defined(VK_KHR_pipeline_library)
+    if (bSupportsSer)
+    {
+        AddUniqueExtension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        AddUniqueExtension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+        AddUniqueExtension(VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
+        EnabledSerFeatures.rayTracingInvocationReorder = VK_TRUE;
+        EnabledSerFeatures.pNext = EnabledExtraFeatureTail;
+        EnabledExtraFeatureTail = &EnabledSerFeatures;
+    }
+#endif
+
+#ifdef VK_EXT_opacity_micromap
+    if (bSupportsOmm)
+    {
+        AddUniqueExtension(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+        EnabledOmmFeatures.micromap = VK_TRUE;
+        EnabledOmmFeatures.pNext = EnabledExtraFeatureTail;
+        EnabledExtraFeatureTail = &EnabledOmmFeatures;
     }
 #endif
 
@@ -931,6 +1193,12 @@ void FVulkanDevice::CreateLogicalDevice()
     }
 #endif
 
+    std::cout << "[RTX40] RayQuery=" << (bSupportsRayQuery ? "Yes" : "No")
+              << " | SER=" << (bSupportsSer ? "Yes" : "No")
+              << " (hint=" << GetSerReorderingHintName() << ")"
+              << " | OMM=" << (bSupportsOmm ? "Yes" : "No")
+              << std::endl;
+
     std::cout << "64-Bit 原子能力探测: shaderBufferInt64Atomics="
               << (bSupportsBufferInt64Atomics ? "已启用" : "不支持")
               << ", shaderImageInt64Atomics="
@@ -1023,11 +1291,25 @@ void FVulkanDevice::CreateCommandPools()
     {
         throw std::runtime_error("错误：创建即时提交命令池失败！");
     }
+
+    if (HasDedicatedAsyncCompute())
+    {
+        VkCommandPoolCreateInfo ComputePoolInfo{};
+        ZeroVulkanStruct(ComputePoolInfo, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+        ComputePoolInfo.queueFamilyIndex = QueueIndices.ComputeFamily.value();
+        ComputePoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+
+        if (vkCreateCommandPool(LogicalDevice, &ComputePoolInfo, nullptr, &AsyncComputeCommandPool) != VK_SUCCESS)
+        {
+            throw std::runtime_error("错误：创建异步计算命令池失败！");
+        }
+    }
 }
 
 void FVulkanDevice::CreateCommandBuffers()
 {
     CommandBuffers.resize(MAX_FRAMES_IN_FLIGHT);
+    SecondaryGraphicsCommandBuffers.resize(MAX_FRAMES_IN_FLIGHT);
 
     VkCommandBufferAllocateInfo AllocInfo{};
     ZeroVulkanStruct(AllocInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
@@ -1038,6 +1320,26 @@ void FVulkanDevice::CreateCommandBuffers()
     if (vkAllocateCommandBuffers(LogicalDevice, &AllocInfo, CommandBuffers.data()) != VK_SUCCESS)
     {
         throw std::runtime_error("错误：分配帧命令缓冲失败！");
+    }
+
+    if (vkAllocateCommandBuffers(LogicalDevice, &AllocInfo, SecondaryGraphicsCommandBuffers.data()) != VK_SUCCESS)
+    {
+        throw std::runtime_error("错误：分配第二批次图形命令缓冲失败！");
+    }
+
+    if (HasDedicatedAsyncCompute() && AsyncComputeCommandPool != VK_NULL_HANDLE)
+    {
+        AsyncComputeCommandBuffers.resize(MAX_FRAMES_IN_FLIGHT);
+        VkCommandBufferAllocateInfo ComputeAllocInfo{};
+        ZeroVulkanStruct(ComputeAllocInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        ComputeAllocInfo.commandPool = AsyncComputeCommandPool;
+        ComputeAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ComputeAllocInfo.commandBufferCount = static_cast<uint32_t>(AsyncComputeCommandBuffers.size());
+
+        if (vkAllocateCommandBuffers(LogicalDevice, &ComputeAllocInfo, AsyncComputeCommandBuffers.data()) != VK_SUCCESS)
+        {
+            throw std::runtime_error("错误：分配异步计算命令缓冲失败！");
+        }
     }
 }
 
@@ -1067,6 +1369,15 @@ void FVulkanDevice::CreateSyncObjects()
     if (vkCreateSemaphore(LogicalDevice, &SemaphoreInfo, nullptr, &GraphicsTimelineSemaphore) != VK_SUCCESS)
     {
         throw std::runtime_error("错误：创建 Timeline 信号量失败！");
+    }
+
+    if (HasDedicatedAsyncCompute())
+    {
+        if (vkCreateSemaphore(LogicalDevice, &SemaphoreInfo, nullptr, &AsyncComputeTimelineSemaphore) != VK_SUCCESS)
+        {
+            throw std::runtime_error("错误：创建异步计算 Timeline 信号量失败！");
+        }
+        SlotAsyncComputeValues.fill(0ULL);
     }
 
     VkFenceCreateInfo FenceInfo{};
@@ -1166,6 +1477,23 @@ FRHICommandList* FVulkanDevice::BeginFrame()
     }
 
     const uint32_t FrameIndex = static_cast<uint32_t>(CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT);
+
+    // 若本槽位上一周期曾提交异步计算命令，等待其完成再复用 AsyncComputeCommandBuffer
+    if (HasDedicatedAsyncCompute() && AsyncComputeTimelineSemaphore != VK_NULL_HANDLE && SlotAsyncComputeValues[FrameIndex] > 0ULL)
+    {
+        const uint64_t AsyncWaitVal = SlotAsyncComputeValues[FrameIndex];
+        VkSemaphoreWaitInfo AsyncWaitInfo{};
+        ZeroVulkanStruct(AsyncWaitInfo, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO);
+        AsyncWaitInfo.semaphoreCount = 1;
+        AsyncWaitInfo.pSemaphores = &AsyncComputeTimelineSemaphore;
+        AsyncWaitInfo.pValues = &AsyncWaitVal;
+        vkWaitSemaphores(LogicalDevice, &AsyncWaitInfo, UINT64_MAX);
+    }
+
+    bAsyncComputeSubmittedThisFrame = false;
+    PendingAsyncComputeWaitValue = 0ULL;
+    bSplitGraphicsThisFrame = false;
+
     VkResult Result = vkAcquireNextImageKHR(
         LogicalDevice,
         Swapchain->GetHandle(),
@@ -1285,10 +1613,23 @@ void FVulkanDevice::EndFrame()
 
     CurrentCpuFrame++;
 
-    VkSemaphoreSubmitInfo WaitBinary{};
-    ZeroVulkanStruct(WaitBinary, VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
-    WaitBinary.semaphore = ImageAvailableSemaphores[FrameIndex];
-    WaitBinary.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkSemaphoreSubmitInfo WaitInfos[2]{};
+    uint32_t WaitCount = 0;
+    if (!bSplitGraphicsThisFrame)
+    {
+        ZeroVulkanStruct(WaitInfos[WaitCount], VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
+        WaitInfos[WaitCount].semaphore = ImageAvailableSemaphores[FrameIndex];
+        WaitInfos[WaitCount].stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        ++WaitCount;
+    }
+    if (bAsyncComputeSubmittedThisFrame && PendingAsyncComputeWaitValue > 0ULL && AsyncComputeTimelineSemaphore != VK_NULL_HANDLE)
+    {
+        ZeroVulkanStruct(WaitInfos[WaitCount], VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
+        WaitInfos[WaitCount].semaphore = AsyncComputeTimelineSemaphore;
+        WaitInfos[WaitCount].value = PendingAsyncComputeWaitValue;
+        WaitInfos[WaitCount].stageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ++WaitCount;
+    }
 
     VkSemaphoreSubmitInfo SignalInfos[2];
     ZeroVulkanStruct(SignalInfos[0], VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
@@ -1305,12 +1646,14 @@ void FVulkanDevice::EndFrame()
 
     VkCommandBufferSubmitInfo CommandBufferInfo{};
     ZeroVulkanStruct(CommandBufferInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
-    CommandBufferInfo.commandBuffer = CommandBuffers[FrameIndex];
+    CommandBufferInfo.commandBuffer = bSplitGraphicsThisFrame
+        ? SecondaryGraphicsCommandBuffers[FrameIndex]
+        : CommandBuffers[FrameIndex];
 
     VkSubmitInfo2 SubmitInfo{};
     ZeroVulkanStruct(SubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
-    SubmitInfo.waitSemaphoreInfoCount = 1;
-    SubmitInfo.pWaitSemaphoreInfos = &WaitBinary;
+    SubmitInfo.waitSemaphoreInfoCount = WaitCount;
+    SubmitInfo.pWaitSemaphoreInfos = (WaitCount > 0U) ? WaitInfos : nullptr;
     SubmitInfo.commandBufferInfoCount = 1;
     SubmitInfo.pCommandBufferInfos = &CommandBufferInfo;
     SubmitInfo.signalSemaphoreInfoCount = 2;
@@ -1690,6 +2033,23 @@ std::unique_ptr<FRHIBuffer> FVulkanDevice::CreateBuffer(const FRHIBufferDesc& In
         VkUsage |= VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
     }
 #endif
+#ifdef VK_KHR_acceleration_structure
+    if ((InDesc.Usage & ERHIBufferUsage::AccelerationStructureInput) && bSupportsRayQuery)
+    {
+        VkUsage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+    }
+    if ((InDesc.Usage & ERHIBufferUsage::AccelerationStructureStorage) && bSupportsRayQuery)
+    {
+        VkUsage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+    }
+#endif
+
+    const bool bUseConcurrentSharing = InDesc.bConcurrentQueueAccess && HasDedicatedAsyncCompute();
+    const uint32_t ConcurrentFamilies[2] =
+    {
+        QueueIndices.GraphicsFamily.value(),
+        QueueIndices.ComputeFamily.value()
+    };
 
     // GPUOnly 且提供初始数据时，通过 Staging Buffer + ImmediateSubmit 上传
     if (InInitialData != nullptr && InDesc.MemoryUsage == ERHIMemoryUsage::GPUOnly)
@@ -1722,6 +2082,16 @@ std::unique_ptr<FRHIBuffer> FVulkanDevice::CreateBuffer(const FRHIBufferDesc& In
         ZeroVulkanStruct(BufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
         BufferInfo.size = InDesc.Size;
         BufferInfo.usage = VkUsage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (bUseConcurrentSharing)
+        {
+            BufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            BufferInfo.queueFamilyIndexCount = 2;
+            BufferInfo.pQueueFamilyIndices = ConcurrentFamilies;
+        }
+        else
+        {
+            BufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        }
 
         VmaAllocationCreateInfo AllocInfo{};
         AllocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
@@ -1754,6 +2124,16 @@ std::unique_ptr<FRHIBuffer> FVulkanDevice::CreateBuffer(const FRHIBufferDesc& In
     ZeroVulkanStruct(BufferInfo, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
     BufferInfo.size = InDesc.Size;
     BufferInfo.usage = VkUsage;
+    if (bUseConcurrentSharing)
+    {
+        BufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        BufferInfo.queueFamilyIndexCount = 2;
+        BufferInfo.pQueueFamilyIndices = ConcurrentFamilies;
+    }
+    else
+    {
+        BufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
 
     VmaAllocationCreateInfo AllocInfo{};
     if (InDesc.MemoryUsage == ERHIMemoryUsage::CPUToGPU)
@@ -1831,6 +2211,13 @@ std::unique_ptr<FRHITexture> FVulkanDevice::CreateTexture(const FRHITextureDesc&
         VkUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
 
+    const bool bUseConcurrentSharing = InDesc.bConcurrentQueueAccess && HasDedicatedAsyncCompute();
+    const uint32_t ConcurrentFamilies[2] =
+    {
+        QueueIndices.GraphicsFamily.value(),
+        QueueIndices.ComputeFamily.value()
+    };
+
     VkImageCreateInfo ImageInfo{};
     ZeroVulkanStruct(ImageInfo, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
     ImageInfo.imageType = VK_IMAGE_TYPE_2D;
@@ -1843,7 +2230,16 @@ std::unique_ptr<FRHITexture> FVulkanDevice::CreateTexture(const FRHITextureDesc&
     ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     ImageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     ImageInfo.usage = VkUsage;
-    ImageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (bUseConcurrentSharing)
+    {
+        ImageInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        ImageInfo.queueFamilyIndexCount = 2;
+        ImageInfo.pQueueFamilyIndices = ConcurrentFamilies;
+    }
+    else
+    {
+        ImageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
     ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     VmaAllocationCreateInfo AllocInfo{};
@@ -2926,4 +3322,132 @@ void FVulkanDevice::RunGplBenchmark()
               << ", GplIncrementalLinkMs=" << Stats.GplIncrementalLinkMs
               << ", LinkSpeedup=" << std::setprecision(2) << Stats.LinkSpeedup << "x"
               << std::defaultfloat << std::endl;
+}
+
+const char* FVulkanDevice::GetSerReorderingHintName() const
+{
+#ifdef VK_NV_ray_tracing_invocation_reorder
+    if (!bSupportsSer)
+    {
+        return "NONE";
+    }
+    return (SerReorderingHint == VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_NV)
+        ? "REORDER"
+        : "DONT_REORDER";
+#else
+    return "NONE";
+#endif
+}
+
+bool FVulkanDevice::HasDedicatedAsyncCompute() const
+{
+    return QueueIndices.GraphicsFamily.has_value() &&
+           QueueIndices.ComputeFamily.has_value() &&
+           (QueueIndices.GraphicsFamily.value() != QueueIndices.ComputeFamily.value());
+}
+
+FRHICommandList* FVulkanDevice::BeginAsyncCompute()
+{
+    if (!HasDedicatedAsyncCompute() || !AsyncComputeCmdList || AsyncComputeCommandBuffers.empty())
+    {
+        return nullptr;
+    }
+
+    const uint32_t FrameIndex = static_cast<uint32_t>(CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT);
+    VkCommandBuffer ComputeCmd = AsyncComputeCommandBuffers[FrameIndex];
+    vkResetCommandBuffer(ComputeCmd, 0);
+
+    AsyncComputeCmdList->SetHandle(ComputeCmd);
+    AsyncComputeCmdList->Begin();
+    return AsyncComputeCmdList.get();
+}
+
+void FVulkanDevice::SubmitAsyncCompute()
+{
+    if (!HasDedicatedAsyncCompute() || !AsyncComputeCmdList || !ComputeQueue || AsyncComputeTimelineSemaphore == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    const uint32_t FrameIndex = static_cast<uint32_t>(CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT);
+    AsyncComputeCmdList->End();
+
+    ++AsyncComputeTimelineValue;
+    PendingAsyncComputeWaitValue = AsyncComputeTimelineValue;
+    SlotAsyncComputeValues[FrameIndex] = AsyncComputeTimelineValue;
+    bAsyncComputeSubmittedThisFrame = true;
+
+    // 等待上一帧 Graphics 完成，避免与上一帧的 SkyComposite / VisBufferShade 产生跨帧读写竞争；
+    // 随后与当前帧 Graphics Batch 1 (ShadowCSM + Phase1/2Cull + Phase1/2Draw) 在独立队列族上真正硬件并行！
+    VkSemaphoreSubmitInfo WaitPrevGraphics{};
+    uint32_t WaitCount = 0;
+    if (CurrentCpuFrame > 0ULL)
+    {
+        ZeroVulkanStruct(WaitPrevGraphics, VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
+        WaitPrevGraphics.semaphore = GraphicsTimelineSemaphore;
+        WaitPrevGraphics.value = CurrentCpuFrame;
+        WaitPrevGraphics.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        WaitCount = 1;
+    }
+
+    VkCommandBufferSubmitInfo CmdInfo{};
+    ZeroVulkanStruct(CmdInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
+    CmdInfo.commandBuffer = AsyncComputeCommandBuffers[FrameIndex];
+
+    VkSemaphoreSubmitInfo SignalInfo{};
+    ZeroVulkanStruct(SignalInfo, VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
+    SignalInfo.semaphore = AsyncComputeTimelineSemaphore;
+    SignalInfo.value = AsyncComputeTimelineValue;
+    SignalInfo.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+    VkSubmitInfo2 SubmitInfo{};
+    ZeroVulkanStruct(SubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
+    SubmitInfo.waitSemaphoreInfoCount = WaitCount;
+    SubmitInfo.pWaitSemaphoreInfos = (WaitCount > 0U) ? &WaitPrevGraphics : nullptr;
+    SubmitInfo.commandBufferInfoCount = 1;
+    SubmitInfo.pCommandBufferInfos = &CmdInfo;
+    SubmitInfo.signalSemaphoreInfoCount = 1;
+    SubmitInfo.pSignalSemaphoreInfos = &SignalInfo;
+
+    ComputeQueue->Submit(SubmitInfo, VK_NULL_HANDLE);
+}
+
+void FVulkanDevice::SplitGraphicsBeforeAsyncWait()
+{
+    if (!bFrameInProgress || bSplitGraphicsThisFrame || !bAsyncComputeSubmittedThisFrame)
+    {
+        return;
+    }
+
+    const uint32_t FrameIndex = static_cast<uint32_t>(CurrentCpuFrame % MAX_FRAMES_IN_FLIGHT);
+
+    // 结束并立即提交 Graphics Batch 1 (与 Async Compute Queue Family 2 硬件并行执行)
+    CurrentFrameCmdList->End();
+
+    VkSemaphoreSubmitInfo WaitBinary{};
+    ZeroVulkanStruct(WaitBinary, VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
+    WaitBinary.semaphore = ImageAvailableSemaphores[FrameIndex];
+    WaitBinary.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+    VkCommandBufferSubmitInfo CmdInfo{};
+    ZeroVulkanStruct(CmdInfo, VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
+    CmdInfo.commandBuffer = CommandBuffers[FrameIndex];
+
+    VkSubmitInfo2 SubmitInfo{};
+    ZeroVulkanStruct(SubmitInfo, VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
+    SubmitInfo.waitSemaphoreInfoCount = 1;
+    SubmitInfo.pWaitSemaphoreInfos = &WaitBinary;
+    SubmitInfo.commandBufferInfoCount = 1;
+    SubmitInfo.pCommandBufferInfos = &CmdInfo;
+    SubmitInfo.signalSemaphoreInfoCount = 0;
+    SubmitInfo.pSignalSemaphoreInfos = nullptr;
+
+    GraphicsQueue->Submit(SubmitInfo, VK_NULL_HANDLE);
+
+    // 切换至 Graphics Batch 2 命令缓冲（将在 EndFrame 时等待 AsyncComputeTimelineSemaphore 后执行后半帧）
+    VkCommandBuffer Batch2Cmd = SecondaryGraphicsCommandBuffers[FrameIndex];
+    vkResetCommandBuffer(Batch2Cmd, 0);
+    CurrentFrameCmdList->SetHandle(Batch2Cmd);
+    CurrentFrameCmdList->Begin();
+    bSplitGraphicsThisFrame = true;
 }

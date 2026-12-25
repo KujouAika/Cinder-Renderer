@@ -140,7 +140,8 @@ public:
         FRHITexture* InHdrColorTexture,
         ERHIResourceState& InOutHdrColorState,
         uint32_t InScreenWidth,
-        uint32_t InScreenHeight);
+        uint32_t InScreenHeight,
+        bool bInManagedByRenderGraph = false);
 
     // 兼容聚合入口：依次录制 LUT 更新与全屏合成 Pass
     void RecordPass(
@@ -159,6 +160,7 @@ public:
     }
 
     bool IsInitialized() const { return bIsInitialized; }
+    bool AreStaticLutsDirty() const { return bStaticLutsDirty; }
     void MarkStaticLutsDirty() { bStaticLutsDirty = true; }
 
 private:

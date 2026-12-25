@@ -116,7 +116,8 @@ public:
         size_t InCount,
         ERHIBufferUsage InUsage,
         ERHIMemoryUsage InMemoryUsage,
-        const T* InInitialData = nullptr)
+        const T* InInitialData = nullptr,
+        bool bInConcurrentQueueAccess = false)
     {
         if (InCount == 0)
         {
@@ -127,6 +128,7 @@ public:
         Desc.Size = static_cast<uint64_t>(InCount) * static_cast<uint64_t>(sizeof(T));
         Desc.Usage = InUsage | ERHIBufferUsage::ShaderDeviceAddress;
         Desc.MemoryUsage = InMemoryUsage;
+        Desc.bConcurrentQueueAccess = bInConcurrentQueueAccess;
 
         Buffer = InDevice.CreateBuffer(Desc, InInitialData);
         ElementCount = InCount;

@@ -41,6 +41,16 @@ public:
     virtual bool IsGplEnabled() const = 0;
     virtual FGplStats GetGplStats() const = 0;
     virtual void RunGplBenchmark() = 0;
+
+    // Stage 19: RTX 40 硬件光线追踪 (RayQuery / SER / OMM) 与独立异步计算队列能力查询
+    virtual bool SupportsRayQuery() const = 0;
+    virtual bool SupportsSer() const = 0;
+    virtual bool SupportsOmm() const = 0;
+    virtual const char* GetSerReorderingHintName() const = 0;
+    virtual bool HasDedicatedAsyncCompute() const = 0;
+    virtual FRHICommandList* BeginAsyncCompute() = 0;
+    virtual void SubmitAsyncCompute() = 0;
+    virtual void SplitGraphicsBeforeAsyncWait() = 0;
     virtual uint32_t RegisterBindlessSampler(FRHISampler* InSampler) = 0;
     virtual uint32_t RegisterBindlessTexture(FRHITextureView* InView) = 0;
     virtual void UpdateBindlessTexture(uint32_t InSlot, FRHITextureView* InView) = 0;

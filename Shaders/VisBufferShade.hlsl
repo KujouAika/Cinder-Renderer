@@ -597,24 +597,58 @@ FVisBufferShadeOutput PSMain(FVSOutput Input)
 
     float3 DirectLight = EvaluateDirectionalLight(N, V, SunL, SunRadiance, Albedo, Metallic, Roughness, F0) * ShadowFactor;
 
-    // Stage 16/17 Lumen 风格 3D Radiance Cache + 真实 1-spp 时空旋转随机半球 SDF 短距射线 AO
+    // Stage 16/17/19: 3D Radiance Cache + 1-spp 时空旋转随机 AO (RTX 40 RayQuery 启用时直接读取硬件 RTAO)
     const uint FrameIdx = vk::RawBufferLoad<uint4>(PC.FrameDataAddr + FRAME_META0_OFFSET, 16).w;
     const uint64_t RadCacheAddr = vk::RawBufferLoad<uint64_t>(PC.FrameDataAddr + FRAME_RADCACHE_OFFSET, 8);
     const uint GiFlags = vk::RawBufferLoad<uint>(PC.FrameDataAddr + FRAME_GIFLAGS_OFFSET, 4);
     const uint64_t SdfDataAddr = (RadCacheAddr != 0ULL)
         ? vk::RawBufferLoad<uint64_t>(RadCacheAddr + RADCACHE_SDF_ADDR_OFF, 8)
         : 0ULL;
+    const uint2 RtMeta = vk::RawBufferLoad<uint2>(PC.FrameDataAddr + FRAME_RT_META_OFFSET, 8);
+    const bool bUseHwRtAo = (RtMeta.y & 1u) != 0u;
 
     float3 ProbeJitter = float3(0.0, 0.0, 0.0);
     float3 DirJitter = float3(0.0, 0.0, 0.0);
-    const float StochasticSdfAo = EvaluateStochasticSdfAo1Spp(
-        SdfDataAddr,
-        InterpWorldPos,
-        GeoN,
-        Input.Position.xy,
-        FrameIdx,
-        ProbeJitter,
-        DirJitter);
+    float EffectiveAo = 1.0;
+
+    if (bUseHwRtAo)
+    {
+        // 硬件 RayQuery 已输出精确 1-spp 半球 RTAO，跳过 4 步 SDF AO 射线步进并保留轻度探针抖动
+        EffectiveAo = saturate(gTextures[NonUniformResourceIndex(RtMeta.x)].Load(int3(PixelCoord, 0)).g);
+        const float FrameF = float(FrameIdx & 255u);
+        const float Ign0 = frac(52.9829189 * frac(0.06711056 * Input.Position.x + 0.00583715 * Input.Position.y));
+        const float Ign1 = frac(52.9829189 * frac(0.06711056 * (Input.Position.x + 17.0) + 0.00583715 * (Input.Position.y + 31.0)));
+        const float R1 = frac(Ign0 + FrameF * 0.61803398875);
+        const float R2 = frac(Ign1 + FrameF * 0.75487766625);
+        const float3 UpRef = (abs(GeoN.y) < 0.99) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+        const float3 JT = normalize(cross(UpRef, GeoN));
+        const float3 JB = cross(GeoN, JT);
+        ProbeJitter = (JT * (R1 * 2.0 - 1.0) + JB * (R2 * 2.0 - 1.0)) * (0.28 * 3.0);
+        const float Phi = 2.0 * PI * R1;
+        DirJitter = (JT * cos(Phi) + JB * sin(Phi)) * 0.26;
+    }
+    else
+    {
+        EffectiveAo = EvaluateStochasticSdfAo1Spp(
+            SdfDataAddr,
+            InterpWorldPos,
+            GeoN,
+            Input.Position.xy,
+            FrameIdx,
+            ProbeJitter,
+            DirJitter);
+    }
+
+    // 调试可视化: --viz rtao (14, RTX 40 硬件 RayQuery RTAO，交由 SVGF 降噪器平滑呈现)
+    if (PC.VizMode == 14u)
+    {
+        FVisBufferShadeOutput AoOut;
+        AoOut.DirectSpec    = float4(EffectiveAo, EffectiveAo, EffectiveAo, 1.0);
+        AoOut.RawIndirect   = float4(EffectiveAo, EffectiveAo, EffectiveAo, EffectiveAo);
+        AoOut.NormalDepth   = float4(GeoN, ViewZ);
+        AoOut.DiffuseAlbedo = float4(1.0, 1.0, 1.0, 1.0);
+        return AoOut;
+    }
 
     const float3 JitteredShadeN = normalize(N + DirJitter);
     const float HemiFactor = JitteredShadeN.y * 0.5 + 0.5;
@@ -633,7 +667,7 @@ FVisBufferShadeOutput PSMain(FVSOutput Input)
         IndirectIrradiance = lerp(FallbackHemi, GiIrradiance, GiCoverage);
     }
 
-    const float3 RawIndirectIrrad = max(IndirectIrradiance * StochasticSdfAo, 0.0);
+    const float3 RawIndirectIrrad = max(IndirectIrradiance * EffectiveAo, 0.0);
 
     const float3 FillL = normalize(float3(-SunL.x, 0.38, -SunL.z));
     const float3 FillRadiance = SkyColor.rgb * lerp(0.70, 0.12, GiCoverage);
@@ -693,7 +727,7 @@ FVisBufferShadeOutput PSMain(FVSOutput Input)
     // 4-MRT SVGF 解调输出：DirectSpec / RawIndirect / NormalDepth / DiffuseAlbedo
     FVisBufferShadeOutput Out;
     Out.DirectSpec    = float4(max(DirectSpecColor, 0.0), 1.0);
-    Out.RawIndirect   = float4(RawIndirectIrrad, StochasticSdfAo);
+    Out.RawIndirect   = float4(RawIndirectIrrad, EffectiveAo);
     Out.NormalDepth   = float4(GeoN, ViewZ);
     Out.DiffuseAlbedo = float4(max(OutDiffuseAlbedo, 0.0), 1.0);
     return Out;

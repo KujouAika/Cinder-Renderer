@@ -137,20 +137,28 @@ void FGeometryPool::BuildGpuBuffers(FRHIDevice& InDevice)
         throw std::runtime_error("错误：FGeometryPool 中没有任何网格数据，无法构建 Mega-Buffer！");
     }
 
-    // 1. 构建统一 Mega-Vertex Buffer (仅支持 BDA/StorageBuffer，无需传统 VertexBuffer 绑定)
+    // 1. 构建统一 Mega-Vertex Buffer (仅支持 BDA/StorageBuffer，支持光追时自动附加 AS 输入位零几何复制)
+    ERHIBufferUsage VertexUsage = ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress | ERHIBufferUsage::TransferDst;
+    ERHIBufferUsage IndexUsage = ERHIBufferUsage::IndexBuffer | ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress | ERHIBufferUsage::TransferDst;
+    if (InDevice.SupportsRayQuery())
+    {
+        VertexUsage |= ERHIBufferUsage::AccelerationStructureInput;
+        IndexUsage |= ERHIBufferUsage::AccelerationStructureInput;
+    }
+
     MegaVertexBuffer.Create(
         InDevice,
         StagingVertices.size(),
-        ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress | ERHIBufferUsage::TransferDst,
+        VertexUsage,
         ERHIMemoryUsage::GPUOnly,
         StagingVertices.data());
     InDevice.SetResourceName(MegaVertexBuffer.GetBuffer(), "MegaVertexBuffer");
 
-    // 2. 构建统一 Mega-Index Buffer（同时启用 StorageBuffer 与 BDA，供 VisBuffer 全屏材质重建直接拉取索引）
+    // 2. 构建统一 Mega-Index Buffer（同时启用 StorageBuffer 与 BDA，供 VisBuffer 与 BLAS 直接零拷贝拉取）
     MegaIndexBuffer.Create(
         InDevice,
         StagingIndices.size(),
-        ERHIBufferUsage::IndexBuffer | ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress | ERHIBufferUsage::TransferDst,
+        IndexUsage,
         ERHIMemoryUsage::GPUOnly,
         StagingIndices.data());
     InDevice.SetResourceName(MegaIndexBuffer.GetBuffer(), "MegaIndexBuffer");

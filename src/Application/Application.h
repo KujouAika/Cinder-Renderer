@@ -3,6 +3,7 @@
 #include "Core/Config.h"
 #include "Core/RenderDocCapture.h"
 #include "RHI/GpuPtr.h"
+#include "RHI/RenderGraph.h"
 #include "RHI/RHIDevice.h"
 #include "Scene/Camera.h"
 #include "Scene/CascadedShadowMap.h"
@@ -13,6 +14,7 @@
 #include "Scene/Material.h"
 #include "Scene/PostProcess.h"
 #include "Scene/RadianceCache.h"
+#include "Scene/RayTracingScene.h"
 #include "Scene/SkyAtmosphere.h"
 #include "Scene/SpatioTemporalDenoiser.h"
 #include "Scene/TextureGenerator.h"
@@ -56,7 +58,8 @@ enum class EDebugVizMode : uint8_t
     Shadows = 10,      // Stage 16 纯灰度阴影可见度因子可视化 (CSM / SDF / Hybrid 对比)
     DenoiserRaw = 11,  // Stage 17 SVGF 原始 1-spp 噪声解调间接 GI * SDF AO 可视化
     DenoiserClean = 12,// Stage 17 SVGF 时空降噪后解调间接 GI * SDF AO 可视化
-    DenoiserSplit = 13 // Stage 17 SVGF 左原始噪声 / 右降噪分屏对比可视化
+    DenoiserSplit = 13,// Stage 17 SVGF 左原始噪声 / 右降噪分屏对比可视化
+    RtAo = 14          // Stage 19 RTX 40 硬件 RayQuery 半球 RTAO 可视化
 };
 
 struct FAppConfig
@@ -120,6 +123,10 @@ struct FAppConfig
     // Stage 18: Slang 着色器前端与 VK_EXT_graphics_pipeline_library (GPL) 管线模式
     ERHIShaderLang ShaderLang = ERHIShaderLang::Hlsl;
     ERHIPsoMode PsoMode = ERHIPsoMode::Gpl;
+
+    // Stage 19: 独立异步计算队列与 RenderGraph 诊断参数
+    bool bEnableAsyncCompute = false;
+    bool bPrintRenderGraph = false;
 };
 
 struct FBindlessPbrTextureIds
@@ -173,6 +180,8 @@ private:
     FSkyAtmosphere SkyAtmosphere;
     FSpatioTemporalDenoiser SpatioTemporalDenoiser;
     FPostProcess PostProcess;
+    FRayTracingScene RayTracingScene;
+    FRenderGraph RenderGraph;
 
     std::unique_ptr<FRHISampler> AnisoSampler;
     uint32_t DefaultSamplerId = 0;

@@ -238,8 +238,8 @@ struct alignas(16) FGpuFrameData
     uint32_t FrameIndex = 0;
     uint32_t HiZMipCount = 0;
     uint32_t bHiZValid = 0;
-    uint32_t Padding0 = 0;
-    uint32_t Padding1 = 0;
+    uint32_t RtShadowAoTexId = 0; // Byte 600: Stage 19 RTX 40 RayQuery Shadow+RTAO 纹理 Bindless Set 1 槽位
+    uint32_t RtFlags = 0;         // Byte 604: bit 0 = bRtShadowAoValid
     TGpuPtr<FGpuShadowData> ShadowDataAddr;
     uint32_t ShadowPad0 = 0;
     uint32_t ShadowPad1 = 0;
@@ -444,6 +444,7 @@ public:
     FGpuCullStats ReadbackCullStats(uint32_t InFrameSlot) const;
 
     uint32_t GetInstanceCount() const { return static_cast<uint32_t>(CpuInstances.size()); }
+    const std::vector<FGpuInstanceData>& GetCpuInstances() const { return CpuInstances; }
     uint32_t GetMeshCount() const { return MeshCount; }
     uint32_t GetBaseMeshCount() const { return BaseMeshCount; }
     uint32_t GetVisibleIdCapacity() const { return VisibleIdCapacity; }

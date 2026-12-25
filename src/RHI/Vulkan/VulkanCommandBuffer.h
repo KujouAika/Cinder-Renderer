@@ -14,7 +14,8 @@ public:
         VkCommandBuffer InCmdBuffer = VK_NULL_HANDLE,
         FVulkanBindlessManager* InBindlessManager = nullptr,
         FVulkanProfiler* InProfiler = nullptr,
-        bool bInSupportsMeshShader = false);
+        bool bInSupportsMeshShader = false,
+        bool bInIsComputeOnlyQueue = false);
     virtual ~FVulkanCommandBuffer() override;
 
     void SetHandle(VkCommandBuffer InCmdBuffer) { CmdBuffer = InCmdBuffer; }
@@ -66,6 +67,7 @@ private:
     VkShaderStageFlags CurrentPushConstantStages = VK_SHADER_STAGE_ALL_GRAPHICS;
 
     bool bSupportsMeshShader = false;
+    bool bIsComputeOnlyQueue = false;
     PFN_vkCmdBeginDebugUtilsLabelEXT CmdBeginDebugUtilsLabelFn = nullptr;
     PFN_vkCmdEndDebugUtilsLabelEXT CmdEndDebugUtilsLabelFn = nullptr;
 #ifdef VK_EXT_mesh_shader

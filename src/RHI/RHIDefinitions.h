@@ -86,6 +86,8 @@ enum class ERHIBufferUsage : uint32_t
     ShaderDeviceAddress = 1 << 7,
     ResourceDescriptorBuffer = 1 << 8,
     SamplerDescriptorBuffer = 1 << 9,
+    AccelerationStructureInput = 1 << 10,
+    AccelerationStructureStorage = 1 << 11,
 };
 
 inline ERHIBufferUsage operator|(ERHIBufferUsage InA, ERHIBufferUsage InB)
@@ -275,6 +277,7 @@ struct FRHIBufferDesc
     uint64_t Size = 0;
     ERHIBufferUsage Usage = ERHIBufferUsage::None;
     ERHIMemoryUsage MemoryUsage = ERHIMemoryUsage::GPUOnly;
+    bool bConcurrentQueueAccess = false; // true 时在独立异步计算队列上启用 VK_SHARING_MODE_CONCURRENT
 };
 
 struct FRHITextureDesc
@@ -285,6 +288,7 @@ struct FRHITextureDesc
     ERHIFormat Format = ERHIFormat::Undefined;
     ERHITextureUsage Usage = ERHITextureUsage::None;
     bool bTransient = false;
+    bool bConcurrentQueueAccess = false; // true 时在独立异步计算队列上启用 VK_SHARING_MODE_CONCURRENT
 };
 
 struct FRHISamplerDesc

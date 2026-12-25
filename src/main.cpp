@@ -240,9 +240,13 @@ namespace
                 {
                     Config.VizMode = EDebugVizMode::DenoiserSplit;
                 }
+                else if (VizValue == "rtao")
+                {
+                    Config.VizMode = EDebugVizMode::RtAo;
+                }
                 else
                 {
-                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades | lod | hybrid | sdf | gi | shadows | denoiser-raw | denoiser-clean | denoiser-split）");
+                    throw std::runtime_error("错误：不支持的 --viz 参数值: " + VizValue + "（仅支持 shaded | phase | hiz | meshlets | visbuffer | cascades | lod | hybrid | sdf | gi | shadows | denoiser-raw | denoiser-clean | denoiser-split | rtao）");
                 }
             }
             else if (Arg == "--viz=shaded")
@@ -301,6 +305,10 @@ namespace
             {
                 Config.VizMode = EDebugVizMode::DenoiserSplit;
             }
+            else if (Arg == "--viz=rtao")
+            {
+                Config.VizMode = EDebugVizMode::RtAo;
+            }
             else if (Arg == "--shadow-mode" && i + 1 < InArgc)
             {
                 std::string ModeVal = InArgv[++i];
@@ -316,9 +324,13 @@ namespace
                 {
                     Config.ShadowMode = EShadowMode::Hybrid;
                 }
+                else if (ModeVal == "rt")
+                {
+                    Config.ShadowMode = EShadowMode::RayQuery;
+                }
                 else
                 {
-                    throw std::runtime_error("错误：不支持的 --shadow-mode 参数值: " + ModeVal + "（仅支持 csm | sdf | hybrid）");
+                    throw std::runtime_error("错误：不支持的 --shadow-mode 参数值: " + ModeVal + "（仅支持 csm | sdf | hybrid | rt）");
                 }
             }
             else if (Arg.rfind("--shadow-mode=", 0) == 0)
@@ -336,10 +348,22 @@ namespace
                 {
                     Config.ShadowMode = EShadowMode::Hybrid;
                 }
+                else if (ModeVal == "rt")
+                {
+                    Config.ShadowMode = EShadowMode::RayQuery;
+                }
                 else
                 {
-                    throw std::runtime_error("错误：不支持的 --shadow-mode 参数值: " + ModeVal + "（仅支持 csm | sdf | hybrid）");
+                    throw std::runtime_error("错误：不支持的 --shadow-mode 参数值: " + ModeVal + "（仅支持 csm | sdf | hybrid | rt）");
                 }
+            }
+            else if (Arg == "--async-compute")
+            {
+                Config.bEnableAsyncCompute = true;
+            }
+            else if (Arg == "--print-rg")
+            {
+                Config.bPrintRenderGraph = true;
             }
             else if (Arg == "--disable-gi")
             {

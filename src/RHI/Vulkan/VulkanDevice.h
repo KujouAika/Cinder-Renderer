@@ -76,6 +76,17 @@ public:
     virtual bool IsGplEnabled() const override { return bGplEnabled; }
     virtual FGplStats GetGplStats() const override;
     virtual void RunGplBenchmark() override;
+
+    // Stage 19: RTX 40 硬件光线追踪 (RayQuery / SER / OMM) 与独立异步计算队列能力查询
+    virtual bool SupportsRayQuery() const override { return bSupportsRayQuery; }
+    virtual bool SupportsSer() const override { return bSupportsSer; }
+    virtual bool SupportsOmm() const override { return bSupportsOmm; }
+    virtual const char* GetSerReorderingHintName() const override;
+    virtual bool HasDedicatedAsyncCompute() const override;
+    virtual FRHICommandList* BeginAsyncCompute() override;
+    virtual void SubmitAsyncCompute() override;
+    virtual void SplitGraphicsBeforeAsyncWait() override;
+    uint32_t GetMinAsScratchOffsetAlignment() const { return MinAsScratchOffsetAlignment; }
     bool SupportsImageInt64Atomics() const { return bSupportsImageInt64Atomics; }
     virtual uint32_t RegisterBindlessSampler(FRHISampler* InSampler) override;
     virtual uint32_t RegisterBindlessTexture(FRHITextureView* InView) override;
@@ -172,6 +183,15 @@ private:
     bool bSupportsGpl = false;
     bool bGplFastLinking = false;
     bool bGplEnabled = false;
+
+    // Stage 19: RTX 40 硬件光追 (VK_KHR_acceleration_structure + VK_KHR_ray_query + SER + OMM)
+    bool bSupportsRayQuery = false;
+    bool bSupportsSer = false;
+    bool bSupportsOmm = false;
+    uint32_t MinAsScratchOffsetAlignment = 256;
+#ifdef VK_NV_ray_tracing_invocation_reorder
+    VkRayTracingInvocationReorderModeNV SerReorderingHint = VK_RAY_TRACING_INVOCATION_REORDER_MODE_NONE_NV;
+#endif
 #ifdef VK_EXT_mesh_shader
     VkPhysicalDeviceMeshShaderPropertiesEXT MeshShaderProps{};
     PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXTFn = nullptr;
@@ -208,17 +228,27 @@ private:
     std::unique_ptr<FVulkanQueue> ComputeQueue;
     std::unique_ptr<FVulkanSwapchain> Swapchain;
     std::unique_ptr<FVulkanCommandBuffer> CurrentFrameCmdList;
+    std::unique_ptr<FVulkanCommandBuffer> AsyncComputeCmdList;
 
     uint32_t CurrentImageIndex = 0;
     VkCommandPool CommandPool = VK_NULL_HANDLE;
     VkCommandPool ImmediateCommandPool = VK_NULL_HANDLE;
+    VkCommandPool AsyncComputeCommandPool = VK_NULL_HANDLE;
     VkFence ImmediateFence = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> CommandBuffers;
+    std::vector<VkCommandBuffer> SecondaryGraphicsCommandBuffers;
+    std::vector<VkCommandBuffer> AsyncComputeCommandBuffers;
 
     std::vector<VkSemaphore> ImageAvailableSemaphores;
     std::vector<VkSemaphore> PresentSemaphores;
     VkSemaphore GraphicsTimelineSemaphore = VK_NULL_HANDLE;
+    VkSemaphore AsyncComputeTimelineSemaphore = VK_NULL_HANDLE;
     uint64_t CurrentCpuFrame = 0;
+    uint64_t AsyncComputeTimelineValue = 0;
+    std::array<uint64_t, MAX_FRAMES_IN_FLIGHT> SlotAsyncComputeValues{};
+    bool bAsyncComputeSubmittedThisFrame = false;
+    uint64_t PendingAsyncComputeWaitValue = 0;
+    bool bSplitGraphicsThisFrame = false;
 
     bool bSupportsImagelessFramebuffer = false;
     bool bFrameInProgress = false;

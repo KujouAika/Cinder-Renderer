@@ -20,7 +20,9 @@ void FRadianceCache::Init(FRHIDevice& InDevice)
             InDevice,
             PROBE_COUNT,
             ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
-            ERHIMemoryUsage::GPUOnly);
+            ERHIMemoryUsage::GPUOnly,
+            nullptr,
+            true);
         const std::string Name = "RadianceCacheProbeBuffer_" + std::to_string(i);
         InDevice.SetResourceName(ProbeBuffers[i].GetBuffer(), Name.c_str());
 
@@ -35,7 +37,9 @@ void FRadianceCache::Init(FRHIDevice& InDevice)
             InDevice,
             1,
             ERHIBufferUsage::StorageBuffer | ERHIBufferUsage::ShaderDeviceAddress,
-            ERHIMemoryUsage::CPUToGPU);
+            ERHIMemoryUsage::CPUToGPU,
+            nullptr,
+            true);
         const std::string Name = "RadianceCacheDataBuffer_" + std::to_string(FrameIdx);
         InDevice.SetResourceName(RadianceCacheDataBuffers[FrameIdx].GetBuffer(), Name.c_str());
     }

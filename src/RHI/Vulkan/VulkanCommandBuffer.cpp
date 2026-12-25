@@ -41,20 +41,30 @@ namespace
         }
     }
 
-    FSync2ImageState TranslateImageState(ERHIResourceState InState, bool bIsSource, bool bSupportsMeshShader)
+    FSync2ImageState TranslateImageState(ERHIResourceState InState, bool bIsSource, bool bSupportsMeshShader, bool bIsComputeOnlyQueue)
     {
         const VkPipelineStageFlags2 MeshStages =
 #ifdef VK_EXT_mesh_shader
-            bSupportsMeshShader ? (VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT) : VK_PIPELINE_STAGE_2_NONE;
+            (bSupportsMeshShader && !bIsComputeOnlyQueue)
+                ? (VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT)
+                : VK_PIPELINE_STAGE_2_NONE;
 #else
             VK_PIPELINE_STAGE_2_NONE;
 #endif
         const VkPipelineStageFlags2 TaskStage =
 #ifdef VK_EXT_mesh_shader
-            bSupportsMeshShader ? VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT : VK_PIPELINE_STAGE_2_NONE;
+            (bSupportsMeshShader && !bIsComputeOnlyQueue)
+                ? VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT
+                : VK_PIPELINE_STAGE_2_NONE;
 #else
             VK_PIPELINE_STAGE_2_NONE;
 #endif
+        const VkPipelineStageFlags2 FragStage = bIsComputeOnlyQueue
+            ? VK_PIPELINE_STAGE_2_NONE
+            : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        const VkPipelineStageFlags2 VertStage = bIsComputeOnlyQueue
+            ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+            : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
 
         switch (InState)
         {
@@ -90,7 +100,7 @@ namespace
 
         case ERHIResourceState::ShaderResource:
             return {
-                VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | MeshStages,
+                VertStage | FragStage | MeshStages,
                 bIsSource ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             };
@@ -104,7 +114,7 @@ namespace
 
         case ERHIResourceState::ComputeAndFragmentResource:
             return {
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | TaskStage,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | FragStage | TaskStage,
                 bIsSource ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             };
@@ -140,20 +150,30 @@ namespace
         }
     }
 
-    FSync2BufferState TranslateBufferState(ERHIResourceState InState, bool bIsSource, bool bSupportsMeshShader)
+    FSync2BufferState TranslateBufferState(ERHIResourceState InState, bool bIsSource, bool bSupportsMeshShader, bool bIsComputeOnlyQueue)
     {
         const VkPipelineStageFlags2 MeshStages =
 #ifdef VK_EXT_mesh_shader
-            bSupportsMeshShader ? (VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT) : VK_PIPELINE_STAGE_2_NONE;
+            (bSupportsMeshShader && !bIsComputeOnlyQueue)
+                ? (VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT)
+                : VK_PIPELINE_STAGE_2_NONE;
 #else
             VK_PIPELINE_STAGE_2_NONE;
 #endif
         const VkPipelineStageFlags2 TaskStage =
 #ifdef VK_EXT_mesh_shader
-            bSupportsMeshShader ? VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT : VK_PIPELINE_STAGE_2_NONE;
+            (bSupportsMeshShader && !bIsComputeOnlyQueue)
+                ? VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT
+                : VK_PIPELINE_STAGE_2_NONE;
 #else
             VK_PIPELINE_STAGE_2_NONE;
 #endif
+        const VkPipelineStageFlags2 FragStage = bIsComputeOnlyQueue
+            ? VK_PIPELINE_STAGE_2_NONE
+            : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        const VkPipelineStageFlags2 VertStage = bIsComputeOnlyQueue
+            ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+            : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
 
         switch (InState)
         {
@@ -162,7 +182,7 @@ namespace
 
         case ERHIResourceState::ShaderResource:
             return {
-                VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | MeshStages,
+                VertStage | FragStage | MeshStages,
                 bIsSource ? VK_ACCESS_2_NONE : (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT)
             };
 
@@ -174,7 +194,7 @@ namespace
 
         case ERHIResourceState::ComputeAndFragmentResource:
             return {
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | TaskStage,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | FragStage | TaskStage,
                 bIsSource ? VK_ACCESS_2_NONE : (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT)
             };
 
@@ -244,12 +264,14 @@ FVulkanCommandBuffer::FVulkanCommandBuffer(
     VkCommandBuffer InCmdBuffer,
     FVulkanBindlessManager* InBindlessManager,
     FVulkanProfiler* InProfiler,
-    bool bInSupportsMeshShader)
+    bool bInSupportsMeshShader,
+    bool bInIsComputeOnlyQueue)
     : LogicalDevice(InLogicalDevice)
     , CmdBuffer(InCmdBuffer)
     , BindlessManager(InBindlessManager)
     , Profiler(InProfiler)
     , bSupportsMeshShader(bInSupportsMeshShader)
+    , bIsComputeOnlyQueue(bInIsComputeOnlyQueue)
 {
     if (InInstance != VK_NULL_HANDLE)
     {
@@ -616,8 +638,8 @@ void FVulkanCommandBuffer::ResourceBarrier(const std::vector<FRHITextureBarrier>
         }
 
         auto* VulkanTex = static_cast<FVulkanTexture*>(Barrier.Texture);
-        FSync2ImageState Src = TranslateImageState(Barrier.OldState, true, bSupportsMeshShader);
-        FSync2ImageState Dst = TranslateImageState(Barrier.NewState, false, bSupportsMeshShader);
+        FSync2ImageState Src = TranslateImageState(Barrier.OldState, true, bSupportsMeshShader, bIsComputeOnlyQueue);
+        FSync2ImageState Dst = TranslateImageState(Barrier.NewState, false, bSupportsMeshShader, bIsComputeOnlyQueue);
 
         // 交换链或新建渲染目标从 Undefined 转换到 ColorAttachment 时：
         // srcStage 使用 COLOR_ATTACHMENT_OUTPUT 与 Acquire 信号量等待阶段对齐，避免布局转换竞争
@@ -698,8 +720,8 @@ void FVulkanCommandBuffer::BufferBarrier(const std::vector<FRHIBufferBarrier>& I
         }
 
         auto* VulkanBuf = static_cast<FVulkanBuffer*>(Barrier.Buffer);
-        FSync2BufferState Src = TranslateBufferState(Barrier.OldState, true, bSupportsMeshShader);
-        FSync2BufferState Dst = TranslateBufferState(Barrier.NewState, false, bSupportsMeshShader);
+        FSync2BufferState Src = TranslateBufferState(Barrier.OldState, true, bSupportsMeshShader, bIsComputeOnlyQueue);
+        FSync2BufferState Dst = TranslateBufferState(Barrier.NewState, false, bSupportsMeshShader, bIsComputeOnlyQueue);
 
         VkBufferMemoryBarrier2 VkBarrier{};
         ZeroVulkanStruct(VkBarrier, VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2);

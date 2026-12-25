@@ -11,14 +11,15 @@ namespace
     constexpr float TELEPORT_RESET_DISTANCE = 100.0f;
 
     // 是否属于需要执行完整 SVGF 时空降噪的可视化模式
-    // (0=Shaded, 9=Gi, 11=DenoiserRaw, 12=DenoiserClean, 13=DenoiserSplit)
+    // (0=Shaded, 9=Gi, 11=DenoiserRaw, 12=DenoiserClean, 13=DenoiserSplit, 14=RtAo)
     bool NeedsDenoiserFiltering(uint32_t InVizMode)
     {
         return InVizMode == 0U ||
                InVizMode == 9U ||
                InVizMode == 11U ||
                InVizMode == 12U ||
-               InVizMode == 13U;
+               InVizMode == 13U ||
+               InVizMode == 14U;
     }
 }
 
@@ -359,7 +360,8 @@ void FSpatioTemporalDenoiser::RecordDenoiseAndCompositePass(
     FRHITexture* InHdrColorTexture,
     ERHIResourceState& InOutHdrColorState,
     uint32_t InVizMode,
-    bool bInEnableDenoiser)
+    bool bInEnableDenoiser,
+    bool bInManagedByRenderGraph)
 {
     check(bIsInitialized);
     check(InCmdList != nullptr);
@@ -512,8 +514,11 @@ void FSpatioTemporalDenoiser::RecordDenoiseAndCompositePass(
             AtrousStates[1] = ERHIResourceState::ComputeShaderResource;
         }
 
-        CompositeBarriers.push_back({ InHdrColorTexture, InOutHdrColorState, ERHIResourceState::UnorderedAccess });
-        InOutHdrColorState = ERHIResourceState::UnorderedAccess;
+        if (!bInManagedByRenderGraph)
+        {
+            CompositeBarriers.push_back({ InHdrColorTexture, InOutHdrColorState, ERHIResourceState::UnorderedAccess });
+            InOutHdrColorState = ERHIResourceState::UnorderedAccess;
+        }
 
         InCmdList->ResourceBarrier(CompositeBarriers);
 

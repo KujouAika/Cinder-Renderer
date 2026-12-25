@@ -8,14 +8,16 @@
 // =============================================================================
 
 static const uint64_t FRAME_VIEW_MATRIX_OFFSET   = 0ULL;
+static const uint64_t FRAME_RT_META_OFFSET       = 600ULL; // uint2(RtShadowAoTexId, RtFlags)
 static const uint64_t FRAME_SHADOW_DATA_OFFSET   = 608ULL;
 static const uint64_t FRAME_RADCACHE_OFFSET      = 656ULL;
 static const uint64_t FRAME_SHADOWMODE_OFFSET    = 664ULL;
 static const uint64_t FRAME_GIFLAGS_OFFSET       = 668ULL;
 
-static const uint SHADOW_MODE_CSM    = 0u;
-static const uint SHADOW_MODE_SDF    = 1u;
-static const uint SHADOW_MODE_HYBRID = 2u;
+static const uint SHADOW_MODE_CSM      = 0u;
+static const uint SHADOW_MODE_SDF      = 1u;
+static const uint SHADOW_MODE_HYBRID   = 2u;
+static const uint SHADOW_MODE_RAYQUERY = 3u;
 
 // FGpuShadowData 字节偏移 (严格 544 字节)
 static const uint64_t SHADOW_LIGHT_VP_OFFSET     = 0ULL;   // float4x4[3]
@@ -243,6 +245,16 @@ float EvaluateShadow(
     }
 
     const uint ShadowMode = vk::RawBufferLoad<uint>(FrameDataAddr + FRAME_SHADOWMODE_OFFSET, 4);
+    if (ShadowMode == SHADOW_MODE_RAYQUERY)
+    {
+        const uint2 RtMeta = vk::RawBufferLoad<uint2>(FrameDataAddr + FRAME_RT_META_OFFSET, 8);
+        if ((RtMeta.y & 1u) != 0u)
+        {
+            return saturate(gTextures[NonUniformResourceIndex(RtMeta.x)].Load(int3(int2(ScreenPixelPos), 0)).r);
+        }
+        return EvaluateCascadedShadow(FrameDataAddr, WorldPos, GeoN, SunL, ScreenPixelPos, OutCascadeIdx);
+    }
+
     if (ShadowMode == SHADOW_MODE_CSM)
     {
         return EvaluateCascadedShadow(FrameDataAddr, WorldPos, GeoN, SunL, ScreenPixelPos, OutCascadeIdx);

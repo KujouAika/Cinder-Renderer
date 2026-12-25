@@ -5,13 +5,13 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows-lightgrey?style=flat&logo=windows)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-A modern **Vulkan 1.3+ GPU-Driven Renderer** written in C++20, built around **Buffer Device Address (BDA)**, **Dual-Mode Bindless Descriptors (`VK_EXT_descriptor_buffer` & `descriptorIndexing`)**, **Reverse-Z Two-Phase Hi-Z Occlusion Culling**, **Hardware Mesh Shaders (`VK_EXT_mesh_shader`)**, **64-Bit Visibility Buffer Rendering**, **GPU-Driven 3-Cascade CSM**, **4-Level Screen-Space Error-Metric Multi-LOD**, and a real-time **Dear ImGui** Vulkan 1.3 Dynamic Rendering HUD.
+A modern **Vulkan 1.3+ GPU-Driven Renderer** written in C++20, built around **Buffer Device Address (BDA)**, **Dual-Mode Bindless Descriptors (`VK_EXT_descriptor_buffer` & `descriptorIndexing`)**, **Slang `2025.17` & `VK_EXT_graphics_pipeline_library`**, **Reverse-Z Two-Phase Hi-Z**, **Hardware Mesh Shaders (`VK_EXT_mesh_shader`) + 64-Bit Atomic Compute Software Rasterizer (Hybrid Nanite-style)**, **64-Bit Visibility Buffer**, **Global 3-Clipmap SDF + `.cmesh` Pipeline**, **3D Radiance Cache GI + SVGF Denoiser**, **16-bit HDR / 10-bit HDR10 + Hillaire 2020 Sky Atmosphere**, **RTX 40 `VK_KHR_ray_query` (SER + OMM)**, **`FRenderGraph` + Async Compute**, and a real-time **Dear ImGui** HUD.
 
 ---
 
 ## 🖼️ Showcase
 
-![Cinder Engine GPU-Driven HUD & Full Pipeline](docs/images/hud_overview.jpg)
+![Cinder Engine Full Next-Gen Stack: RTX 40 RayQuery + Slang + GPL + Hybrid + GI + SVGF](docs/images/rtx40_full_stack_side.jpg)
 
 | 3-Cascade CSM Soft Shadows + Bindless PBR | Hardware Mesh Shaders (`VK_EXT_mesh_shader`) |
 | :---: | :---: |
@@ -22,11 +22,14 @@ A modern **Vulkan 1.3+ GPU-Driven Renderer** written in C++20, built around **Bu
 | ![Linear HDR + Hillaire 2020 Sky Atmosphere Sunrise](docs/images/hdr_atmosphere_sunrise.jpg) | ![HW Mesh Shader vs 64-Bit Atomic SW Rasterizer](docs/images/hybrid_hw_sw_raster.jpg) |
 | **Global 3-Clipmap SDF Sphere Tracing** | **3D Radiance Cache GI (Color Bleeding)** |
 | ![Global 3-Clipmap SDF Sphere Tracing](docs/images/global_sdf_clipmap.jpg) | ![3D Radiance Cache Indirect GI Color Bleeding](docs/images/radiance_cache_color_bleeding.jpg) |
+| **SVGF Spatio-Temporal Denoiser (Raw vs Clean)** | **RTX 40 Hardware RTAO (SVGF-Denoised)** |
+| ![SVGF Denoiser Split: Left Raw vs Right Clean](docs/images/svgf_denoiser_split.jpg) | ![RTX 40 Hardware Ray-Traced Ambient Occlusion](docs/images/rtx40_hw_rtao.jpg) |
 
 <details>
-<summary><b>Reverse-Z Hi-Z Depth Pyramid Visualization</b></summary>
+<summary><b>Reverse-Z Hi-Z Depth Pyramid & Early HUD Overview</b></summary>
 
 ![Reverse-Z Hi-Z Depth Pyramid](docs/images/hiz_depth_pyramid.jpg)
+![Early Phase X HUD Overview](docs/images/hud_overview.jpg)
 
 </details>
 
@@ -36,14 +39,19 @@ A modern **Vulkan 1.3+ GPU-Driven Renderer** written in C++20, built around **Bu
 
 ```mermaid
 flowchart LR
-    CSM["GPU-Driven 3-Cascade CSM<br/>2048² x 3 | Sub-Texel Cull +<br/>Shadow Cascade LOD Bias"] --> P1C["Phase 1 Cull<br/>Frustum + Prev Hi-Z +<br/>Screen-Space Error Multi-LOD"]
-    P1C --> P1D["Phase 1 Geometry<br/>VK_EXT_mesh_shader / Indirect<br/>64-Bit VisBuffer + Reverse-Z"]
-    P1D --> MHZ["Mid-Frame Hi-Z<br/>Fused 5-Mip Ping-Pong LDS<br/>+ Odd-Safe 3x3 Coarse Mips"]
-    MHZ --> P2C["Phase 2 Cull<br/>Cur Hi-Z Disocclusion +<br/>Multi-LOD + PostHiZ Indirect"]
-    P2C --> P2D["Phase 2 Geometry<br/>LoadOp::Load Disocclusion<br/>Task Shader Per-Meshlet Hi-Z"]
-    P2D --> PHZ["Post-Frame Hi-Z<br/>vkCmdDispatchIndirect<br/>Auto-Skip When Phase2 == 0"]
-    PHZ --> VIS["Fullscreen VisBufferShade<br/>Homogeneous Analytical SampleGrad<br/>Bindless PBR + 9-Tap Vogel PCF"]
-    VIS --> HUD["Dear ImGui HUD<br/>Vulkan 1.3 Dynamic Rendering<br/>GPU Timestamp Profiler"]
+    subgraph AC["Async Compute (Queue Family 2)"]
+        SDF["Global 3-Clipmap SDF<br/>3×128×64×128 + AlbedoVol"] --> SKY["Hillaire 2020 Sky LUTs<br/>Trans / MS / SkyView / 32³ Aerial"]
+        SKY --> RC["3D Radiance Cache<br/>16×8×16 L1 SH Probe GI"]
+    end
+    subgraph GFX["Graphics Queue (Family 0) — Two-Phase + Hybrid + RenderGraph"]
+        CSM["3-Cascade CSM<br/>(Skipped in RT Mode)"] --> P12["Two-Phase Hi-Z +<br/>MeshShader / 64-Bit SW Raster<br/>→ 64-Bit VisBuffer"]
+        P12 --> RQ["RTX 40 RayQuery<br/>HW Shadow + RTAO<br/>(Zero Geometry Copy)"]
+        RQ --> SHADE["VisBufferShade (4-MRT)<br/>Analytical SampleGrad PBR<br/>Direct / Indirect / N / Albedo"]
+        SHADE --> SVGF["SVGF Denoiser<br/>Temporal + 3× À-Trous"]
+        SVGF --> COMP["Sky + 32³ Aerial +<br/>Dual-Kawase Bloom +<br/>ACES / AgX / HDR10"]
+        COMP --> HUD["Dear ImGui HUD<br/>Sync2 Profiler + F12"]
+    end
+    RC -.->|"Timeline Semaphore"| SHADE
 ```
 
 ### Core Subsystems
@@ -110,9 +118,9 @@ flowchart LR
 - [x] **Hybrid Shadows**: Seamless blending of near-field `2048²` CSM (`< 26m`) + far/contact SDF ray-traced soft shadows (`> 48m`, `--shadow-mode csm|sdf|hybrid`).
 - [x] **Radiance Cache**: World-space `16×8×16` 3D L1 SH irradiance probe cache (`2,048` probes, `128 KB`) + `64×32×64` Albedo Volume (`512 KB`) for Lumen-style multi-bounce Color Bleeding (`0.15 ms`, `--viz gi`).
 - [x] **Denoising**: SVGF-style spatio-temporal filter chain (4-MRT demodulated GI/AO, 2×2 bilateral temporal reprojection with disocclusion rejection, variance-guided 3-level À-Trous wavelet filter; `2042×` Laplacian variance reduction, `--viz denoiser-split`).
-- [ ] **RTX 40 Hardware RT**: `VK_KHR_ray_query`, Shader Execution Reordering (`VK_NV_ray_tracing_invocation_reorder` SER), and Opacity Micromaps (`VK_EXT_opacity_micromap` OMM).
-- [ ] **Streaming & Optimization**: Render Graph automatic barriers, Async Compute overlap, Meshlet DAG streaming, and TaskGraph / LRU memory management.
-- [ ] **DLSS 4**: Streamline SDK integration (SR + FG).
+- [x] **RTX 40 Hardware RT**: `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` (zero-copy BLAS/TLAS, exact HW shadows & RTAO, `--shadow-mode rt` / `--viz rtao`), plus SER (`VK_NV_ray_tracing_invocation_reorder`) & OMM (`VK_EXT_opacity_micromap`) runtime activation.
+- [x] **Render Graph & Async Compute**: Lightweight `FRenderGraph` automatic Sync2 barrier synthesis (redundant barrier elision) & Timeline-Semaphore Async Compute Queue Family 2 overlap (`--async-compute`, up to **+10.9% FPS**).
+- [ ] **Streaming & DLSS 4 (Future External Milestones)**: Meshlet DAG streaming / LRU memory management & Streamline SDK DLSS 4 (SR + FG).
 
 ---
 
@@ -137,11 +145,11 @@ cmake --build build-clang-release -j
 
 ### Quick Launch
 ```powershell
-# Interactive showcase (50k high-poly instances, Mesh Shaders + 64-Bit VisBuffer + 3-Cascade CSM + ImGui HUD)
-.\build-clang-release\VulkanRenderer.exe --width 1280 --height 720 --instances 50000 --high-poly --pipeline meshshader --render-path visbuffer
+# Interactive full next-gen showcase (RTX 40 RayQuery + Hybrid HW/SW + Slang + GPL + GI + SVGF + HDR + ImGui HUD)
+.\build-clang-release\VulkanRenderer.exe --width 1280 --height 720 --instances 50000 --high-poly --pipeline hybrid --shadow-mode rt --shader-lang slang --pso-mode gpl --async-compute
 ```
 
 ### Controls & CLI Flags
 - **Camera**: `W/A/S/D` + `Q/E` + `LShift` (boost), Right Mouse Drag to look around
-- **Hotkeys**: `1`–`7` Debug Visualizations (`Shaded` / `Phase` / `Hi-Z` / `Meshlets` / `VisBuffer` / `Cascades` / `LOD`), `M` Mesh Shaders, `V` VisBuffer, `L` Shadows, `H` HUD, `[`/`]` Hi-Z Mip, `F` Freeze Culling, `F12` RenderDoc Capture, `ESC` Quit
-- **Key CLI Flags**: `--width`, `--height`, `--frames`, `--instances`, `--camera overview|street|occluder|closeup|side`, `--pipeline indirect|meshshader`, `--render-path forward|visbuffer`, `--high-poly`, `--descriptor-mode=buffer|set`, `--viz shaded|phase|hiz|meshlets|visbuffer|cascades|lod`, `--hud` / `--no-hud`, `--headless` / `--show-window`, `--validation-sync`, `--screenshot <path.png>`, `--renderdoc-capture`
+- **Hotkeys**: `1`–`0` Debug Viz (`Shaded` / `Phase` / `Hi-Z` / `Meshlets` / `VisBuffer` / `Cascades` / `LOD` / `Hybrid` / `SDF` / `GI`), `M` Pipeline (`Indirect`/`Mesh`/`Hybrid`), `V` VisBuffer, `L` Shadows, `H` HUD, `[`/`]` Hi-Z Mip, `F` Freeze Culling, `F12` RenderDoc Capture, `ESC` Quit
+- **Key CLI Flags**: `--pipeline indirect|meshshader|hybrid`, `--render-path forward|visbuffer`, `--shader-lang hlsl|slang`, `--pso-mode monolithic|gpl`, `--shadow-mode csm|sdf|hybrid|rt`, `--async-compute`, `--hdr10`, `--tonemapper aces|agx|neutral|none`, `--exposure`, `--sun-elevation`, `--sun-azimuth`, `--sw-threshold`, `--rebake-assets`, `--verify-assets`, `--disable-gi`, `--disable-denoiser`, `--disable-atmosphere`, `--disable-bloom`, `--viz shaded|phase|hiz|meshlets|visbuffer|cascades|lod|hybrid|sdf|gi|shadows|denoiser-raw|denoiser-clean|denoiser-split|rtao`, `--hud`/`--no-hud`, `--headless`/`--show-window`, `--validation-sync`, `--screenshot <path.png>`, `--renderdoc-capture`

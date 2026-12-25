@@ -181,10 +181,11 @@ void FApplication::Init()
 
     if ((ActiveVizMode == EDebugVizMode::DenoiserRaw ||
          ActiveVizMode == EDebugVizMode::DenoiserClean ||
-         ActiveVizMode == EDebugVizMode::DenoiserSplit) &&
+         ActiveVizMode == EDebugVizMode::DenoiserSplit ||
+         ActiveVizMode == EDebugVizMode::RtAo) &&
         ActiveRenderPath != ERenderPath::VisBuffer)
     {
-        std::cout << "提示：已指定 SVGF 降噪器调试可视化，自动启用 Visibility Buffer 渲染路径！" << std::endl;
+        std::cout << "提示：已指定 SVGF/RTAO 调试可视化，自动启用 Visibility Buffer 渲染路径！" << std::endl;
         ActiveRenderPath = ERenderPath::VisBuffer;
     }
 
@@ -1044,6 +1045,15 @@ void FApplication::BuildScene()
 
     GpuScene.BuildGpuBuffers(*RHIDevice, GeometryPool, std::move(Instances));
 
+    // 6a. Stage 19: 基于 GeometryPool Mega-Buffer (零几何复制) 与全部实例构建 RTX 40 硬件光追 BLAS + TLAS
+    const FRHIExtent2D InitExtent = RHIDevice->GetSwapchain()->GetExtent();
+    RayTracingScene.Init(*RHIDevice, GeometryPool, GpuScene, DepthTexture.get(), InitExtent.Width, InitExtent.Height);
+    if (ActiveShadowMode == EShadowMode::RayQuery && !RayTracingScene.IsReady())
+    {
+        std::cerr << "警告：当前 GPU 不支持硬件 RayQuery，阴影模式自动回退至 Hybrid (CSM+SDF)！" << std::endl;
+        ActiveShadowMode = EShadowMode::Hybrid;
+    }
+
     // 6b. 初始化 Global 3-Clipmap SDF 子系统（上传 32^3 局部 SDF 与分配 3 x 4 MB 嵌套 Clipmap + 512 KB Albedo 体积）
     GlobalSdfClipmap.Init(
         *RHIDevice,
@@ -1083,9 +1093,19 @@ void FApplication::BuildScene()
         PipelineModeName = "MeshShader (VK_EXT_mesh_shader)";
     }
 
-    const char* ShadowModeName = (ActiveShadowMode == EShadowMode::Csm)
-        ? "CSM"
-        : ((ActiveShadowMode == EShadowMode::Sdf) ? "SDF" : "Hybrid (CSM+SDF)");
+    const char* ShadowModeName = "Hybrid (CSM+SDF)";
+    if (ActiveShadowMode == EShadowMode::Csm)
+    {
+        ShadowModeName = "CSM";
+    }
+    else if (ActiveShadowMode == EShadowMode::Sdf)
+    {
+        ShadowModeName = "SDF";
+    }
+    else if (ActiveShadowMode == EShadowMode::RayQuery)
+    {
+        ShadowModeName = "RTX RayQuery (HW)";
+    }
 
     std::cout << "GPU-Driven 高密度场景初始化完成: 实例数=" << GpuScene.GetInstanceCount()
               << ", 材质数=" << MaterialManager.GetMaterialCount()
@@ -1291,7 +1311,8 @@ void FApplication::UpdateCameraInput(float InDeltaTime)
                 ActiveVizMode == EDebugVizMode::Hybrid ||
                 ActiveVizMode == EDebugVizMode::DenoiserRaw ||
                 ActiveVizMode == EDebugVizMode::DenoiserClean ||
-                ActiveVizMode == EDebugVizMode::DenoiserSplit)
+                ActiveVizMode == EDebugVizMode::DenoiserSplit ||
+                ActiveVizMode == EDebugVizMode::RtAo)
             {
                 ActiveVizMode = EDebugVizMode::Shaded;
             }
@@ -1383,6 +1404,7 @@ void FApplication::ReleaseSceneResources()
     }
     DebugHud.Destroy();
 
+    RayTracingScene.Release();
     HiZDebugPipeline.reset();
     PostProcess.Release();
     SpatioTemporalDenoiser.Release();
@@ -1471,6 +1493,11 @@ int FApplication::Run()
     double SteadyGlobalSdfSumMs = 0.0;
     uint32_t SteadyGlobalSdfFrames = 0U;
 
+    // Stage 19: RenderGraph 统计与异步计算队列遥测
+    FRGStats LastRenderGraphStats{};
+    bool bPrintedRenderGraph = false;
+    uint32_t AsyncComputeFrameCount = 0U;
+
     auto AccumulateGpuTimings = [&](int64_t InResolvedFrameNumber, const std::vector<FGpuTimingResult>& InTimings)
     {
         if (InResolvedFrameNumber < 0 || InTimings.empty())
@@ -1536,6 +1563,7 @@ int FApplication::Run()
             CreateOrResizeVisBufferTexture(NewExtent.Width, NewExtent.Height);
             CreateOrResizeSwVisBuffer(NewExtent.Width, NewExtent.Height);
             CreateOrResizeHdrColorTexture(NewExtent.Width, NewExtent.Height);
+            RayTracingScene.Resize(*RHIDevice, DepthTexture.get(), NewExtent.Width, NewExtent.Height);
             SpatioTemporalDenoiser.Resize(*RHIDevice, NewExtent.Width, NewExtent.Height);
             PostProcess.Resize(*RHIDevice, NewExtent.Width, NewExtent.Height);
             DebugHud.OnSwapchainResized(RHIDevice->GetSwapchain()->GetImageCount());
@@ -1566,6 +1594,7 @@ int FApplication::Run()
                     CreateOrResizeVisBufferTexture(ActualExtent.Width, ActualExtent.Height);
                     CreateOrResizeSwVisBuffer(ActualExtent.Width, ActualExtent.Height);
                     CreateOrResizeHdrColorTexture(ActualExtent.Width, ActualExtent.Height);
+                    RayTracingScene.Resize(*RHIDevice, DepthTexture.get(), ActualExtent.Width, ActualExtent.Height);
                     SpatioTemporalDenoiser.Resize(*RHIDevice, ActualExtent.Width, ActualExtent.Height);
                     PostProcess.Resize(*RHIDevice, ActualExtent.Width, ActualExtent.Height);
                     DebugHud.OnSwapchainResized(RHIDevice->GetSwapchain()->GetImageCount());
@@ -1646,6 +1675,7 @@ int FApplication::Run()
                 DepthTexture->GetDesc().Height != Extent.Height)
             {
                 CreateOrResizeDepthTexture(Extent.Width, Extent.Height);
+                RayTracingScene.Resize(*RHIDevice, DepthTexture.get(), Extent.Width, Extent.Height);
                 DebugHud.OnSwapchainResized(Swapchain->GetImageCount());
             }
             if (!VisBufferTexture ||
@@ -1695,6 +1725,11 @@ int FApplication::Run()
                 HudState.GplStats = RHIDevice->GetGplStats();
                 HudState.bSupportsMeshShader = RHIDevice->SupportsMeshShader();
                 HudState.bSupportsBufferInt64Atomics = RHIDevice->SupportsBufferInt64Atomics();
+                HudState.bSupportsRayQuery = RHIDevice->SupportsRayQuery();
+                HudState.bSupportsSer = RHIDevice->SupportsSer();
+                HudState.bSupportsOmm = RHIDevice->SupportsOmm();
+                HudState.SerHintName = RHIDevice->GetSerReorderingHintName();
+                HudState.bAsyncComputeActive = Config.bEnableAsyncCompute && RHIDevice->HasDedicatedAsyncCompute();
                 HudState.bRenderDocAttached = RenderDoc.IsAttached();
 
                 HudState.CpuFrameTimeMs = SmoothedCpuFrameMs;
@@ -1789,7 +1824,8 @@ int FApplication::Run()
                     else if (ActiveVizMode == EDebugVizMode::VisBuffer ||
                              ActiveVizMode == EDebugVizMode::DenoiserRaw ||
                              ActiveVizMode == EDebugVizMode::DenoiserClean ||
-                             ActiveVizMode == EDebugVizMode::DenoiserSplit)
+                             ActiveVizMode == EDebugVizMode::DenoiserSplit ||
+                             ActiveVizMode == EDebugVizMode::RtAo)
                     {
                         ActiveRenderPath = ERenderPath::VisBuffer;
                     }
@@ -1802,7 +1838,8 @@ int FApplication::Run()
                          ActiveVizMode == EDebugVizMode::Hybrid ||
                          ActiveVizMode == EDebugVizMode::DenoiserRaw ||
                          ActiveVizMode == EDebugVizMode::DenoiserClean ||
-                         ActiveVizMode == EDebugVizMode::DenoiserSplit))
+                         ActiveVizMode == EDebugVizMode::DenoiserSplit ||
+                         ActiveVizMode == EDebugVizMode::RtAo))
                     {
                         ActiveVizMode = EDebugVizMode::Shaded;
                     }
@@ -1830,7 +1867,8 @@ int FApplication::Run()
                 bBloomEnabled = HudState.bBloomEnabled;
                 BloomIntensity = std::clamp(HudState.BloomIntensity, 0.0f, 0.5f);
 
-                ActiveShadowMode = static_cast<EShadowMode>(std::clamp(HudState.ShadowMode, 0, 2));
+                ActiveShadowMode = static_cast<EShadowMode>(
+                    std::clamp(HudState.ShadowMode, 0, RayTracingScene.IsReady() ? 3 : 2));
                 bGiEnabled = HudState.bGiEnabled;
                 GiIntensity = std::clamp(HudState.GiIntensity, 0.0f, 3.0f);
                 bDenoiserEnabled = HudState.bDenoiserEnabled;
@@ -1984,6 +2022,20 @@ int FApplication::Run()
                 SkyAtmosphere.GetSkyDataPtr(FrameSlot),
                 GlobalSdfClipmap.GetAlbedoVolumeBindlessId());
 
+            const bool bUseRtRayQuery =
+                RayTracingScene.IsReady() &&
+                (ActiveVizMode != EDebugVizMode::HiZ) &&
+                (ActiveVizMode != EDebugVizMode::Sdf) &&
+                ((bShadowsEnabled && ActiveShadowMode == EShadowMode::RayQuery) ||
+                 (ActiveVizMode == EDebugVizMode::RtAo));
+
+            if (bUseRtRayQuery)
+            {
+                // --viz shadows 模式下禁用太阳圆盘抖动以展示 100% 锐利硬件光追阴影
+                const bool bSoftRtShadow = (ActiveVizMode != EDebugVizMode::Shadows);
+                RayTracingScene.UpdateFrameData(FrameSlot, Camera, SunDir, bSoftRtShadow);
+            }
+
             // 更新当前 Frame-in-Flight 槽位的 FrameData BDA Buffer
             FGpuFrameData FrameData{};
             FrameData.ViewMatrix = ViewMat;
@@ -2009,6 +2061,8 @@ int FApplication::Run()
             FrameData.FrameIndex = RenderedFrames;
             FrameData.HiZMipCount = HiZPyramid.GetMipCount();
             FrameData.bHiZValid = bHiZValidForPhase1 ? 1U : 0U;
+            FrameData.RtShadowAoTexId = bUseRtRayQuery ? RayTracingScene.GetRtShadowAoBindlessSlot() : 0U;
+            FrameData.RtFlags = bUseRtRayQuery ? 1U : 0U;
             FrameData.ShadowDataAddr = CascadedShadowMap.GetShadowDataPtr(FrameSlot);
             FrameData.LodParams = glm::vec4(
                 LodPixelErrorThreshold,
@@ -2111,13 +2165,41 @@ int FApplication::Run()
 
             // =================================================================
             // 0. Global 3-Clipmap SDF 增量脏更新 + Sky LUT 更新 + 3D Radiance Cache GI + CSM 阴影 Pass
+            //    (--async-compute 开启且稳态时，将 SkyViewLUT + AerialLUT + RadianceCache 卸载至
+            //     Compute Queue Family 2 与 Graphics Batch 1 的 ShadowCSM + Phase1/2 几何前端硬件并行!)
             // =================================================================
             const bool bNeedSkyAndGi =
                 (ActiveVizMode != EDebugVizMode::HiZ) &&
                 (ActiveVizMode != EDebugVizMode::Sdf);
             const bool bRecordShadowCsm =
                 bShadowsEnabled &&
-                (ActiveShadowMode != EShadowMode::Sdf);
+                (ActiveShadowMode != EShadowMode::Sdf) &&
+                !(ActiveShadowMode == EShadowMode::RayQuery && RayTracingScene.IsReady());
+            const bool bRunAsyncComputeThisFrame =
+                Config.bEnableAsyncCompute &&
+                RHIDevice->HasDedicatedAsyncCompute() &&
+                bNeedSkyAndGi &&
+                bUseVisBuffer &&
+                (bAtmosphereEnabled || bGiEnabled) &&
+                !GlobalSdfClipmap.HasPendingRebuild() &&
+                !SkyAtmosphere.AreStaticLutsDirty();
+
+            if (bRunAsyncComputeThisFrame)
+            {
+                if (FRHICommandList* AsyncCmd = RHIDevice->BeginAsyncCompute())
+                {
+                    if (bAtmosphereEnabled)
+                    {
+                        SkyAtmosphere.RecordLutUpdatePass(AsyncCmd, FrameSlot);
+                    }
+                    if (bGiEnabled)
+                    {
+                        RadianceCache.RecordUpdatePass(AsyncCmd, FrameSlot);
+                    }
+                    RHIDevice->SubmitAsyncCompute();
+                    ++AsyncComputeFrameCount;
+                }
+            }
 
             CmdList->BeginGpuTimestamp("FrameTotal");
             GlobalSdfClipmap.RecordUpdatePass(
@@ -2125,13 +2207,16 @@ int FApplication::Run()
                 FrameSlot,
                 GpuScene,
                 MaterialManager.GetMaterialBufferPtr());
-            if (bNeedSkyAndGi && bAtmosphereEnabled)
+            if (!bRunAsyncComputeThisFrame)
             {
-                SkyAtmosphere.RecordLutUpdatePass(CmdList, FrameSlot);
-            }
-            if (bNeedSkyAndGi && bGiEnabled)
-            {
-                RadianceCache.RecordUpdatePass(CmdList, FrameSlot);
+                if (bNeedSkyAndGi && bAtmosphereEnabled)
+                {
+                    SkyAtmosphere.RecordLutUpdatePass(CmdList, FrameSlot);
+                }
+                if (bNeedSkyAndGi && bGiEnabled)
+                {
+                    RadianceCache.RecordUpdatePass(CmdList, FrameSlot);
+                }
             }
             if (bRecordShadowCsm)
             {
@@ -2853,116 +2938,230 @@ int FApplication::Run()
             }
 
             // =================================================================
-            // 5. 64-Bit Visibility Buffer 全屏延迟材质重建与 4-MRT SVGF 解调输出 Pass
-            //    + Stage 17 SVGF 时空降噪 (Temporal + 3-Level À-Trous + Composite -> HdrColorTexture)
+            // 5 & 6. Stage 19 轻量 FRenderGraph 编排后半帧 DAG：
+            //    [可选 AsyncCompute Timeline Join] -> HardwareRayQuery -> VisBufferShade
+            //    -> Denoiser -> SkyComposite -> PostProcess (零冗余 Sync2 屏障!)
             // =================================================================
-            if (bUseVisBuffer && ActiveVizMode != EDebugVizMode::HiZ && ActiveVizMode != EDebugVizMode::Sdf)
+            if (bRunAsyncComputeThisFrame)
             {
-                CmdList->BeginGpuTimestamp("VisBufferShade");
-                CmdList->ResourceBarrier({
-                    { VisBufferTexture.get(), VisBufferTextureState, ERHIResourceState::ShaderResource }
-                });
-                VisBufferTextureState = ERHIResourceState::ShaderResource;
-                SpatioTemporalDenoiser.TransitionMrtForWrite(CmdList);
-
-                const auto MrtViews = SpatioTemporalDenoiser.GetMrtViews();
-                std::array<FRHIColorAttachment, FSpatioTemporalDenoiser::MRT_ATTACHMENT_COUNT> ColorAttachments{};
-                for (uint32_t i = 0; i < FSpatioTemporalDenoiser::MRT_ATTACHMENT_COUNT; ++i)
-                {
-                    ColorAttachments[i].TextureView = MrtViews[i];
-                    ColorAttachments[i].LoadOp = ERHILoadOp::DontCare;
-                    ColorAttachments[i].StoreOp = ERHIStoreOp::Store;
-                }
-
-                FRHIRenderingInfo RenderingInfo{};
-                RenderingInfo.RenderArea = { 0, 0, Extent.Width, Extent.Height };
-                RenderingInfo.LayerCount = 1;
-                RenderingInfo.ColorAttachments = ColorAttachments.data();
-                RenderingInfo.ColorAttachmentCount = static_cast<uint32_t>(ColorAttachments.size());
-                RenderingInfo.DepthAttachment = nullptr;
-
-                CmdList->BeginDebugLabel("VisBufferFullscreenMaterialMrtPass");
-                CmdList->BeginRendering(RenderingInfo);
-                CmdList->SetViewport(Viewport);
-                CmdList->SetScissor(Scissor);
-
-                CmdList->BindPipeline(VisBufferShadePipeline.get());
-                CmdList->BindBindlessResources(VisBufferShadePipeline.get());
-
-                FVisBufferShadePushConstants ShadePC{};
-                ShadePC.VertexBufferAddr = GeometryPool.GetVertexBufferPtr();
-                ShadePC.IndexBufferAddr = GeometryPool.GetIndexBufferPtr();
-                ShadePC.FrameDataAddr = FrameDataBuffers[FrameSlot].GetGpuPtr();
-                ShadePC.InstanceBufferAddr = GpuScene.GetInstanceBufferPtr();
-                ShadePC.MaterialBufferAddr = MaterialManager.GetMaterialBufferPtr();
-                ShadePC.MeshInfoBufferAddr = GpuScene.GetMeshInfoBufferPtr();
-                ShadePC.MeshletBufferAddr = GeometryPool.GetMeshletBufferPtr();
-                ShadePC.MeshletVertexBufferAddr = GeometryPool.GetMeshletVertexBufferPtr();
-                ShadePC.MeshletTriangleBufferAddr = GeometryPool.GetMeshletTriangleBufferPtr();
-                ShadePC.VisBufferTexBindlessId = VisBufferBindlessSlot;
-                ShadePC.VizMode = static_cast<uint32_t>(ActiveVizMode);
-                ShadePC.ScreenWidth = Extent.Width;
-                ShadePC.ScreenHeight = Extent.Height;
-
-                CmdList->PushConstants(0, sizeof(FVisBufferShadePushConstants), &ShadePC);
-                CmdList->Draw(3U, 1U, 0U, 0U);
-
-                CmdList->EndRendering();
-                CmdList->EndDebugLabel();
-                CmdList->EndGpuTimestamp("VisBufferShade");
-
-                // 5b. SVGF 时空降噪 + 解调反照率重调制合成至 HdrColorTexture UAV
-                SpatioTemporalDenoiser.RecordDenoiseAndCompositePass(
-                    CmdList,
-                    FrameSlot,
-                    DepthTexture.get(),
-                    DepthTextureState,
-                    HdrColorTexture.get(),
-                    HdrColorTextureState,
-                    static_cast<uint32_t>(ActiveVizMode),
-                    bDenoiserEnabled);
-            }
-            else
-            {
-                SpatioTemporalDenoiser.InvalidateHistory();
+                // 立即提交 Graphics Batch 1 (几何前端)，并在 Batch 2 通过 Timeline Semaphore 汇合异步计算结果
+                RHIDevice->SplitGraphicsBeforeAsyncWait();
             }
 
-            // =================================================================
-            // 6. Hillaire (EGSR 2020) 物理天空大气与空气透视 + Dual-Kawase Bloom & ToneMapping 后处理 Pass
-            //    或 Global SDF Sphere Tracing (--viz sdf) / Hi-Z 深度金字塔 (--viz hiz) 直出交换链
-            // =================================================================
             if (ActiveVizMode != EDebugVizMode::HiZ && ActiveVizMode != EDebugVizMode::Sdf)
             {
-                if (bAtmosphereEnabled)
+                RenderGraph.Reset();
+                const FRGTextureHandle RgDepthTex = RenderGraph.ImportTexture(
+                    "DepthTexture", DepthTexture.get(), DepthTextureState, &DepthTextureState);
+                const FRGTextureHandle RgHdrTex = RenderGraph.ImportTexture(
+                    "HdrColorTexture", HdrColorTexture.get(), HdrColorTextureState, &HdrColorTextureState);
+                const FRGTextureHandle RgVisBufTex = (bUseVisBuffer && VisBufferTexture != nullptr)
+                    ? RenderGraph.ImportTexture(
+                        "VisBufferTexture", VisBufferTexture.get(), VisBufferTextureState, &VisBufferTextureState)
+                    : FRGTextureHandle{};
+                const FRGTextureHandle RgRtShadowAoTex = (bUseRtRayQuery && RayTracingScene.GetRtShadowAoTexture() != nullptr)
+                    ? RenderGraph.ImportTexture(
+                        "RtShadowAoTexture",
+                        RayTracingScene.GetRtShadowAoTexture(),
+                        RayTracingScene.GetRtShadowAoStateRef(),
+                        &RayTracingScene.GetRtShadowAoStateRef())
+                    : FRGTextureHandle{};
+
+                // Pass A: RTX 40 硬件 RayQuery Sun Shadow + 1-spp RTAO (在 VisBufferShade 前完成，零额外 G-Buffer)
+                if (bUseRtRayQuery)
                 {
-                    SkyAtmosphere.RecordCompositePass(
-                        CmdList,
-                        FrameSlot,
-                        DepthTexture.get(),
-                        DepthTextureState,
-                        HdrColorTexture.get(),
-                        HdrColorTextureState,
-                        Extent.Width,
-                        Extent.Height);
+                    const bool bSoftRtShadow = (ActiveVizMode != EDebugVizMode::Shadows);
+                    const TGpuPtr<FGpuFrameData> FrameDataPtr = FrameDataBuffers[FrameSlot].GetGpuPtr();
+                    RenderGraph.AddPass(
+                        "HardwareRayQuery",
+                        ERenderGraphQueue::Graphics,
+                        { { RgDepthTex, ERHIResourceState::ComputeShaderResource } },
+                        { { RgRtShadowAoTex, ERHIResourceState::UnorderedAccess } },
+                        {},
+                        {},
+                        [this, FrameSlot, FrameDataPtr, RenderedFrames, bSoftRtShadow](FRHICommandList* InCmd)
+                        {
+                            RayTracingScene.RecordRayQueryPass(
+                                InCmd,
+                                FrameSlot,
+                                FrameDataPtr,
+                                RenderedFrames,
+                                bSoftRtShadow,
+                                true,
+                                DepthTexture.get(),
+                                DepthTextureState,
+                                true);
+                        });
                 }
 
-                FPostProcessParams PostParams{};
-                PostParams.ToneMapper = ActiveToneMapper;
-                PostParams.ExposureEv = ExposureEv;
-                PostParams.bBloomEnabled = bBloomEnabled;
-                PostParams.BloomIntensity = BloomIntensity;
-                PostParams.VizMode = static_cast<uint32_t>(ActiveVizMode);
+                // Pass B & C: 64-Bit Visibility Buffer 全屏延迟材质重建 + SVGF 时空降噪合成
+                if (bUseVisBuffer)
+                {
+                    std::vector<FRGTextureAccess> VisShadeReads =
+                    {
+                        { RgVisBufTex, ERHIResourceState::ShaderResource }
+                    };
+                    if (bUseRtRayQuery && RgRtShadowAoTex.IsValid())
+                    {
+                        VisShadeReads.push_back({ RgRtShadowAoTex, ERHIResourceState::ShaderResource });
+                    }
 
-                PostProcess.RecordPass(
-                    CmdList,
-                    HdrColorTexture.get(),
-                    HdrColorTextureState,
-                    HdrColorSampledSlot,
-                    Swapchain,
-                    PostParams);
+                    RenderGraph.AddPass(
+                        "VisBufferShade",
+                        ERenderGraphQueue::Graphics,
+                        std::move(VisShadeReads),
+                        {},
+                        {},
+                        {},
+                        [this, FrameSlot, Extent, Viewport, Scissor](FRHICommandList* InCmd)
+                        {
+                            InCmd->BeginGpuTimestamp("VisBufferShade");
+                            SpatioTemporalDenoiser.TransitionMrtForWrite(InCmd);
+
+                            const auto MrtViews = SpatioTemporalDenoiser.GetMrtViews();
+                            std::array<FRHIColorAttachment, FSpatioTemporalDenoiser::MRT_ATTACHMENT_COUNT> ColorAttachments{};
+                            for (uint32_t i = 0; i < FSpatioTemporalDenoiser::MRT_ATTACHMENT_COUNT; ++i)
+                            {
+                                ColorAttachments[i].TextureView = MrtViews[i];
+                                ColorAttachments[i].LoadOp = ERHILoadOp::DontCare;
+                                ColorAttachments[i].StoreOp = ERHIStoreOp::Store;
+                            }
+
+                            FRHIRenderingInfo RenderingInfo{};
+                            RenderingInfo.RenderArea = { 0, 0, Extent.Width, Extent.Height };
+                            RenderingInfo.LayerCount = 1;
+                            RenderingInfo.ColorAttachments = ColorAttachments.data();
+                            RenderingInfo.ColorAttachmentCount = static_cast<uint32_t>(ColorAttachments.size());
+                            RenderingInfo.DepthAttachment = nullptr;
+
+                            InCmd->BeginDebugLabel("VisBufferFullscreenMaterialMrtPass");
+                            InCmd->BeginRendering(RenderingInfo);
+                            InCmd->SetViewport(Viewport);
+                            InCmd->SetScissor(Scissor);
+
+                            InCmd->BindPipeline(VisBufferShadePipeline.get());
+                            InCmd->BindBindlessResources(VisBufferShadePipeline.get());
+
+                            FVisBufferShadePushConstants ShadePC{};
+                            ShadePC.VertexBufferAddr = GeometryPool.GetVertexBufferPtr();
+                            ShadePC.IndexBufferAddr = GeometryPool.GetIndexBufferPtr();
+                            ShadePC.FrameDataAddr = FrameDataBuffers[FrameSlot].GetGpuPtr();
+                            ShadePC.InstanceBufferAddr = GpuScene.GetInstanceBufferPtr();
+                            ShadePC.MaterialBufferAddr = MaterialManager.GetMaterialBufferPtr();
+                            ShadePC.MeshInfoBufferAddr = GpuScene.GetMeshInfoBufferPtr();
+                            ShadePC.MeshletBufferAddr = GeometryPool.GetMeshletBufferPtr();
+                            ShadePC.MeshletVertexBufferAddr = GeometryPool.GetMeshletVertexBufferPtr();
+                            ShadePC.MeshletTriangleBufferAddr = GeometryPool.GetMeshletTriangleBufferPtr();
+                            ShadePC.VisBufferTexBindlessId = VisBufferBindlessSlot;
+                            ShadePC.VizMode = static_cast<uint32_t>(ActiveVizMode);
+                            ShadePC.ScreenWidth = Extent.Width;
+                            ShadePC.ScreenHeight = Extent.Height;
+
+                            InCmd->PushConstants(0, sizeof(FVisBufferShadePushConstants), &ShadePC);
+                            InCmd->Draw(3U, 1U, 0U, 0U);
+
+                            InCmd->EndRendering();
+                            InCmd->EndDebugLabel();
+                            InCmd->EndGpuTimestamp("VisBufferShade");
+                        });
+
+                    RenderGraph.AddPass(
+                        "Denoiser",
+                        ERenderGraphQueue::Graphics,
+                        { { RgDepthTex, ERHIResourceState::ComputeShaderResource } },
+                        { { RgHdrTex, ERHIResourceState::UnorderedAccess } },
+                        {},
+                        {},
+                        [this, FrameSlot](FRHICommandList* InCmd)
+                        {
+                            SpatioTemporalDenoiser.RecordDenoiseAndCompositePass(
+                                InCmd,
+                                FrameSlot,
+                                DepthTexture.get(),
+                                DepthTextureState,
+                                HdrColorTexture.get(),
+                                HdrColorTextureState,
+                                static_cast<uint32_t>(ActiveVizMode),
+                                bDenoiserEnabled,
+                                true);
+                        });
+                }
+                else
+                {
+                    SpatioTemporalDenoiser.InvalidateHistory();
+                }
+
+                // Pass D: Hillaire 物理天空大气与 32^3 空气透视全屏合成 (DepthTex 只读屏障自动 Elided!)
+                if (bAtmosphereEnabled)
+                {
+                    RenderGraph.AddPass(
+                        "SkyComposite",
+                        ERenderGraphQueue::Graphics,
+                        { { RgDepthTex, ERHIResourceState::ComputeShaderResource } },
+                        { { RgHdrTex, ERHIResourceState::UnorderedAccess } },
+                        {},
+                        {},
+                        [this, FrameSlot, Extent](FRHICommandList* InCmd)
+                        {
+                            SkyAtmosphere.RecordCompositePass(
+                                InCmd,
+                                FrameSlot,
+                                DepthTexture.get(),
+                                DepthTextureState,
+                                HdrColorTexture.get(),
+                                HdrColorTextureState,
+                                Extent.Width,
+                                Extent.Height,
+                                true);
+                        });
+                }
+
+                // Pass E: Dual-Kawase HDR Bloom & ToneMapping 后处理 -> Swapchain
+                const bool bRunBloomPass =
+                    bBloomEnabled &&
+                    (ActiveVizMode == EDebugVizMode::Shaded) &&
+                    (BloomIntensity > 1e-5f);
+                const ERHIResourceState PostHdrReadState = bRunBloomPass
+                    ? ERHIResourceState::ComputeAndFragmentResource
+                    : ERHIResourceState::ShaderResource;
+
+                RenderGraph.AddPass(
+                    "PostProcess",
+                    ERenderGraphQueue::Graphics,
+                    { { RgHdrTex, PostHdrReadState } },
+                    {},
+                    {},
+                    {},
+                    [this, Swapchain](FRHICommandList* InCmd)
+                    {
+                        FPostProcessParams PostParams{};
+                        PostParams.ToneMapper = ActiveToneMapper;
+                        PostParams.ExposureEv = ExposureEv;
+                        PostParams.bBloomEnabled = bBloomEnabled;
+                        PostParams.BloomIntensity = BloomIntensity;
+                        PostParams.VizMode = static_cast<uint32_t>(ActiveVizMode);
+
+                        PostProcess.RecordPass(
+                            InCmd,
+                            HdrColorTexture.get(),
+                            HdrColorTextureState,
+                            HdrColorSampledSlot,
+                            Swapchain,
+                            PostParams);
+                    });
+
+                RenderGraph.Compile();
+                RenderGraph.Execute(CmdList);
+                LastRenderGraphStats = RenderGraph.GetStats();
+                if (Config.bPrintRenderGraph && !bPrintedRenderGraph && RenderedFrames >= MinSteadyFrame)
+                {
+                    RenderGraph.PrintSummary(true);
+                    bPrintedRenderGraph = true;
+                }
             }
             else if (ActiveVizMode == EDebugVizMode::Sdf)
             {
+                SpatioTemporalDenoiser.InvalidateHistory();
                 // =============================================================
                 // 6a. Stage 15 Global 3-Clipmap SDF 全屏 Sphere Tracing 调试可视化 (--viz sdf 或按 9 键)
                 // =============================================================
@@ -2970,6 +3169,7 @@ int FApplication::Run()
             }
             else
             {
+                SpatioTemporalDenoiser.InvalidateHistory();
                 // =============================================================
                 // 6b. 可选 Hi-Z 深度金字塔全屏调试可视化 Pass (--viz hiz 或按 3 键)
                 // =============================================================
@@ -3106,6 +3306,22 @@ int FApplication::Run()
             std::cout << " | " << ScopeName << "=" << AvgMs << " ms";
         }
         std::cout << std::defaultfloat << std::endl;
+    }
+
+    if (LastRenderGraphStats.TotalPasses > 0U)
+    {
+        std::cout << "[RenderGraph] Passes=" << LastRenderGraphStats.TotalPasses
+                  << ", Barriers=" << LastRenderGraphStats.EmittedBarriers
+                  << ", Elided=" << LastRenderGraphStats.SkippedRedundantBarriers
+                  << std::endl;
+    }
+
+    if (Config.bEnableAsyncCompute)
+    {
+        std::cout << "[AsyncCompute] DedicatedQueue=" << (RHIDevice->HasDedicatedAsyncCompute() ? "Yes" : "No")
+                  << ", OffloadedFrames=" << AsyncComputeFrameCount
+                  << "/" << RenderedFrames
+                  << std::endl;
     }
 
     if (GlobalSdfClipmap.IsInitialized())

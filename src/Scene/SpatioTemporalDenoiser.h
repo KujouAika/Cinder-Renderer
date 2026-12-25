@@ -135,7 +135,8 @@ public:
         FRHITexture* InHdrColorTexture,
         ERHIResourceState& InOutHdrColorState,
         uint32_t InVizMode,
-        bool bInEnableDenoiser);
+        bool bInEnableDenoiser,
+        bool bInManagedByRenderGraph = false);
 
     bool IsInitialized() const { return bIsInitialized; }
     uint32_t GetWidth() const { return Width; }

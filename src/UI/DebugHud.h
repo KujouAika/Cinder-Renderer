@@ -33,6 +33,11 @@ struct FHudState
     FGplStats GplStats{};
     bool bSupportsMeshShader = false;
     bool bSupportsBufferInt64Atomics = false;
+    bool bSupportsRayQuery = false;
+    bool bSupportsSer = false;
+    bool bSupportsOmm = false;
+    std::string SerHintName;
+    bool bAsyncComputeActive = false;
     bool bRenderDocAttached = false;
 
     // --- 性能与 GPU 时间戳遥测 ---
@@ -55,8 +60,8 @@ struct FHudState
     double GlobalSdfLastComposeMs = 0.0;
     bool bHasGlobalSdfComposeTiming = false;
 
-    // --- Stage 16/17: SWRT 软阴影、3D Radiance Cache GI 与 SVGF 时空降噪控制与遥测 ---
-    int ShadowMode = 2; // 0 = CSM Only, 1 = SDF Only, 2 = Hybrid CSM+SDF
+    // --- Stage 16/17/19: 阴影模式 (CSM/SDF/Hybrid/RTX RayQuery)、3D Radiance Cache GI 与 SVGF 降噪 ---
+    int ShadowMode = 2; // 0 = CSM Only, 1 = SDF Only, 2 = Hybrid CSM+SDF, 3 = RTX RayQuery (HW)
     bool bGiEnabled = true;
     float GiIntensity = 1.0f;
     bool bDenoiserEnabled = true;

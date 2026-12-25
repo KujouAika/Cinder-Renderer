@@ -250,6 +250,7 @@ void FVulkanBindlessManager::CreateDescriptorBuffers()
     SamplerBufDesc.Size = SamplerBufferSize;
     SamplerBufDesc.Usage = ERHIBufferUsage::SamplerDescriptorBuffer | ERHIBufferUsage::ShaderDeviceAddress;
     SamplerBufDesc.MemoryUsage = ERHIMemoryUsage::CPUToGPU;
+    SamplerBufDesc.bConcurrentQueueAccess = true;
     SamplerDescriptorBuffer = DeviceRef.CreateBuffer(SamplerBufDesc);
     DeviceRef.SetResourceName(SamplerDescriptorBuffer.get(), "SamplerDescriptorBuffer");
 
@@ -262,6 +263,7 @@ void FVulkanBindlessManager::CreateDescriptorBuffers()
     ResourceBufDesc.Size = ResourceBufferSize;
     ResourceBufDesc.Usage = ERHIBufferUsage::ResourceDescriptorBuffer | ERHIBufferUsage::ShaderDeviceAddress;
     ResourceBufDesc.MemoryUsage = ERHIMemoryUsage::CPUToGPU;
+    ResourceBufDesc.bConcurrentQueueAccess = true;
     ResourceDescriptorBuffer = DeviceRef.CreateBuffer(ResourceBufDesc);
     DeviceRef.SetResourceName(ResourceDescriptorBuffer.get(), "ResourceDescriptorBuffer");
 

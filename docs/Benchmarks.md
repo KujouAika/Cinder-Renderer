@@ -128,3 +128,30 @@ All measurements were recorded on **NVIDIA GeForce RTX 4070 Ti SUPER** (`1280×7
 | Debug `--validation-sync` (warm driver, Slang) | 3.538 | 2.945 | **0.021** | **171.73×** | `22 (VI:1/Pre:8/Frag:8/FO:5)` / `8` |
 | Release (warm driver, Slang Forward) | 0.621 | 0.566 | **0.005** | **124.24×** | `22 (VI:1/Pre:8/Frag:8/FO:5)` / `8` |
 | Release (warm driver, Slang Hybrid) | 0.585 | 0.568 | **0.005** | **110.34×** | `22 (VI:1/Pre:8/Frag:8/FO:5)` / `8` |
+
+---
+
+## 9. Stage 19 — RTX 40 Hardware RayQuery (`SER` + `OMM`) + `FRenderGraph` + Async Compute Overlap (`1280×720`, 58 Steady Frames)
+
+> **Hardware Probe**: `RayQuery=Yes | SER=Yes (hint=REORDER) | OMM=Yes` | Zero-copy BLAS/TLAS: `5 BLAS + 10k TLAS = 3.26 MB (7.65 ms)` / `50k TLAS = 14.76 MB (6.32 ms)`.
+> **`FRenderGraph`**: `Passes=5, Barriers=6, Elided=3` (`DepthTexture` read-only barriers eliminated automatically).
+
+### A. Shadow Mode Comparison (`10k` High-Poly, Hybrid VisBuffer + GI + SVGF)
+| Camera | Shadow Mode | `FrameTotal` (ms) | `ShadowCSM` (ms) | `RtRayQuery` (ms) | `VisBufferShade` (ms) | `Denoiser` (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| `overview` | `csm` | 1.270 | 0.111 | — | 0.171 | 0.460 |
+| `overview` | `sdf` | 1.373 | — | — | 0.442 | 0.388 |
+| `overview` | `hybrid` | 1.726 | 0.108 | — | 0.453 | 0.452 |
+| `overview` | **`rt` (RTX 40)** | **1.175 (851 FPS)** | *(skipped)* | **0.184** | **0.123** | 0.464 |
+| `side` | `csm` | 1.280 | 0.111 | — | 0.196 | 0.503 |
+| `side` | `sdf` | 2.048 | — | — | 0.481 | 0.625 |
+| `side` | `hybrid` | 1.903 | 0.107 | — | 0.338 | 0.772 |
+| `side` | **`rt` (RTX 40)** | **1.438 (695 FPS)** | *(skipped)* | **0.080** | **0.137** | 0.549 |
+
+### B. Async Compute Queue Family 2 Overlap (`50k` High-Poly, `OffloadedFrames=59/60`)
+| Camera | Shadow Mode | Async OFF (ms) | Async ON (ms) | Delta (ms) | FPS Gain |
+|---|---|---:|---:|---:|---:|
+| `overview` | `rt` | 1.585 | **1.429** | **-0.156** | **+10.9%** |
+| `overview` | `hybrid` | 2.277 | **2.190** | **-0.087** | **+4.0%** |
+| `street` | `rt` | 1.525 | **1.465** | **-0.060** | **+4.1%** |
+| `street` | `hybrid` | 2.141 | **1.955** | **-0.186** | **+9.5%** |

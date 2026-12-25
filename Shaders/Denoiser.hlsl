@@ -460,6 +460,11 @@ void CSDenoiserComposite(uint3 DispatchThreadID : SV_DispatchThreadID)
         // --viz gi: 间接漫反射辐照度 (受 bEnableDenoiser 控制)
         OutColor = DenoisedIndirect;
     }
+    else if (P.VizMode == 14u)
+    {
+        // --viz rtao: RTX 40 硬件 RayQuery RTAO (经 SVGF 时空降噪平滑呈现细腻接触遮蔽)
+        OutColor = DenoisedIndirect;
+    }
     else if (P.VizMode == 0u)
     {
         // Shaded: 直接光/高光/自发光 + 解调反照率重调制后的平滑间接 GI

@@ -170,6 +170,7 @@ public:
     }
 
     uint32_t GetAlbedoVolumeBindlessId() const { return AlbedoVolumeBindlessId; }
+    bool HasPendingRebuild() const { return bClipmapDirty[0] || bClipmapDirty[1] || bClipmapDirty[2]; }
     double GetAlbedoVolumeMemoryKb() const
     {
         return static_cast<double>(ALBEDO_VOXEL_COUNT * sizeof(uint32_t)) / 1024.0;
